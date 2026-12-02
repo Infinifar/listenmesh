@@ -31,6 +31,9 @@ use crate::time::{Epoch, HostTime, PosMs, Rate, Rev};
 /// `docs/protocol.md` §9.
 pub const PROTOCOL_VERSION: u16 = 0;
 
+/// Optional empty-payload request for a fresh room snapshot (§6.1).
+pub const RESYNC_REQUEST_EXTENSION: &str = "x.lmp.resync";
+
 /// Every LMP message is wrapped in an envelope.
 ///
 /// `epoch` and `rev` are the sender's view of the session (ADR-0004). A

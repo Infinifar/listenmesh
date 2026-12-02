@@ -410,8 +410,8 @@ MUST NOT be clamped to it, and the media's real length wins.
 2. `name` MUST match `x.<vendor>.<name>[.<name>…]`: labels of ASCII lowercase letters,
    digits, `-` and `_`, at least a vendor and one name label, at most 128 bytes.
    Decoders MUST reject envelopes with invalid names.
-3. The `x.lmp.` namespace is reserved for this project. Defined so far:
-   `x.lmp.host.reclaim` (§3.5).
+3. The `x.lmp.` namespace is reserved for this project. It includes
+   `x.lmp.host.reclaim` (§3.5) and `x.lmp.resync` (§6.1).
 4. Receivers that do not understand an extension MUST ignore it (and MUST NOT close the
    connection). Therefore an extension MUST NOT be required for correct operation of
    the core protocol.
@@ -436,6 +436,12 @@ MUST NOT be clamped to it, and the media's real length wins.
 5. If a snapshot would exceed the maximum message size, the server MUST truncate the
    **queue tail** (never the head, members or timeline) and SHOULD expose the
    remainder via an extension.
+6. A joined client MAY request a fresh snapshot with the empty-payload
+   `x.lmp.resync` extension on the control channel, for example after detecting a
+   revision gap or a decode error. A server that supports it answers with
+   `Resync` at its current epoch and revision. The client should keep at most
+   one such request outstanding. The reference implementation supports this
+   extension on both sides.
 
 Implementation: [#6](https://github.com/Infinifar/listenmesh/issues/6).
 
@@ -453,6 +459,8 @@ Per [ADR-0004](adr/0004-epoch-and-revision.md):
    lower than the one it holds for that state MUST ignore it. A client that detects a
    gap MAY wait for the next update; the server is responsible for sending `Resync`
    where needed.
+5. A `ProbeReply` can report a newer envelope revision without carrying room
+   state. It does not advance the client's applied state revision.
 
 ### 6.3 Intents and at_host_time
 

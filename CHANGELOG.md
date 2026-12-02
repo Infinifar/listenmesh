@@ -33,6 +33,9 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   timelines, exercised together in a two-client play and pause simulation.
 - `lmp-core`: playback drift controller with bounded rate correction,
   consecutive-strike seek decisions and an explicit post-seek settling gate.
+- `lmp-server` and `lmp-client`: in-memory single-room sessions with bounded
+  queues, full late-join snapshots, scheduled play and pause, and resync after
+  missed or invalid state updates.
 
 ### Fixed
 

@@ -1,0 +1,193 @@
+//! Connection boundaries and scheduled playback across snapshot replacement.
+
+use std::error::Error;
+
+use lmp_client::session::{Session, SessionError};
+use lmp_core::codec::encode;
+use lmp_core::message::{
+    ClientId, ClientMessage, Content, Envelope, HostMode, Member, PlaybackState, ProbeReply,
+    Profile, QueueEntry, Resync, RoomId, ServerMessage, Snapshot, Timeline, Welcome,
+};
+use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
+
+const MS: u64 = 1_000_000;
+const CLIENT: ClientId = ClientId([7; 16]);
+const EPOCH: Epoch = Epoch(2);
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn snapshot() -> Snapshot {
+    Snapshot {
+        room: RoomId("room".into()),
+        profile: Profile::ControlOnly,
+        host_mode: HostMode::SingleHost,
+        host: Some(CLIENT),
+        state: PlaybackState::Playing,
+        timeline: Timeline {
+            base_host_time: HostTime(1_000 * MS),
+            base_pos_ms: PosMs(200),
+            rate: Rate::NORMAL,
+            rev: Rev(3),
+        },
+        queue: vec![QueueEntry {
+            entry_id: 1,
+            content: Content {
+                provider: "local".into(),
+                id: "track.wav".into(),
+                duration_hint: None,
+                fingerprint: None,
+            },
+            added_by: Some(CLIENT),
+        }],
+        queue_rev: Rev(2),
+        members: vec![Member {
+            client_id: CLIENT,
+            ready: false,
+            buffered_until: None,
+        }],
+    }
+}
+
+fn welcome(
+    session: &mut Session,
+    epoch: Epoch,
+    rev: Rev,
+    state: Snapshot,
+    at_ms: u64,
+) -> TestResult {
+    let body = ServerMessage::Welcome(Welcome {
+        epoch,
+        snapshot: state,
+    });
+    session.receive(&encode(&Envelope::new(epoch, rev, body))?, at_ms * MS)?;
+    Ok(())
+}
+
+fn clock_reply(session: &mut Session, epoch: Epoch) -> TestResult {
+    let probe = session
+        .poll_probe(3_500 * MS)
+        .ok_or("missing clock probe")?;
+    let ClientMessage::Probe(probe) = probe.body else {
+        return Err("expected a clock probe".into());
+    };
+    let body = ServerMessage::ProbeReply(ProbeReply {
+        seq: probe.seq,
+        t0: probe.t0,
+        t1: HostTime(1_510 * MS),
+        t2: HostTime(1_510 * MS),
+    });
+    let wire = encode(&Envelope::new(epoch, Rev(99), body))?;
+    session.receive(&wire, 3_520 * MS)?;
+    Ok(())
+}
+
+#[test]
+fn future_welcome_waits_for_the_room_anchor() -> TestResult {
+    let mut state = snapshot();
+    state.timeline.base_host_time = HostTime(2_000 * MS);
+    let mut session = Session::new(state.room.clone(), CLIENT);
+    assert!(session.poll_probe(3_400 * MS).is_none());
+    welcome(&mut session, EPOCH, Rev(4), state, 3_450)?;
+    clock_reply(&mut session, EPOCH)?;
+    assert_eq!(session.version(), Some((EPOCH, Rev(4))));
+    assert_eq!(session.position(3_999 * MS), None);
+    assert_eq!(session.position(4_000 * MS), Some(PosMs(200)));
+    assert_eq!(session.position(4_100 * MS), Some(PosMs(300)));
+    Ok(())
+}
+
+#[test]
+fn resync_with_the_same_scheduled_pause_keeps_the_active_playhead() -> TestResult {
+    let mut state = snapshot();
+    let mut session = Session::new(state.room.clone(), CLIENT);
+    welcome(&mut session, EPOCH, Rev(4), state.clone(), 3_450)?;
+    clock_reply(&mut session, EPOCH)?;
+
+    let pause = Timeline {
+        base_host_time: HostTime(2_000 * MS),
+        base_pos_ms: PosMs(1_200),
+        rate: Rate::ZERO,
+        rev: Rev(5),
+    };
+    let wire = encode(&Envelope::new(
+        EPOCH,
+        Rev(5),
+        ServerMessage::Timeline(pause),
+    ))?;
+    session.receive(&wire, 3_600 * MS)?;
+    assert_eq!(session.position(3_700 * MS), Some(PosMs(900)));
+
+    state.timeline = pause;
+    state.state = PlaybackState::Paused;
+    let resync = ServerMessage::Resync(Resync { snapshot: state });
+    session.receive(&encode(&Envelope::new(EPOCH, Rev(6), resync))?, 3_800 * MS)?;
+    assert_eq!(session.version(), Some((EPOCH, Rev(6))));
+    assert_eq!(session.position(3_999 * MS), Some(PosMs(1_199)));
+    assert_eq!(session.position(4_000 * MS), Some(PosMs(1_200)));
+    assert_eq!(session.position(4_100 * MS), Some(PosMs(1_200)));
+    Ok(())
+}
+
+#[test]
+fn rejoin_clears_clock_and_rejects_wrong_room_and_stale_welcomes() -> TestResult {
+    let state = snapshot();
+    let mut session = Session::new(state.room.clone(), CLIENT);
+    let mut other_room = state.clone();
+    other_room.room = RoomId("other".into());
+    let wrong = ServerMessage::Welcome(Welcome {
+        epoch: EPOCH,
+        snapshot: other_room,
+    });
+    assert!(matches!(
+        session.receive(&encode(&Envelope::new(EPOCH, Rev(4), wrong))?, 3_400 * MS),
+        Err(SessionError::InvalidMessage(_))
+    ));
+    assert!(session.snapshot().is_none());
+    assert!(session.take_resync_request().is_none());
+
+    welcome(&mut session, EPOCH, Rev(4), state.clone(), 3_450)?;
+    clock_reply(&mut session, EPOCH)?;
+    assert!(session.position(3_600 * MS).is_some());
+    session.rejoin();
+    assert!(session.version().is_none());
+    assert!(session.position(3_700 * MS).is_none());
+    welcome(&mut session, Epoch(1), Rev(5), state.clone(), 3_710)?;
+    welcome(&mut session, EPOCH, Rev(3), state.clone(), 3_720)?;
+    welcome(&mut session, Epoch(3), Rev(3), state.clone(), 3_730)?;
+    assert!(session.snapshot().is_none());
+
+    welcome(&mut session, Epoch(3), Rev(6), state, 3_740)?;
+    assert_eq!(session.version(), Some((Epoch(3), Rev(6))));
+    assert!(session.position(3_750 * MS).is_none());
+    assert!(session.poll_probe(3_750 * MS).is_some());
+    Ok(())
+}
+
+#[test]
+fn only_a_matching_probe_reply_can_request_a_new_epoch_snapshot() -> TestResult {
+    let state = snapshot();
+    let mut session = Session::new(state.room.clone(), CLIENT);
+    welcome(&mut session, EPOCH, Rev(4), state.clone(), 3_450)?;
+    let unsolicited = ServerMessage::ProbeReply(ProbeReply {
+        seq: 42,
+        t0: 3_450 * MS,
+        t1: HostTime(1_460 * MS),
+        t2: HostTime(1_460 * MS),
+    });
+    let wire = encode(&Envelope::new(Epoch(99), Rev(98), unsolicited))?;
+    session.receive(&wire, 3_470 * MS)?;
+    assert!(session.take_resync_request().is_none());
+
+    clock_reply(&mut session, Epoch(3))?;
+    assert_eq!(session.version(), Some((EPOCH, Rev(4))));
+    let request = session
+        .take_resync_request()
+        .ok_or("missing resync request")?;
+    assert_eq!((request.epoch, request.rev), (Epoch(3), Rev(4)));
+
+    let resync = ServerMessage::Resync(Resync { snapshot: state });
+    let wire = encode(&Envelope::new(Epoch(3), Rev(5), resync))?;
+    session.receive(&wire, 3_600 * MS)?;
+    assert_eq!(session.version(), Some((Epoch(3), Rev(5))));
+    assert_eq!(session.position(3_700 * MS), Some(PosMs(900)));
+    Ok(())
+}

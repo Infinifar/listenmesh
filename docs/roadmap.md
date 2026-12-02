@@ -42,6 +42,13 @@ A deterministic test feeds both clients clock replies and scheduled play and
 pause updates, then checks that each transition is within 1 ms of its target
 and that the two clients transition within 1 ms of each other in simulated time.
 The core drift controller also passes a simulated playback correction test.
+The single-room actor and client session exchange encoded envelopes in memory.
+Tests exercise late-join snapshots, probe replies, scheduled play and pause, and
+full replacement after a missed or malformed state update.
+The actor shares encoded broadcasts and replaces a full outbox with a fresh
+snapshot. It admits new queue entries only while a full snapshot for the
+configured membership cap still fits the wire limit. If a guest joins with a
+future timeline in its snapshot, it waits for that anchor before rendering.
 
 Acceptance criteria:
 

@@ -249,6 +249,7 @@ name = "lmp-client"
 version = "0.0.0"
 dependencies = [
  "lmp-core",
+ "lmp-server",
 ]
 
 [[package]]
@@ -270,6 +271,10 @@ dependencies = [
 [[package]]
 name = "lmp-server"
 version = "0.0.0"
+dependencies = [
+ "lmp-core",
+ "thiserror",
+]
 
 [[package]]
 name = "memchr"

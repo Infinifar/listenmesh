@@ -16,5 +16,8 @@ publish = false
 [dependencies]
 lmp-core.workspace = true
 
+[dev-dependencies]
+lmp-server.workspace = true
+
 [lints]
 workspace = true

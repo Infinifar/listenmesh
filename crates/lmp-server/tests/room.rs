@@ -1,0 +1,248 @@
+//! Room inbox, fanout, and snapshot limits at the transport boundary.
+
+use std::sync::Arc;
+use std::sync::mpsc::{SyncSender, TrySendError};
+
+use lmp_core::codec::{MAX_MESSAGE_SIZE, decode, encode};
+use lmp_core::message::{
+    Caps, ClientId, ClientMessage, ClockRequest, Content, Envelope, Hello, HostMode,
+    PROTOCOL_VERSION, ProbeTransport, Profile, RoomId, ServerEnvelope, ServerMessage, Suggest,
+    VersionRange,
+};
+use lmp_core::time::{Epoch, HostTime, Rev};
+use lmp_server::room::{Room, RoomConfig, RoomInput};
+
+const HOST: ClientId = ClientId([1; 16]);
+const GUEST: ClientId = ClientId([2; 16]);
+const NEWCOMER: ClientId = ClientId([3; 16]);
+
+fn message(from: ClientId, epoch: Epoch, rev: Rev, body: ClientMessage, now_ns: u64) -> RoomInput {
+    let envelope = Envelope::new(epoch, rev, body);
+    let result = encode(&envelope).and_then(|bytes| decode::<ClientMessage>(&bytes));
+    let Ok(envelope) = result else {
+        panic!("client message fixture must round-trip: {result:?}");
+    };
+    RoomInput::Message {
+        from,
+        envelope,
+        now: HostTime(now_ns),
+    }
+}
+
+fn hello(from: ClientId, now_ns: u64) -> RoomInput {
+    message(
+        from,
+        Epoch(0),
+        Rev(0),
+        ClientMessage::Hello(Hello {
+            client_id: from,
+            caps: Caps {
+                versions: VersionRange {
+                    min: PROTOCOL_VERSION,
+                    max: PROTOCOL_VERSION,
+                },
+                profiles: vec![Profile::ControlOnly],
+                host_modes: vec![HostMode::SingleHost],
+                extensions: Vec::new(),
+            },
+            clock_req: ClockRequest {
+                transport: ProbeTransport::Datagram,
+                max_probe_hz: 10,
+            },
+        }),
+        now_ns,
+    )
+}
+
+fn suggest(from: ClientId, rev: Rev, track_id: String, sequence: u32) -> RoomInput {
+    message(
+        from,
+        Epoch(0),
+        rev,
+        ClientMessage::Suggest(Suggest {
+            track: Content {
+                provider: "local".into(),
+                id: track_id,
+                duration_hint: None,
+                fingerprint: None,
+            },
+            client_seq: sequence,
+        }),
+        1_000 + u64::from(sequence),
+    )
+}
+
+fn submit(inbox: &SyncSender<RoomInput>, room: &mut Room, input: RoomInput) {
+    let sent = inbox.try_send(input);
+    assert!(sent.is_ok(), "test input failed to enqueue: {sent:?}");
+    let processed = room.process_next();
+    assert!(matches!(processed, Ok(true)), "room failed: {processed:?}");
+}
+
+fn take(room: &mut Room, client: ClientId) -> Arc<[u8]> {
+    let Some(output) = room.pop_for(client) else {
+        panic!("missing outbound envelope for {client:?}");
+    };
+    output
+}
+
+fn read(bytes: &[u8]) -> ServerEnvelope {
+    let decoded = decode::<ServerMessage>(bytes);
+    let Ok(envelope) = decoded else {
+        panic!("invalid server envelope: {decoded:?}");
+    };
+    envelope
+}
+
+fn established_pair(outbox_capacity: usize) -> (SyncSender<RoomInput>, Room, Rev) {
+    let (inbox, mut room) = Room::new(
+        RoomId("test-room".into()),
+        RoomConfig {
+            outbox_capacity,
+            ..RoomConfig::default()
+        },
+    );
+    submit(&inbox, &mut room, hello(HOST, 0));
+    assert!(matches!(
+        read(&take(&mut room, HOST)).body,
+        ServerMessage::Welcome(_)
+    ));
+    submit(&inbox, &mut room, hello(GUEST, 1));
+    let guest_welcome = read(&take(&mut room, GUEST));
+    assert!(matches!(guest_welcome.body, ServerMessage::Welcome(_)));
+    let host_update = read(&take(&mut room, HOST));
+    assert!(matches!(host_update.body, ServerMessage::Resync(_)));
+    assert_eq!(host_update.rev, guest_welcome.rev);
+    (inbox, room, host_update.rev)
+}
+
+#[test]
+fn bounded_inbox_returns_the_input_when_it_is_full() {
+    let (inbox, mut room) = Room::new(
+        RoomId("test-room".into()),
+        RoomConfig {
+            inbox_capacity: 1,
+            ..RoomConfig::default()
+        },
+    );
+    inbox.try_send(hello(HOST, 0)).unwrap();
+    let TrySendError::Full(guest_join) = inbox.try_send(hello(GUEST, 1)).unwrap_err() else {
+        panic!("expected backpressure from a full room inbox");
+    };
+
+    assert!(room.process_next().unwrap());
+    let host_welcome = read(&take(&mut room, HOST));
+    assert!(matches!(host_welcome.body, ServerMessage::Welcome(_)));
+    assert!(!room.process_next().unwrap());
+
+    inbox.try_send(guest_join).unwrap();
+    assert!(room.process_next().unwrap());
+    let guest_welcome = read(&take(&mut room, GUEST));
+    let ServerMessage::Welcome(welcome) = guest_welcome.body else {
+        panic!("retried guest must receive a Welcome: {guest_welcome:?}");
+    };
+    assert_eq!(welcome.snapshot.members.len(), 2);
+}
+
+#[test]
+fn queue_update_is_encoded_once_for_all_established_members() {
+    let (inbox, mut room, rev) = established_pair(4);
+    submit(&inbox, &mut room, suggest(HOST, rev, "local-wav".into(), 0));
+    let host = take(&mut room, HOST);
+    let guest = take(&mut room, GUEST);
+    assert!(
+        Arc::ptr_eq(&host, &guest),
+        "broadcast allocated a distinct frame per member"
+    );
+
+    let update = read(&host);
+    let ServerMessage::QueueChanged(queue) = update.body else {
+        panic!("expected a queue update: {update:?}");
+    };
+    assert_eq!(queue.rev, update.rev);
+    assert!(update.rev > rev);
+    assert_eq!(queue.tracks.as_slice(), room.snapshot().queue.as_slice());
+    assert_eq!(queue.tracks.first().unwrap().content.id, "local-wav");
+}
+
+#[test]
+fn overflow_coalesces_to_resync_and_keeps_welcome_first() {
+    let (inbox, mut room, _) = established_pair(1);
+    submit(&inbox, &mut room, hello(NEWCOMER, 2));
+    let host_join_update = read(&take(&mut room, HOST));
+    assert!(matches!(host_join_update.body, ServerMessage::Resync(_)));
+    assert!(matches!(
+        read(&take(&mut room, GUEST)).body,
+        ServerMessage::Resync(_)
+    ));
+
+    let mut rev = host_join_update.rev;
+    for (index, id) in [(0, "first"), (1, "second")] {
+        submit(&inbox, &mut room, suggest(HOST, rev, id.into(), index));
+        let output = read(&take(&mut room, HOST));
+        assert!(matches!(output.body, ServerMessage::QueueChanged(_)));
+        assert!(output.rev > rev);
+        rev = output.rev;
+    }
+
+    let snapshot = room.snapshot();
+    let track_ids: Vec<_> = snapshot
+        .queue
+        .iter()
+        .map(|entry| entry.content.id.as_str())
+        .collect();
+    assert_eq!(track_ids, ["first", "second"]);
+    let slow = read(&take(&mut room, GUEST));
+    let ServerMessage::Resync(resync) = slow.body else {
+        panic!("slow established member must get a full Resync: {slow:?}");
+    };
+    assert_eq!(slow.rev, rev);
+    assert_eq!(resync.snapshot, snapshot);
+    assert!(room.pop_for(GUEST).is_none());
+
+    let first = read(&take(&mut room, NEWCOMER));
+    let ServerMessage::Welcome(welcome) = first.body else {
+        panic!("new member must get Welcome before any update: {first:?}");
+    };
+    assert_eq!(first.rev, rev);
+    assert_eq!(welcome.snapshot, snapshot);
+    assert!(room.pop_for(NEWCOMER).is_none());
+}
+
+#[test]
+fn over_budget_queue_suggestion_leaves_the_admitted_snapshot_intact() {
+    let (inbox, mut room, rev) = established_pair(4);
+    let large_head = "x".repeat(MAX_MESSAGE_SIZE * 3 / 5);
+    submit(&inbox, &mut room, suggest(HOST, rev, large_head.clone(), 0));
+    let output = read(&take(&mut room, HOST));
+    assert!(matches!(output.body, ServerMessage::QueueChanged(_)));
+    assert!(matches!(
+        read(&take(&mut room, GUEST)).body,
+        ServerMessage::QueueChanged(_)
+    ));
+    let admitted = room.snapshot();
+    assert_eq!(admitted.queue.first().unwrap().content.id, large_head);
+
+    // Each Suggest fits alone, but both tracks cannot fit inside one snapshot.
+    let over_budget_tail = "y".repeat(MAX_MESSAGE_SIZE * 3 / 5);
+    submit(
+        &inbox,
+        &mut room,
+        suggest(HOST, output.rev, over_budget_tail, 1),
+    );
+    assert_eq!(room.snapshot(), admitted);
+    assert!(room.pop_for(HOST).is_none());
+    assert!(room.pop_for(GUEST).is_none());
+
+    submit(&inbox, &mut room, hello(NEWCOMER, 2_000));
+    let output = take(&mut room, NEWCOMER);
+    assert!(output.len() <= MAX_MESSAGE_SIZE);
+    let ServerMessage::Welcome(welcome) = read(&output).body else {
+        panic!("member joining a near-capacity queue needs a complete Welcome");
+    };
+    assert_eq!(welcome.snapshot.queue, admitted.queue);
+    assert_eq!(welcome.snapshot.queue_rev, admitted.queue_rev);
+    assert_eq!(welcome.snapshot.timeline, admitted.timeline);
+    assert_eq!(welcome.snapshot.host, admitted.host);
+    assert_eq!(welcome.snapshot.members.len(), 3);
+}

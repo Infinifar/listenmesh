@@ -3,5 +3,8 @@
 //! Reference server for the ListenMesh Protocol (LMP): one actor per room,
 //! sharding and persistence.
 //!
-//! **Status: M0 (scaffolding).** Nothing here is functional yet.
+//! The room actor owns a single room and exchanges encoded protocol messages
+//! through bounded queues.
 #![forbid(unsafe_code)]
+
+pub mod room;

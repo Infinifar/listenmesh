@@ -1,0 +1,370 @@
+//! Connection-local session state and playback timing for one room.
+
+use std::error::Error;
+use std::fmt;
+
+use lmp_core::clock::{Estimate, SampleError};
+use lmp_core::codec::{CodecError, decode};
+use lmp_core::message::{
+    Caps, ClientEnvelope, ClientId, ClientMessage, ClockRequest, Envelope, Extension, Hello,
+    HostMode, PROTOCOL_VERSION, PlaybackState, ProbeTransport, Profile, RESYNC_REQUEST_EXTENSION,
+    RoomId, ServerMessage, Snapshot, Timeline, VersionRange,
+};
+use lmp_core::time::{Epoch, PosMs, Rev};
+use lmp_core::timeline::position_at;
+
+use crate::probe::ProbeScheduler;
+use crate::timeline::PlaybackTimeline;
+
+/// A server message could not be accepted.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionError {
+    /// An envelope could not be decoded.
+    Decode(CodecError),
+    /// A matching clock probe reply had invalid timing.
+    Probe(SampleError),
+    /// A decoded message violated a session invariant.
+    InvalidMessage(&'static str),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Decode(error) => write!(f, "invalid server envelope: {error}"),
+            Self::Probe(error) => write!(f, "invalid clock probe reply: {error}"),
+            Self::InvalidMessage(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl Error for SessionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Decode(error) => Some(error),
+            Self::Probe(error) => Some(error),
+            Self::InvalidMessage(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResyncState {
+    Current,
+    Needed,
+    Requested,
+}
+
+/// Maintains the accepted state, clock mapping and playhead for one room.
+///
+/// Send Hello at connection start and provide complete received envelopes and
+/// nondecreasing timestamps from the same local monotonic clock.
+#[derive(Debug)]
+pub struct Session {
+    room: RoomId,
+    client_id: ClientId,
+    highest_epoch: Epoch,
+    last_applied: Option<(Epoch, Rev)>,
+    snapshot: Option<Snapshot>,
+    playback: Option<PlaybackTimeline>,
+    probes: ProbeScheduler,
+    resync: ResyncState,
+}
+
+impl Session {
+    /// Creates a session that is waiting for its first Welcome.
+    #[must_use]
+    pub fn new(room: RoomId, client_id: ClientId) -> Self {
+        Self {
+            room,
+            client_id,
+            highest_epoch: Epoch(0),
+            last_applied: None,
+            snapshot: None,
+            playback: None,
+            probes: ProbeScheduler::new(),
+            resync: ResyncState::Current,
+        }
+    }
+
+    /// Builds the first envelope for a control-only, single-host connection.
+    #[must_use]
+    pub fn hello(&self) -> ClientEnvelope {
+        self.envelope(ClientMessage::Hello(Hello {
+            client_id: self.client_id,
+            caps: Caps {
+                versions: VersionRange {
+                    min: PROTOCOL_VERSION,
+                    max: PROTOCOL_VERSION,
+                },
+                profiles: vec![Profile::ControlOnly],
+                host_modes: vec![HostMode::SingleHost],
+                extensions: vec![RESYNC_REQUEST_EXTENSION.into()],
+            },
+            clock_req: ClockRequest {
+                transport: ProbeTransport::Datagram,
+                max_probe_hz: 10,
+            },
+        }))
+    }
+
+    /// Prepares for a new connection while keeping the epoch and revision floor.
+    pub fn rejoin(&mut self) {
+        self.snapshot = None;
+        self.playback = None;
+        self.probes.reset();
+        self.resync = ResyncState::Current;
+    }
+
+    /// Returns the last accepted room state, including any announced timeline.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot.as_ref()
+    }
+
+    /// Returns the envelope epoch and revision of the current state, if joined.
+    #[must_use]
+    pub fn version(&self) -> Option<(Epoch, Rev)> {
+        self.snapshot.as_ref()?;
+        self.last_applied
+    }
+
+    /// Receives one complete server envelope.
+    ///
+    /// A gap in state updates, or a decode failure after joining, requests a
+    /// full snapshot. The last accepted state remains usable while waiting.
+    ///
+    /// # Errors
+    ///
+    /// Fails if decoding, session validation, or probe timing validation fails.
+    pub fn receive(&mut self, bytes: &[u8], local_now_ns: u64) -> Result<(), SessionError> {
+        let Envelope {
+            epoch, rev, body, ..
+        } = decode::<ServerMessage>(bytes).map_err(|error| {
+            self.require_resync();
+            SessionError::Decode(error)
+        })?;
+        if epoch < self.highest_epoch {
+            return Ok(());
+        }
+        match body {
+            ServerMessage::Welcome(welcome) => {
+                if welcome.epoch != epoch {
+                    return self.invalid("Welcome epoch does not match its envelope");
+                }
+                if self.snapshot.is_some() {
+                    return self.invalid("unexpected Welcome on a joined connection");
+                }
+                self.replace_snapshot(welcome.snapshot, epoch, rev, local_now_ns)
+            }
+            ServerMessage::Resync(resync) => {
+                if self.snapshot.is_none() {
+                    return self.invalid("received Resync before Welcome");
+                }
+                self.replace_snapshot(resync.snapshot, epoch, rev, local_now_ns)
+            }
+            ServerMessage::ProbeReply(reply) => {
+                if self.snapshot.is_some()
+                    && self
+                        .probes
+                        .receive_reply(&reply, local_now_ns)
+                        .map_err(SessionError::Probe)?
+                        .is_some()
+                {
+                    self.observe_epoch(epoch);
+                }
+                Ok(())
+            }
+            ServerMessage::Timeline(timeline) => {
+                if timeline.rev != rev {
+                    return self.invalid("Timeline revision does not match its envelope");
+                }
+                if self.accept_update(epoch, rev) {
+                    self.apply_timeline(timeline, local_now_ns);
+                    self.last_applied = Some((epoch, rev));
+                }
+                Ok(())
+            }
+            ServerMessage::QueueChanged(queue) => {
+                if queue.rev != rev {
+                    return self.invalid("QueueChanged revision does not match its envelope");
+                }
+                if self.accept_update(epoch, rev)
+                    && let Some(snapshot) = &mut self.snapshot
+                    && snapshot.queue_rev < rev
+                {
+                    if snapshot.queue.first() != queue.tracks.first() {
+                        self.playback = None;
+                    }
+                    snapshot.queue = queue.tracks;
+                    snapshot.queue_rev = rev;
+                    self.last_applied = Some((epoch, rev));
+                }
+                Ok(())
+            }
+            ServerMessage::HostChanged(change) => {
+                if change.epoch != epoch {
+                    return self.invalid("HostChanged epoch does not match its envelope");
+                }
+                if self.snapshot.is_some() {
+                    self.observe_epoch(epoch);
+                }
+                Ok(())
+            }
+            ServerMessage::Extension(_) | ServerMessage::ServerRestarting(_) => Ok(()),
+        }
+    }
+
+    /// Produces the next due clock probe, after Welcome.
+    pub fn poll_probe(&mut self, local_now_ns: u64) -> Option<ClientEnvelope> {
+        self.snapshot.as_ref()?;
+        let probe = self.probes.poll_probe(local_now_ns)?;
+        Some(self.envelope(ClientMessage::Probe(probe)))
+    }
+
+    /// Returns the playhead using the active timeline and current clock estimate.
+    ///
+    /// There is no playhead before Welcome, before clock estimation, without a
+    /// current track, or before an initial future timeline takes effect.
+    pub fn position(&mut self, local_now_ns: u64) -> Option<PosMs> {
+        let estimate = self.probes.estimate()?;
+        self.advance_playback(local_now_ns, &estimate);
+        let timeline = self.playback.as_ref()?.current();
+        Some(position_at(timeline, estimate.local_to_room(local_now_ns)))
+    }
+
+    /// Takes one resync request, keeping other requests suppressed until recovery.
+    pub fn take_resync_request(&mut self) -> Option<ClientEnvelope> {
+        if self.resync != ResyncState::Needed {
+            return None;
+        }
+        self.resync = ResyncState::Requested;
+        Some(self.envelope(ClientMessage::Extension(Extension {
+            name: RESYNC_REQUEST_EXTENSION.into(),
+            payload: Vec::new(),
+        })))
+    }
+
+    fn require_resync(&mut self) {
+        if self.snapshot.is_some() && self.resync == ResyncState::Current {
+            self.resync = ResyncState::Needed;
+        }
+    }
+
+    fn observe_epoch(&mut self, epoch: Epoch) {
+        if epoch > self.highest_epoch {
+            self.highest_epoch = epoch;
+            self.require_resync();
+        }
+    }
+
+    fn invalid<T>(&mut self, reason: &'static str) -> Result<T, SessionError> {
+        self.require_resync();
+        Err(SessionError::InvalidMessage(reason))
+    }
+
+    fn envelope(&self, body: ClientMessage) -> ClientEnvelope {
+        let rev = self.last_applied.map_or(Rev(0), |(_, rev)| rev);
+        Envelope::new(self.highest_epoch, rev, body)
+    }
+
+    fn accept_update(&mut self, epoch: Epoch, rev: Rev) -> bool {
+        let Some((applied_epoch, applied_rev)) = self.version() else {
+            return false;
+        };
+        if rev < applied_rev {
+            return false;
+        }
+        if epoch > applied_epoch {
+            self.observe_epoch(epoch);
+            return false;
+        }
+        if rev.0 > applied_rev.0.saturating_add(1) {
+            self.require_resync();
+        }
+        self.resync == ResyncState::Current
+    }
+
+    fn replace_snapshot(
+        &mut self,
+        snapshot: Snapshot,
+        epoch: Epoch,
+        rev: Rev,
+        local_now_ns: u64,
+    ) -> Result<(), SessionError> {
+        if self
+            .last_applied
+            .is_some_and(|(_, applied_rev)| rev < applied_rev)
+        {
+            return Ok(());
+        }
+        if snapshot.room != self.room
+            || snapshot.profile != Profile::ControlOnly
+            || snapshot.host_mode != HostMode::SingleHost
+            || !snapshot
+                .members
+                .iter()
+                .any(|member| member.client_id == self.client_id)
+        {
+            return self.invalid("snapshot does not match this room or membership");
+        }
+        if snapshot.timeline.rev > rev || snapshot.queue_rev > rev {
+            return self.invalid("snapshot components exceed the envelope revision");
+        }
+
+        if let Some(estimate) = self.probes.estimate() {
+            self.advance_playback(local_now_ns, &estimate);
+        }
+        if let Some(previous) = &self.snapshot {
+            if previous.queue.first() != snapshot.queue.first() {
+                self.playback = None;
+            } else if previous.timeline != snapshot.timeline
+                && let Some(playback) = &mut self.playback
+            {
+                playback.schedule(snapshot.timeline);
+            }
+        }
+        self.snapshot = Some(snapshot);
+        self.highest_epoch = epoch;
+        self.last_applied = Some((epoch, rev));
+        self.resync = ResyncState::Current;
+        Ok(())
+    }
+
+    fn apply_timeline(&mut self, timeline: Timeline, local_now_ns: u64) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.timeline.rev >= timeline.rev)
+        {
+            return;
+        }
+        if let Some(estimate) = self.probes.estimate() {
+            self.advance_playback(local_now_ns, &estimate);
+        }
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.timeline = timeline;
+            snapshot.state = if timeline.rate.is_stopped() {
+                PlaybackState::Paused
+            } else {
+                PlaybackState::Playing
+            };
+        }
+        if let Some(playback) = &mut self.playback {
+            playback.schedule(timeline);
+        }
+    }
+
+    fn advance_playback(&mut self, local_now_ns: u64, estimate: &Estimate) {
+        if let Some(playback) = &mut self.playback {
+            playback.activate_due(local_now_ns, estimate);
+            return;
+        }
+        if let Some(snapshot) = &self.snapshot
+            && !snapshot.queue.is_empty()
+            && estimate.room_to_local(snapshot.timeline.base_host_time) <= local_now_ns
+        {
+            self.playback = Some(PlaybackTimeline::new(snapshot.timeline));
+        }
+    }
+}
