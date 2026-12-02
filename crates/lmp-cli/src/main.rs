@@ -18,9 +18,9 @@ use lmp_core::message::{
 use lmp_core::time::PosMs;
 use lmp_quic::{FrameError, MembershipSecret};
 use lmp_server::drift::{ABS_DRIFT_METRIC, DRIFT_METRIC};
-use lmp_server::quic::{serve, serve_persistent};
+use lmp_server::quic::{serve, serve_persistent_with_policy};
 use lmp_server::room::RoomConfig;
-use lmp_server::storage::{RoomStore, ServerIdentity};
+use lmp_server::storage::{RoomStore, ServerIdentity, WriteBehindConfig};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -37,6 +37,7 @@ type AppResult<T = ()> = Result<T, Box<dyn Error>>;
 const USAGE: &str = "Usage:
   lmp serve <bind-addr> <room> <tls-name> <certificate.der> [--metrics-addr <addr>]
             [--join-token-file <path>] [--state-dir <directory>]
+            [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
   lmp join <server-addr> <room> <tls-name> <certificate.der>
            [--join-token-file <path>] [--reclaim-host]
            [--audio <path>] [--output-offset-ms <signed-ms>]
@@ -48,7 +49,9 @@ its room timeline. --audio plays a matching local PCM WAV, FLAC or MP3 file.
 --wav is an alias for --audio.
 --output-offset-ms adds a measured residual delay to the device prediction.
 A join token file contains exactly 32 raw bytes.
---state-dir preserves the room and TLS identity on planned restart.
+--state-dir persists the room and TLS identity across server restarts.
+--checkpoint-revs bounds crash loss in revisions (default 16).
+--checkpoint-ms sets the write-behind interval (default 1000).
 --reclaim-host asks for former host authority after reconnecting.
 Timing options are measured from the start of this client's room session.
 ";
@@ -170,28 +173,35 @@ async fn run_server(
     metrics_addr: Option<SocketAddr>,
     join_token: Option<MembershipSecret>,
     state_dir: Option<&Path>,
+    policy: WriteBehindConfig,
 ) -> AppResult {
     let shutdown = server_shutdown()?;
-    let store = state_dir.map(RoomStore::open).transpose()?;
-    let identity = match store
-        .as_ref()
-        .map(RoomStore::load_identity)
-        .transpose()?
-        .flatten()
-    {
-        Some(identity) => identity,
-        None => {
-            let tls = rcgen::generate_simple_self_signed(vec![args.tls_name])?;
-            let identity = ServerIdentity {
-                certificate: tls.cert.der().clone(),
-                key: PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()),
-            };
-            if let Some(store) = &store {
-                store.save_identity(&identity)?;
+    let state_dir = state_dir.map(Path::to_path_buf);
+    let (store, identity) = tokio::task::spawn_blocking(move || {
+        let store = state_dir.map(RoomStore::open).transpose()?;
+        let identity = match store
+            .as_ref()
+            .map(RoomStore::load_identity)
+            .transpose()?
+            .flatten()
+        {
+            Some(identity) => identity,
+            None => {
+                let tls = rcgen::generate_simple_self_signed(vec![args.tls_name])?;
+                let identity = ServerIdentity {
+                    certificate: tls.cert.der().clone(),
+                    key: PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()),
+                };
+                if let Some(store) = &store {
+                    store.save_identity(&identity)?;
+                }
+                identity
             }
-            identity
-        }
-    };
+        };
+        Ok::<_, Box<dyn Error + Send + Sync>>((store, identity))
+    })
+    .await?
+    .map_err(|error| -> Box<dyn Error> { error })?;
     let endpoint =
         lmp_quic::server_endpoint(args.addr, identity.certificate.clone(), identity.key.into())?;
     if let Some(addr) = metrics_addr {
@@ -216,7 +226,7 @@ async fn run_server(
         ..RoomConfig::default()
     };
     if let Some(store) = store {
-        serve_persistent(endpoint, args.room, config, store, shutdown).await?;
+        serve_persistent_with_policy(endpoint, args.room, config, store, policy, shutdown).await?;
         return Ok(());
     }
     let server = serve(endpoint.clone(), args.room, config);
@@ -627,16 +637,36 @@ async fn run() -> AppResult {
             let mut metrics_addr = None;
             let mut join_token_file: Option<PathBuf> = None;
             let mut state_dir: Option<PathBuf> = None;
+            let mut policy = WriteBehindConfig::default();
+            let mut checkpoint_options = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--metrics-addr" => metrics_addr = Some(value(&mut args, &arg)?.parse()?),
                     "--join-token-file" => join_token_file = Some(value(&mut args, &arg)?.into()),
                     "--state-dir" => state_dir = Some(value(&mut args, &arg)?.into()),
+                    "--checkpoint-revs" => {
+                        checkpoint_options = true;
+                        policy.max_revisions = value(&mut args, &arg)?.parse()?;
+                    }
+                    "--checkpoint-ms" => {
+                        checkpoint_options = true;
+                        policy.max_delay = Duration::from_millis(value(&mut args, &arg)?.parse()?);
+                    }
                     _ => return Err(format!("unexpected serve argument {arg}").into()),
                 }
             }
+            if checkpoint_options && state_dir.is_none() {
+                return Err("checkpoint options require --state-dir".into());
+            }
             let join_token = read_join_token(join_token_file.as_deref()).await?;
-            run_server(settings, metrics_addr, join_token, state_dir.as_deref()).await
+            run_server(
+                settings,
+                metrics_addr,
+                join_token,
+                state_dir.as_deref(),
+                policy,
+            )
+            .await
         }
         Some("join") => {
             let settings = connection_args(&mut args)?;

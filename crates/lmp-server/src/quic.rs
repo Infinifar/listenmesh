@@ -26,9 +26,12 @@ use tokio::time::{sleep, timeout};
 use crate::limits::{
     AdmissionLimits, Budget, CONTROL_TRAFFIC, PROBE_TRAFFIC, SOURCE_ADMISSION, SOURCE_RESUME,
 };
-use crate::room::checkpoint::BootTime;
 use crate::room::{Admission, Room, RoomConfig, RoomError, RoomInput};
-use crate::storage::{RoomStore, StorageError};
+use crate::storage::{RoomStore, StorageError, WriteBehindConfig};
+
+mod durability;
+
+use durability::Durability;
 
 const MAX_PENDING_HANDSHAKES: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,6 +52,12 @@ pub enum QuicServerError {
     /// A state file worker exited before completing.
     #[error("restart state worker failed: {0}")]
     StorageTask(#[from] tokio::task::JoinError),
+    /// The checkpoint thread could not start.
+    #[error("could not start checkpoint worker: {0}")]
+    StorageStart(#[source] io::Error),
+    /// The checkpoint worker stopped before delivering its result.
+    #[error("checkpoint worker stopped")]
+    StorageStopped,
     /// The requested shutdown signal could not be read.
     #[error("could not read the shutdown signal: {0}")]
     Shutdown(#[source] io::Error),
@@ -94,22 +103,36 @@ pub async fn serve_persistent(
     store: RoomStore,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), QuicServerError> {
-    let (store, room, clock) = tokio::task::spawn_blocking(move || {
-        let (_, mut room) = Room::new(room_id, actor_config(config));
-        let mut clock = MonotonicClock::new();
-        if let Some(checkpoint) = store.load_checkpoint()? {
-            let boot = BootTime::sample();
-            let elapsed = checkpoint.elapsed_to(boot.as_ref());
-            let room_time = checkpoint.room_time_after(elapsed.unwrap_or_default())?;
-            clock = MonotonicClock::starting_at(room_time.0);
-            room.restore_checkpoint(checkpoint, room_time, elapsed.is_some())?;
-            // Commit the new epoch before it can be observed by any client.
-            store.save_checkpoint(&room.checkpoint(room_time, boot))?;
-        }
-        Ok::<_, QuicServerError>((store, room, clock))
-    })
-    .await??;
-    serve_room(endpoint, room, clock, config, Some(store), shutdown).await
+    serve_persistent_with_policy(
+        endpoint,
+        room_id,
+        config,
+        store,
+        WriteBehindConfig::default(),
+        shutdown,
+    )
+    .await
+}
+
+/// Serves a room with a configurable crash-loss revision bound and checkpoint delay.
+/// # Errors
+/// Returns an error if recovery, checkpointing, the room or the shutdown signal fails.
+pub async fn serve_persistent_with_policy(
+    endpoint: Endpoint,
+    room_id: RoomId,
+    config: RoomConfig,
+    store: RoomStore,
+    policy: WriteBehindConfig,
+    shutdown: impl Future<Output = io::Result<()>>,
+) -> Result<(), QuicServerError> {
+    let durability::Worker { ready, done } = durability::start(store, room_id, config, policy)?;
+    let Ok((room, clock, durability)) = ready.await else {
+        done.await.map_err(|_| QuicServerError::StorageStopped)??;
+        return Err(QuicServerError::StorageStopped);
+    };
+    let result = serve_room(endpoint, room, clock, config, Some(durability), shutdown).await;
+    let storage = done.await.map_err(|_| QuicServerError::StorageStopped)?;
+    result.and(storage)
 }
 
 fn actor_config(config: RoomConfig) -> RoomConfig {
@@ -125,7 +148,7 @@ async fn serve_room(
     room: Room,
     clock: MonotonicClock,
     config: RoomConfig,
-    store: Option<RoomStore>,
+    durability: Option<Durability>,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), QuicServerError> {
     let capacity = config.inbox_capacity.clamp(1, Semaphore::MAX_PERMITS);
@@ -137,18 +160,16 @@ async fn serve_room(
         members: HashMap::new(),
         source_admissions: AdmissionLimits::new(SOURCE_ADMISSION),
         source_resumes: AdmissionLimits::new(SOURCE_RESUME),
+        durability,
     };
     let mut workers = JoinSet::new();
     let restarting_peers = Arc::new(AtomicBool::new(false));
     tokio::pin!(shutdown);
     let restarting = loop {
         let now = HostTime(driver.clock.now_ns());
-        let timer_wait = driver
-            .room
-            .next_tick_at()
-            .map(|deadline| Duration::from_nanos(deadline.0.saturating_sub(now.0)));
+        let timer_wait = driver.timer_wait(now);
         if timer_wait == Some(Duration::ZERO) {
-            driver.advance(&mut events, None, now)?;
+            driver.advance(&mut events, None, now).await?;
             continue;
         }
         tokio::select! {
@@ -158,7 +179,7 @@ async fn serve_room(
                 break true;
             }
             () = wait_for_timer(timer_wait) => {
-                driver.advance(&mut events, None, HostTime(driver.clock.now_ns()))?;
+                driver.advance(&mut events, None, HostTime(driver.clock.now_ns())).await?;
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
@@ -173,7 +194,7 @@ async fn serve_room(
                 }
             }
             Some(event) = events.recv() => {
-                driver.advance(&mut events, Some(event), HostTime(driver.clock.now_ns()))?;
+                driver.advance(&mut events, Some(event), HostTime(driver.clock.now_ns())).await?;
             }
             Some(result) = workers.join_next_with_id(), if !workers.is_empty() => {
                 let task = match result {
@@ -182,23 +203,16 @@ async fn serve_room(
                 };
                 let now = HostTime(driver.clock.now_ns());
                 if driver.room.next_election_at().is_some_and(|deadline| deadline <= now) {
-                    driver.advance(&mut events, None, now)?;
+                    driver.advance(&mut events, None, now).await?;
                 }
-                driver.disconnect(task, now)?;
+                driver.disconnect(task, now).await?;
             }
         }
     };
-    if restarting && let Some(store) = store {
-        driver.settle_before_restart(HostTime(driver.clock.now_ns()))?;
-        let boot = BootTime::sample();
-        let now = HostTime(driver.clock.now_ns());
-        let checkpoint = driver.room.checkpoint(now, boot);
-        let store = tokio::task::spawn_blocking(move || {
-            store.save_checkpoint(&checkpoint)?;
-            Ok::<_, StorageError>(store)
-        })
-        .await??;
-
+    if restarting && driver.durability.is_some() {
+        driver
+            .settle_before_restart(HostTime(driver.clock.now_ns()))
+            .await?;
         driver.announce_restart()?;
         let _ = timeout(RESTART_DRAIN_TIMEOUT, async {
             while workers.join_next().await.is_some() {}
@@ -207,7 +221,6 @@ async fn serve_room(
         endpoint.close(VarInt::from_u32(RESTART_CLOSE_CODE), b"service restart");
         workers.shutdown().await;
         endpoint.wait_idle().await;
-        drop(store);
     } else {
         workers.shutdown().await;
     }
@@ -257,10 +270,20 @@ struct Driver {
     members: HashMap<Id, Peer>,
     source_admissions: AdmissionLimits<IpAddr>,
     source_resumes: AdmissionLimits<IpAddr>,
+    durability: Option<Durability>,
 }
 
 impl Driver {
-    fn settle_before_restart(&mut self, now: HostTime) -> Result<(), QuicServerError> {
+    fn timer_wait(&self, now: HostTime) -> Option<Duration> {
+        self.room
+            .next_tick_at()
+            .into_iter()
+            .chain(self.durability.as_ref().and_then(Durability::due_at))
+            .min()
+            .map(|deadline| Duration::from_nanos(deadline.0.saturating_sub(now.0)))
+    }
+
+    async fn settle_before_restart(&mut self, now: HostTime) -> Result<(), QuicServerError> {
         self.sample_deputies();
         // Apply observed departures before taking the snapshot. No queued
         // client intent is processed once the shutdown signal has won.
@@ -268,7 +291,7 @@ impl Driver {
             (self.room.is_host(peer.client_id) && explicitly_left(&peer.connection)).then_some(task)
         });
         if let Some(task) = leaving_host {
-            self.disconnect(task, now)?;
+            self.disconnect(task, now).await?;
         }
         let departed: Vec<_> = self
             .members
@@ -276,9 +299,13 @@ impl Driver {
             .filter_map(|(&task, peer)| peer.connection.close_reason().is_some().then_some(task))
             .collect();
         for task in departed {
-            self.disconnect(task, now)?;
+            self.disconnect(task, now).await?;
         }
-        self.tick(now)
+        self.room.handle(RoomInput::Tick { now })?;
+        if let Some(durability) = &mut self.durability {
+            durability.commit(&mut self.room, &self.clock).await?;
+        }
+        Ok(())
     }
 
     fn announce_restart(&mut self) -> Result<(), RoomError> {
@@ -304,7 +331,7 @@ impl Driver {
         Ok(())
     }
 
-    fn advance(
+    async fn advance(
         &mut self,
         events: &mut mpsc::Receiver<Event>,
         event: Option<Event>,
@@ -316,8 +343,8 @@ impl Driver {
             .is_none_or(|deadline| deadline > now)
         {
             return match event {
-                Some(event) => self.dispatch(event, now),
-                None => self.tick(now),
+                Some(event) => self.dispatch(event, now).await,
+                None => self.tick(now).await,
             };
         }
         // Use the state received before the deadline, including readiness.
@@ -342,7 +369,7 @@ impl Driver {
                     Event::Control { received_at, .. } | Event::Probe { received_at, .. }
                         if *received_at < deadline =>
                     {
-                        self.dispatch(event, before_deadline)?
+                        self.dispatch(event, before_deadline).await?
                     }
                     _ => deferred.push(event),
                 }
@@ -358,23 +385,22 @@ impl Driver {
                     .then_some(task)
             });
             if let Some(task) = explicit_host {
-                self.disconnect(task, deadline)?;
+                self.disconnect(task, deadline).await?;
             } else {
                 self.sample_deputies();
-                self.tick(deadline)?;
+                self.tick(deadline).await?;
             }
         }
-        self.tick(now)?;
+        self.tick(now).await?;
         for event in pending {
-            self.dispatch(event, now)?;
+            self.dispatch(event, now).await?;
         }
         Ok(())
     }
 
-    fn tick(&mut self, now: HostTime) -> Result<(), QuicServerError> {
+    async fn tick(&mut self, now: HostTime) -> Result<(), QuicServerError> {
         self.room.handle(RoomInput::Tick { now })?;
-        self.flush();
-        Ok(())
+        self.publish().await
     }
 
     fn sample_deputies(&mut self) {
@@ -387,7 +413,7 @@ impl Driver {
         }
     }
 
-    fn dispatch(&mut self, event: Event, now: HostTime) -> Result<(), QuicServerError> {
+    async fn dispatch(&mut self, event: Event, now: HostTime) -> Result<(), QuicServerError> {
         match event {
             Event::Join {
                 task,
@@ -423,7 +449,7 @@ impl Driver {
                     Ok(budget) => budget,
                     Err(error) => {
                         let _ = accepted.send(Err(error));
-                        return Ok(());
+                        return self.persist().await;
                     }
                 };
                 let prior = self
@@ -448,9 +474,9 @@ impl Driver {
                     },
                 );
                 if accepted.send(Ok(control_budget)).is_err() {
-                    return self.disconnect(task, now);
+                    return self.disconnect(task, now).await;
                 }
-                self.flush();
+                self.publish().await?;
             }
             Event::Control {
                 task,
@@ -461,7 +487,7 @@ impl Driver {
                     return Ok(());
                 };
                 if peer.connection.close_reason().is_some() {
-                    return self.disconnect(task, now);
+                    return self.disconnect(task, now).await;
                 }
                 if let Err(error) = self
                     .room
@@ -475,9 +501,9 @@ impl Driver {
                     } else {
                         close_protocol(&peer.connection);
                     }
-                    return self.disconnect(task, now);
+                    return self.disconnect(task, now).await;
                 }
-                self.flush();
+                self.publish().await?;
             }
             Event::Probe {
                 task,
@@ -508,22 +534,33 @@ impl Driver {
         Ok(())
     }
 
-    fn disconnect(&mut self, task: Id, now: HostTime) -> Result<(), QuicServerError> {
+    async fn disconnect(&mut self, task: Id, now: HostTime) -> Result<(), QuicServerError> {
         if let Some(peer) = self.members.remove(&task) {
             let explicit = explicitly_left(&peer.connection);
             if explicit && self.room.is_host(peer.client_id) {
                 self.sample_deputies();
             }
             self.room.transport_closed(peer.client_id, now, explicit)?;
-            self.flush();
+            self.publish().await?;
         }
         Ok(())
     }
 
-    fn flush(&mut self) {
+    async fn publish(&mut self) -> Result<(), QuicServerError> {
+        self.persist().await?;
         for peer in self.members.values_mut() {
             Self::flush_peer(&mut self.room, peer);
         }
+        Ok(())
+    }
+
+    async fn persist(&mut self) -> Result<(), QuicServerError> {
+        if let Some(durability) = &mut self.durability {
+            durability
+                .before_publish(&mut self.room, &self.clock)
+                .await?;
+        }
+        Ok(())
     }
 
     fn flush_peer(room: &mut Room, peer: &mut Peer) {

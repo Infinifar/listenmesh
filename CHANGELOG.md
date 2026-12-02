@@ -45,6 +45,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   pacing, and a minimum deputy tenure preserved through reconnect and restart.
 - Per-room drift medians over recent distinct responders and a PipeWire
   playback check for host loss, link interruption and planned restart.
+- Persistent room snapshots in redb with a configurable crash-loss revision
+  bound and restart recovery that preserves the client's revision floor.
 
 ### Changed
 

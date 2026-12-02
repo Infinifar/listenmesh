@@ -46,6 +46,10 @@ process lock at the workspace MSRV, and `tempfile` 3.27 to replace checkpoints
 atomically. Linux uses `rustix` 1.1 to read the cross-process monotonic
 timestamp. [ADR-0010](adr/0010-planned-restart-checkpoints.md) · [fs4](https://docs.rs/fs4/1.1.1/fs4/) · [tempfile](https://docs.rs/tempfile/3.27.0/tempfile/) · [rustix](https://docs.rs/rustix/1.1.6/rustix/time/)
 
+Write-behind uses [redb 2.6.4](https://docs.rs/crate/redb/2.6.4) for atomic
+room snapshots and revision ceilings at the current MSRV.
+[ADR-0011](adr/0011-write-behind-room-storage.md)
+
 ## Local WAV playback (M1)
 
 | Crate | Version | Role |
@@ -76,7 +80,6 @@ The media path is recorded in [ADR-0008](adr/0008-local-wav-playback.md).
 | [opus](https://crates.io/crates/opus) | — | M2+ | Encoded chunks for the `control+relay` profile. |
 | [tracing](https://crates.io/crates/tracing) | — | M3+ | Structured logs for operations such as reconnect and authority changes. |
 | [uniffi](https://crates.io/crates/uniffi) | — | M4 | Swift/Kotlin bindings for `lmp-core`. |
-| embedded KV store (redb-style) | — | M4 | Write-behind room persistence; selection via ADR (#13). |
 
 ## Reference only (read, do not depend)
 

@@ -497,6 +497,156 @@ async fn planned_restart_delivers_the_notice_and_restores_authority_and_playback
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_server_recovers_within_its_revision_window() -> TestResult {
+    use std::process::Stdio;
+
+    use quinn::rustls::pki_types::CertificateDer;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    use tokio::process::Command;
+
+    let dir = tempfile::tempdir()?;
+    let certificate = dir.path().join("room.der");
+    let state = dir.path().join("state");
+    let room = RoomId("crash-recovery".into());
+    let start = async |bind: SocketAddr, revisions: u32, delay_ms: u64| {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_lmp"))
+            .arg("serve")
+            .arg(bind.to_string())
+            .arg(&room.0)
+            .arg(NAME)
+            .arg(&certificate)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--checkpoint-revs")
+            .arg(revisions.to_string())
+            .arg("--checkpoint-ms")
+            .arg(delay_ms.to_string())
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdout = server.stdout.take().ok_or("missing server stdout")?;
+        let line = timeout(BUDGET, BufReader::new(stdout).lines().next_line())
+            .await??
+            .ok_or("server ended before listening")?;
+        let target = line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("listening="))
+            .ok_or("missing listening address")?
+            .parse::<SocketAddr>()?;
+        Ok::<_, Box<dyn Error>>((server, target))
+    };
+    let (mut server, target) = start(loopback(), 3, 60_000).await?;
+    let pinned = tokio::fs::read(&certificate).await?;
+    let endpoint = client_endpoint(loopback(), CertificateDer::from(pinned.clone()))?;
+    let host_id = ClientId([61; 16]);
+    let mut host = QuicSession::connect(&endpoint, target, NAME, room.clone(), host_id).await?;
+    for client_seq in 1..=22 {
+        host.send(ClientMessage::Suggest(Suggest {
+            track: Content {
+                provider: "local".into(),
+                id: client_seq.to_string(),
+                duration_hint: None,
+                fingerprint: None,
+            },
+            client_seq,
+        }))
+        .await?;
+    }
+    wait_for(&mut host, |host| {
+        host.snapshot().is_some_and(|room| room.queue.len() == 22)
+    })
+    .await?;
+    let before = host.version().ok_or("missing pre-crash version")?;
+    server.kill().await?;
+
+    let (mut server, _) = start(target, 1, 60_000).await?;
+    assert_eq!(tokio::fs::read(&certificate).await?, pinned);
+    timeout(BUDGET, host.reconnect(&endpoint, target, NAME)).await??;
+    let after = host.version().ok_or("missing recovered version")?;
+    assert_eq!(after.0.0, before.0.0 + 1);
+    assert!(after.1 > before.1);
+    let snapshot = host.snapshot().ok_or("missing recovered snapshot")?;
+    assert_eq!(snapshot.host, Some(host_id));
+    assert_eq!(22 - snapshot.queue.len(), 3);
+    for (i, track) in snapshot.queue.iter().enumerate() {
+        assert_eq!(track.content.id, (i + 1).to_string());
+    }
+
+    server.kill().await?;
+    let (mut server, _) = start(target, 3, 40).await?;
+    timeout(BUDGET, host.reconnect(&endpoint, target, NAME)).await??;
+    let next = host.version().ok_or("missing second recovery version")?;
+    assert_eq!(next.0.0, after.0.0 + 1);
+    assert!(next.1 > after.1);
+    host.send(ClientMessage::Suggest(Suggest {
+        track: Content {
+            provider: "local".into(),
+            id: "idle-checkpoint".into(),
+            duration_hint: None,
+            fingerprint: None,
+        },
+        client_seq: 23,
+    }))
+    .await?;
+    let has_idle_track = |host: &mut QuicSession| {
+        host.snapshot()
+            .and_then(|room| room.queue.last())
+            .is_some_and(|track| track.content.id == "idle-checkpoint")
+    };
+    wait_for(&mut host, has_idle_track).await?;
+    sleep(Duration::from_millis(300)).await;
+    server.kill().await?;
+
+    let (mut server, _) = start(target, 3, 60_000).await?;
+    timeout(BUDGET, host.reconnect(&endpoint, target, NAME)).await??;
+    assert!(
+        has_idle_track(&mut host),
+        "idle timer did not checkpoint the track"
+    );
+    let deputy_id = ClientId([62; 16]);
+    let mut deputy = QuicSession::connect(&endpoint, target, NAME, room.clone(), deputy_id).await?;
+    deputy
+        .send(ClientMessage::SetReady(SetReady {
+            ready: true,
+            buffered_until: Some(PosMs(120_000)),
+        }))
+        .await?;
+    wait_for(&mut deputy, |deputy| {
+        deputy.snapshot().is_some_and(|room| {
+            room.members
+                .iter()
+                .any(|member| member.client_id == deputy_id && member.ready)
+        })
+    })
+    .await?;
+    let before_handoff = deputy.version().ok_or("missing pre-handoff version")?;
+    sleep(Duration::from_secs(2)).await;
+    drop(host);
+    wait_for(&mut deputy, |deputy| {
+        deputy.snapshot().and_then(|room| room.host) == Some(deputy_id)
+    })
+    .await?;
+    let handoff = deputy.version().ok_or("missing handoff version")?;
+    assert_eq!(handoff.0.0, before_handoff.0.0 + 1);
+    server.kill().await?;
+
+    let (mut server, _) = start(target, 3, 60_000).await?;
+    timeout(BUDGET, deputy.reconnect(&endpoint, target, NAME)).await??;
+    let recovered = deputy
+        .version()
+        .ok_or("missing version after the handoff crash")?;
+    assert_eq!(recovered.0.0, handoff.0.0 + 1);
+    assert!(recovered.1 > handoff.1);
+    assert_eq!(
+        deputy.snapshot().and_then(|room| room.host),
+        Some(deputy_id)
+    );
+    server.kill().await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_host_leave_transfers_authority_and_the_former_host_can_reclaim() -> TestResult {
     let room = RoomId("reclaim".into());

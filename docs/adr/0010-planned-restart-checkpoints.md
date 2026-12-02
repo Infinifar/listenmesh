@@ -38,8 +38,7 @@ Welcome.
 
 Use the same state directory and TLS name on restart. The directory contains
 credentials and should be private to the server account. Unauthenticated
-connections join again as new members. An unexpected process exit can lose
-updates made after the latest checkpoint. Clients that already observed those
-revisions may need a new session. Write-behind persistence and multi-room
-ownership are tracked in [#13](https://github.com/Infinifar/listenmesh/issues/13).
+connections join again as new members. The legacy checkpoint scheme saves on
+planned shutdown. [ADR-0011](0011-write-behind-room-storage.md) defines the redb
+storage that imports these checkpoints and bounds loss on an abrupt exit.
 See [protocol §6.8](../protocol.md#68-server-restart).

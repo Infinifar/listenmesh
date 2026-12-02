@@ -1413,7 +1413,7 @@ mod tests {
             namespace: Some("other-timens".into()),
             nanos: advanced.nanos,
         };
-        store.save_checkpoint(&room.checkpoint(saved_at, Some(boot)))?;
+        store.save_legacy_checkpoint(&room.checkpoint(saved_at, Some(boot)))?;
         drop(store);
 
         let store = RoomStore::open(storage.path())?;
@@ -1427,7 +1427,7 @@ mod tests {
         let now = saved.room_time_after(elapsed)?;
         assert_eq!(now, HostTime(3 * NANOS_PER_SECOND));
         let (_, mut restored) = Room::new(id, RoomConfig::default());
-        restored.restore_checkpoint(saved, now, true)?;
+        restored.restore_checkpoint(saved, room.rev, now, true)?;
         assert_eq!(restored.active, room.active);
         assert_eq!(restored.pending, room.pending);
         assert_eq!(restored.queue, room.queue);
@@ -1482,9 +1482,49 @@ mod tests {
         room.epoch = Epoch(128);
         let saved = room.checkpoint(HostTime(0), None);
         let (_, mut restored) = Room::new(id, config);
-        restored.restore_checkpoint(saved, HostTime(0), false)?;
+        restored.restore_checkpoint(saved, room.rev, HostTime(0), false)?;
         assert_eq!(restored.queue, room.queue);
         assert_eq!(restored.epoch, Epoch(129));
+        Ok(())
+    }
+
+    #[test]
+    fn seek_resume_created_during_restore_uses_a_revision_above_the_ceiling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = RoomId("restore-seek".into());
+        let (_, mut room) = Room::new(id.clone(), RoomConfig::default());
+        admit(&mut room, HOST, None, HostTime(0))?;
+        room.suggest(
+            HOST,
+            Content {
+                provider: "local".into(),
+                id: "playing".into(),
+                duration_hint: None,
+                fingerprint: None,
+            },
+        )?;
+        let playing_at = HostTime(NANOS_PER_SECOND);
+        room.intent(
+            HOST,
+            Intent {
+                action: PlayAction::Play,
+                at_host_time: Some(playing_at),
+            },
+            HostTime(0),
+        )?;
+        room.advance_time(playing_at)?;
+        room.begin_seek(PosMs(1_000), HostTime(2 * NANOS_PER_SECOND), playing_at)?;
+        let saved = room.checkpoint(playing_at, None);
+        let through = Rev(room.rev.0 + 16);
+        let (_, mut restored) = Room::new(id, RoomConfig::default());
+        restored.restore_checkpoint(saved, through, HostTime(8 * NANOS_PER_SECOND), true)?;
+        let resume = restored.pending.ok_or("overdue seek did not resume")?;
+        assert_eq!(resume.base_pos_ms, PosMs(1_000));
+        assert_eq!(resume.rate, Rate::NORMAL);
+        assert!(
+            resume.rev > through,
+            "restore reused a published timeline revision"
+        );
         Ok(())
     }
 
@@ -1546,11 +1586,12 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let store = RoomStore::open(directory.path())?;
-        store.save_checkpoint(&room.checkpoint(stopped_at, None))?;
-        let saved = store.load_checkpoint()?.ok_or("missing checkpoint")?;
+        let database = store.checkpoint_db()?;
+        database.save(&room.checkpoint(stopped_at, None), room.rev)?;
+        let saved = database.load(&id)?.ok_or("missing checkpoint")?;
         let (_, mut restored) = Room::new(id, RoomConfig::default());
         let restore_at = HostTime(NANOS_PER_SECOND);
-        restored.restore_checkpoint(saved, restore_at, false)?;
+        restored.restore_checkpoint(saved.checkpoint, saved.through, restore_at, false)?;
         admit(
             &mut restored,
             deputy,

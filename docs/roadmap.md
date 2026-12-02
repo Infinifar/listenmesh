@@ -152,6 +152,10 @@ Issues: [#7](https://github.com/Infinifar/listenmesh/issues/7),
 
 ## M4 — Scale and SDKs
 
+The native persistent server writes room snapshots to redb with a configurable
+revision bound. The QUIC integration test kills the server process during a
+dirty window and verifies the restored room and its new epoch.
+
 Acceptance criteria:
 
 - Room sharding with consistent hashing; write-behind persistence with bounded

@@ -623,7 +623,12 @@ binding.
 
 Implementation: [#9](https://github.com/Infinifar/listenmesh/issues/9).
 The reference QUIC server maps 1012 to an application close code. See
-[ADR-0010](adr/0010-planned-restart-checkpoints.md) for local checkpoints.
+[ADR-0010](adr/0010-planned-restart-checkpoints.md) for the planned restart
+exchange. After a crash, the persistent server restores its last committed
+snapshot under a new epoch and uses an envelope revision above the largest
+revision it could have published before the crash. The restored queue and
+timeline may reflect earlier revisions within the configured write-behind
+bound. See [ADR-0011](adr/0011-write-behind-room-storage.md).
 
 ---
 

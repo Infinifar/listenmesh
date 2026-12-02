@@ -1,4 +1,4 @@
-//! Room state that survives a planned server restart.
+//! Room state that survives server restart or migration.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,8 +15,6 @@ impl BootTime {
     pub(crate) fn sample() -> Option<Self> {
         #[cfg(target_os = "linux")]
         {
-            use rustix::time::{ClockId, clock_gettime};
-
             let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
             let id = boot.trim();
             if id.len() != 36 {
@@ -27,20 +25,39 @@ impl BootTime {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => return None,
             };
-            let time = clock_gettime(ClockId::Monotonic);
-            let nanos = u64::try_from(time.tv_sec)
-                .ok()?
-                .checked_mul(NANOS_PER_SECOND)?
-                .checked_add(u64::try_from(time.tv_nsec).ok()?)?;
             Some(Self {
                 id: id.into(),
                 namespace,
-                nanos,
+                nanos: monotonic_nanos()?,
             })
         }
         #[cfg(not(target_os = "linux"))]
         None
     }
+
+    pub(crate) fn resample(&self) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            Some(Self {
+                id: self.id.clone(),
+                namespace: self.namespace.clone(),
+                nanos: monotonic_nanos()?,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn monotonic_nanos() -> Option<u64> {
+    use rustix::time::{ClockId, clock_gettime};
+
+    let time = clock_gettime(ClockId::Monotonic);
+    u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(NANOS_PER_SECOND)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -71,6 +88,14 @@ pub(crate) struct ElectionCheckpoint {
 }
 
 impl Checkpoint {
+    pub(crate) const fn room_id(&self) -> &RoomId {
+        &self.room
+    }
+
+    pub(crate) const fn version(&self) -> (Epoch, Rev) {
+        (self.epoch, self.rev)
+    }
+
     pub(crate) fn elapsed_to(&self, current: Option<&BootTime>) -> Option<u64> {
         let saved = self.boot_time.as_ref()?;
         let current = current
@@ -88,6 +113,10 @@ impl Checkpoint {
 }
 
 impl Room {
+    pub(crate) const fn version(&self) -> (Epoch, Rev) {
+        (self.epoch, self.rev)
+    }
+
     pub(crate) fn checkpoint(
         &self,
         room_time: HostTime,
@@ -138,6 +167,7 @@ impl Room {
     pub(crate) fn restore_checkpoint(
         &mut self,
         saved: Checkpoint,
+        published_through: Rev,
         now: HostTime,
         comparable_clock: bool,
     ) -> Result<(), RoomError> {
@@ -181,7 +211,9 @@ impl Room {
             .checked_add(1)
             .map(Epoch)
             .ok_or(RoomError::CounterExhausted)?;
-        let rev = increment_rev(saved.rev)?;
+        // Catching up expired timers can create a new timeline while restoring.
+        // Its revision must come from above the pre-crash publication ceiling.
+        let rev = increment_rev(saved.rev.max(published_through))?;
         let queue_budget = self.queue_frame_budget.ok_or(RoomError::SnapshotTooLarge)?;
         if !saved.queue.is_empty() {
             // The envelope epoch can grow independently of the saved queue.

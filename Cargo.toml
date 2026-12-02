@@ -47,6 +47,9 @@ fs4 = "1.1"
 rustix = "1.1"
 tempfile = "3.27"
 
+# Revision-bounded room checkpoints (ADR-0011).
+redb = "2.6.4"
+
 # Local WAV playback (ADR-0008).
 audioadapter-buffers = "5.2"
 cpal = { version = "0.18.2", default-features = false }

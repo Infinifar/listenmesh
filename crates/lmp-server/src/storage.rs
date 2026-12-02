@@ -1,8 +1,9 @@
-//! Local, single-owner storage for a planned restart.
+//! Local durable checkpoints and TLS credentials for room owners.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use lmp_core::codec::MAX_MESSAGE_SIZE;
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -10,13 +11,37 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::room::checkpoint::{Checkpoint, ElectionCheckpoint};
 
+pub(crate) mod database;
+
+use database::CheckpointDb;
+
 const CHECKPOINT: &str = "room.postcard";
+const ROOMS: &str = "rooms.redb";
 const IDENTITY: &str = "identity.postcard";
 const ROOM_FORMAT_V1: &[u8] = b"LMP-room\x01";
 const ROOM_FORMAT: &[u8] = b"LMP-room\x02";
 const IDENTITY_FORMAT: &[u8] = b"LMP-tls\x01";
 const MAX_STATE_BYTES: usize = 8 * MAX_MESSAGE_SIZE;
 const MAX_IDENTITY_BYTES: usize = 64 * 1024;
+
+/// Revision bound and scheduled delay for durable room snapshots.
+#[derive(Clone, Copy, Debug)]
+pub struct WriteBehindConfig {
+    /// Maximum published revisions that a crash can roll back. Zero commits
+    /// each revision before publication.
+    pub max_revisions: u32,
+    /// Time from the first dirty revision until a checkpoint is submitted.
+    pub max_delay: Duration,
+}
+
+impl Default for WriteBehindConfig {
+    fn default() -> Self {
+        Self {
+            max_revisions: 16,
+            max_delay: Duration::from_secs(1),
+        }
+    }
+}
 
 /// State could not be read, written or exclusively owned.
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +70,14 @@ pub enum StorageError {
         path: PathBuf,
         /// Validation failure.
         reason: &'static str,
+    },
+    /// Opening, reading or committing the embedded database failed.
+    #[error("could not access room database at {path}: {source}")]
+    Database {
+        /// Database file affected.
+        path: PathBuf,
+        /// Underlying database error.
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
     /// The stored TLS identity already exists.
     #[error("TLS identity already exists at {0}")]
@@ -165,13 +198,21 @@ impl RoomStore {
         decode(data, &path).map(Some)
     }
 
-    pub(crate) fn save_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), StorageError> {
+    #[cfg(test)]
+    pub(crate) fn save_legacy_checkpoint(
+        &self,
+        checkpoint: &Checkpoint,
+    ) -> Result<(), StorageError> {
         self.save(
             CHECKPOINT,
             ROOM_FORMAT,
             MAX_STATE_BYTES,
             &(checkpoint, &checkpoint.election),
         )
+    }
+
+    pub(crate) fn checkpoint_db(&self) -> Result<CheckpointDb, StorageError> {
+        CheckpointDb::open(self.directory.join(ROOMS))
     }
 
     fn load<T: DeserializeOwned>(
@@ -208,13 +249,16 @@ impl RoomStore {
         io_at(output.write_all(&data), &path)?;
         io_at(output.as_file().sync_all(), &path)?;
         io_at(output.persist(&path).map_err(|error| error.error), &path)?;
-        #[cfg(unix)]
-        io_at(
-            File::open(&self.directory).and_then(|dir| dir.sync_all()),
-            &self.directory,
-        )?;
-        Ok(())
+        sync_directory(&self.directory)
     }
+}
+
+fn sync_directory(path: &Path) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    io_at(File::open(path).and_then(|dir| dir.sync_all()), path)?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn read(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, StorageError> {
@@ -278,7 +322,7 @@ mod tests {
             .load_checkpoint()?
             .ok_or("missing old-format checkpoint")?;
         let (_, mut restored) = Room::new(id, RoomConfig::default());
-        restored.restore_checkpoint(saved, HostTime(0), false)?;
+        restored.restore_checkpoint(saved, room.version().1, HostTime(0), false)?;
         assert_eq!(restored.snapshot(), room.snapshot());
         Ok(())
     }

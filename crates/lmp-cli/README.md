@@ -86,6 +86,12 @@ TLS identity and restores the room at a new epoch. Connected players keep
 rendering during the restart and rejoin after the hint and backoff. Protect
 the directory as it contains the server's private key and resume credentials.
 
+After an abrupt exit, the same command recovers the latest committed snapshot.
+The server allows up to 16 uncommitted revisions and schedules a write after
+one second. Set `--checkpoint-revs` or `--checkpoint-ms` to change these values.
+Set either to zero to commit every changed revision before publishing it.
+The first start with redb can import a prior `room.postcard` checkpoint.
+
 ## Measure two machines on a LAN
 
 Build the release binary and generate the fixture from the workspace root.
