@@ -1,0 +1,28 @@
+[package]
+name = "lmp-ffi"
+description = "Typed Swift and Kotlin bindings for the ListenMesh Protocol core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[[bin]]
+name = "lmp-bindgen"
+path = "src/bin/lmp-bindgen.rs"
+required-features = ["bindgen"]
+
+[dependencies]
+lmp-core.workspace = true
+thiserror.workspace = true
+uniffi.workspace = true
+
+[lints]
+workspace = true

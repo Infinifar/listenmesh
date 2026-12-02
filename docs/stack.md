@@ -74,6 +74,14 @@ existing `ring` SHA-256 implementation fingerprint canonical validation code.
 A standard-library Python codec uses the generated fixtures independently.
 The interoperability runner uses the workspace's existing Tokio and QUIC stack.
 
+## Swift and Kotlin SDK (M4)
+
+`lmp-ffi` uses [UniFFI 0.32.2](https://mozilla.github.io/uniffi-rs/0.32/) for
+the typed native boundary and binding generation. Kotlin loads its native
+library through [JNA 5.18.1](https://central.sonatype.com/artifact/net.java.dev.jna/jna/5.18.1).
+The `lmp-core` crate owns the wire types, codec and timing algorithms.
+[ADR-0014](adr/0014-uniffi-sdk.md)
+
 ## Local WAV playback (M1)
 
 | Crate | Version | Role |
@@ -103,7 +111,6 @@ The media path is recorded in [ADR-0008](adr/0008-local-wav-playback.md).
 | [rkyv](https://crates.io/crates/rkyv) | — | later | Zero-copy decoding on hot paths (relay profile) if profiling justifies it; postcard stays the canonical encoding. |
 | [opus](https://crates.io/crates/opus) | — | M2+ | Encoded chunks for the `control+relay` profile. |
 | [tracing](https://crates.io/crates/tracing) | — | M3+ | Structured logs for operations such as reconnect and authority changes. |
-| [uniffi](https://crates.io/crates/uniffi) | — | M4 | Swift/Kotlin bindings for `lmp-core`. |
 
 ## Reference only (read, do not depend)
 

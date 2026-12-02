@@ -1,0 +1,122 @@
+# ListenMesh SDK
+
+The Swift and Kotlin SDK exposes typed LMP messages in both directions, the
+canonical envelope codec, room-clock estimation, timeline projection and drift
+correction. The implementation uses `lmp-core` for the wire format and timing.
+Applications supply the network connection, media decoder and audio output.
+
+## Generate bindings
+
+From the workspace root with Rust and Python 3 available
+
+```sh
+python3 -B sdk/build.py
+```
+
+The default output is `target/listenmesh-sdk`. Use `--out-dir` for a different
+dedicated output directory. A successful build replaces the full SDK there,
+including any Android libraries from an earlier invocation. Use the generated
+sources and native library from the same build. The output includes both project
+license texts.
+
+| Directory | Contents |
+|---|---|
+| `native/` | Rust dynamic library for the build host |
+| `swift/` | `ListenMesh.swift`, C header and `ListenMeshFFI.modulemap` |
+| `kotlin/` | Sources in `io.github.infinifar.listenmesh` |
+
+## Consume the SDK
+
+### Swift
+
+Compile the source in `swift/` as the `ListenMesh` module and expose the adjacent
+`ListenMeshFFI.modulemap` to Clang. Link the Rust library from `native/`. The
+[Swift smoke test](smoke.py) builds the module and links a separate consumer.
+
+```swift
+import ListenMesh
+
+let clock = LocalClock()
+let probe = ClientEnvelope(
+    version: protocolVersion(), epoch: 0, revision: 0,
+    body: .probe(Probe(seq: 1, t0: clock.nowNs()))
+)
+let bytes = try encodeClientEnvelope(envelope: probe)
+```
+
+An Apple device build needs a Rust library for its Apple target. On a Mac with
+Xcode, build static libraries for the device and simulator using the same
+workspace revision.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+cargo rustc --locked -p lmp-ffi --lib --release --target aarch64-apple-ios --crate-type staticlib
+cargo rustc --locked -p lmp-ffi --lib --release --target aarch64-apple-ios-sim --crate-type staticlib
+```
+
+To use an XCFramework, pass each static library to `xcodebuild -create-xcframework`
+with the generated header directory. Copy the generated modulemap to
+`module.modulemap` in that directory and keep `ListenMesh.swift` in your Swift
+target. See the [UniFFI Xcode integration guide](https://mozilla.github.io/uniffi-rs/0.32/swift/xcode.html).
+
+### Kotlin
+
+Add the generated sources under `kotlin/io/` to your Kotlin source set and
+depend on `net.java.dev.jna:jna:5.18.1`. On a desktop JVM, make the native
+library discoverable, for example with `-Djna.library.path` pointed at `native/`.
+The smoke test compiles the generated sources into a JAR and then uses that JAR
+from a separate consumer.
+
+```kotlin
+import io.github.infinifar.listenmesh.*
+
+LocalClock().use { clock ->
+    val probe = ClientEnvelope(
+        protocolVersion(), 0uL, 0uL,
+        ClientMessage.Probe(Probe(1u, clock.nowNs()))
+    )
+    val bytes = encodeClientEnvelope(probe)
+}
+```
+
+For Android, install the NDK and `cargo-ndk`, then build the API 23 native
+libraries for `arm64-v8a` and `x86_64`.
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+python3 -B sdk/build.py --android
+```
+
+Include the generated `kotlin/jniLibs/` tree in your app's native libraries and
+use `net.java.dev.jna:jna:5.18.1@aar` for its Android runtime.
+
+### Timing and identity
+
+Use one `LocalClock` for both the send and receive timestamps of a probe.
+`RoomClockEstimator` consumes matched replies and converts between local and
+room-clock nanoseconds. Clear it on reconnect. Pass room time to `positionAt`
+to derive the media position in milliseconds. Feed simultaneous measured and
+expected positions to `PlaybackDriftController` and call `finishSeek` when a
+corrective seek has settled. Release Kotlin native clock and drift objects
+with `use` or `close`.
+
+The codec operates on complete envelopes before transport framing. Use
+`clientIdFromBytes` to validate the length of a client ID before constructing
+messages for a new connection and `clientIdToBytes` to recover its wire bytes.
+Client IDs compare by value and can serve as map keys. For Kotlin fingerprint
+and extension payloads, use `contentEquals` to compare the byte arrays.
+Epochs, revisions, and nanosecond timestamps retain their full unsigned width
+in both SDKs.
+
+## Run the language tests
+
+With Swift on the path, or Kotlin and Java on the path plus the JNA JAR
+
+```sh
+python3 -B sdk/smoke.py swift
+python3 -B sdk/smoke.py kotlin --jna /path/to/jna-5.18.1.jar
+```
+
+Each test compiles a separate consumer, runs the accepted and rejected wire
+vectors, and checks clock mapping, timeline projection and the drift controller.
+The CI suite runs both host consumers on Linux.

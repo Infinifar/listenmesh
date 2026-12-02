@@ -45,7 +45,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -85,6 +85,36 @@ jobs:
             python3 -B crates/lmp-conformance/check_wire_change.py "$BASE_SHA"
           fi
 
+  sdk:
+    name: Swift and Kotlin SDK
+    runs-on: ubuntu-latest
+    container: swift:6.3.2-noble
+    steps:
+      - run: apt-get update -qq && apt-get install -y --no-install-recommends build-essential curl git python3 unzip
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.PINNED_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Kotlin and JNA for SDK tests
+        shell: bash
+        run: |
+          curl --fail --location --silent --show-error --retry 2 \
+            -o "$RUNNER_TEMP/kotlin.zip" https://github.com/JetBrains/kotlin/releases/download/v2.4.21/kotlin-compiler-2.4.21.zip
+          printf '%s  %s\n' 7cc140e76daf416a0424a5557f99afd7ca89ebd463ea1101261e3e01c33e75cd "$RUNNER_TEMP/kotlin.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
+          curl --fail --location --silent --show-error --retry 2 \
+            -o "$RUNNER_TEMP/jna.jar" https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar
+          printf '%s  %s\n' 260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557 "$RUNNER_TEMP/jna.jar" | sha256sum --check
+      - run: python3 -B sdk/build.py
+      - run: python3 -B sdk/smoke.py swift
+      - run: python3 -B sdk/smoke.py kotlin --jna "$RUNNER_TEMP/jna.jar"
+
   doc:
     name: rustdoc
     runs-on: ubuntu-latest
@@ -110,5 +140,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       # `+toolchain` overrides rust-toolchain.toml.
-      - run: cargo +${{ env.MSRV }} check --workspace --all-targets --locked
-      - run: cargo +${{ env.MSRV }} test --workspace --locked
+      - run: cargo +${{ env.MSRV }} check --workspace --all-targets --all-features --locked
+      - run: cargo +${{ env.MSRV }} test --workspace --all-features --locked

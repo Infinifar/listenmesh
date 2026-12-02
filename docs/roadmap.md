@@ -170,6 +170,10 @@ canonical wire bytes with an independent Python codec. Its native QUIC runner
 exercises join, seek suspension, host failover and planned restart against
 separate server and client processes.
 
+The [Swift and Kotlin SDK](../sdk/README.md) exposes the core message, clock,
+timeline and drift APIs through UniFFI. Both host consumers pass the wire
+vectors, and Android libraries build for arm64-v8a and x86_64.
+
 Acceptance criteria:
 
 - Room sharding with consistent hashing; write-behind persistence with bounded
