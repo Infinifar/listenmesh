@@ -29,6 +29,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   two-client playback demonstration.
 - `lmp-core`: derive media position from a timeline and room-clock time with
   fixed-point rate scaling and saturation.
+- `lmp-client`: adaptive clock probing and local activation of scheduled
+  timelines, exercised together in a two-client play and pause simulation.
 
 ### Fixed
 

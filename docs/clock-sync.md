@@ -123,8 +123,19 @@ Both directions saturate at the `u64` range instead of panicking.
 The cold-start burst is sized for the `< 3 s` convergence target: 10 samples within
 1 s give an offset within the δ/2 bound of the best sample (test
 `cold_start_offset_converges_within_burst` asserts < 2 ms under typical jitter).
-Steady state meets `≤ 1 datagram/s/client`. The exact jitter thresholds are defined
-with the scheduler implementation ([#2](https://github.com/Infinifar/listenmesh/issues/2)).
+In steady state the client sends at most one probe datagram per second. The
+[reference scheduler](../crates/lmp-client/src/probe.rs) starts immediately
+after `Welcome` and spaces subsequent probes from the actual send time. It
+matches replies by sequence number and echoed send timestamp, and expires each
+unanswered probe after 2 s.
+
+The scheduler raises the rate to 10 Hz after three consecutive losses, an RTT
+change of at least 8 ms between successive accepted probes, or a residual RMS
+increase of at least 1 ms to at least 2 ms. A reply counts as quiet when the RTT
+changes by at most 4 ms and the RMS grows by at most 0.5 ms. The scheduler
+returns to 1 Hz after 2 s of quiet replies. Loss or a new noisy reply restarts
+the hold period. Watching residual growth lets the rate fall even when old
+jitter remains in the estimator window.
 
 ## 6. Resets
 

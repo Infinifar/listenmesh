@@ -247,6 +247,9 @@ version = "0.0.0"
 [[package]]
 name = "lmp-client"
 version = "0.0.0"
+dependencies = [
+ "lmp-core",
+]
 
 [[package]]
 name = "lmp-conformance"

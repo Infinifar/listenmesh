@@ -37,6 +37,11 @@ Issues: [#1](https://github.com/Infinifar/listenmesh/issues/1).
 
 ## M1 — Two clients, one room
 
+The reference client has a probe scheduler and a local timeline scheduler.
+A deterministic test feeds both clients clock replies and scheduled play and
+pause updates, then checks that each transition is within 1 ms of its target
+and that the two clients transition within 1 ms of each other in simulated time.
+
 Acceptance criteria:
 
 - QUIC transport (quinn): control stream + probe datagrams (`protocol.md` §2.2).
