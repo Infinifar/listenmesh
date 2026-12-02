@@ -507,11 +507,21 @@ fn mapping_saturates_instead_of_panicking() {
     };
     assert_eq!(e.local_to_room(0), HostTime(0));
     let e = Estimate {
-        offset_ns: 1e30,
+        offset_ns: f64::MAX,
         ..e
     };
     assert_eq!(e.local_to_room(u64::MAX), HostTime(u64::MAX));
     assert_eq!(e.room_to_local(HostTime(0)), 0);
+
+    // A degenerate slope makes the inverse offset infinite.
+    let e = Estimate {
+        reference_local: 1,
+        offset_ns: 0.0,
+        skew_ppm: -1e6,
+        skew_estimated: true,
+        ..e
+    };
+    assert_eq!(e.room_to_local(HostTime(2)), u64::MAX);
 }
 
 #[test]

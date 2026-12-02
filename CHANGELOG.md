@@ -29,3 +29,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   two-client playback demonstration.
 - `lmp-core`: derive media position from a timeline and room-clock time with
   fixed-point rate scaling and saturation.
+
+### Fixed
+
+- `lmp-core`: saturate both clock mappings when an extreme offset or a
+  degenerate inverse would overflow the intermediate sum.

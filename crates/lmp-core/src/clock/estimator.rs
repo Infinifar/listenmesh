@@ -151,7 +151,7 @@ impl Estimate {
     /// Maps a local monotonic time to the room clock (saturating).
     #[must_use]
     pub fn local_to_room(&self, local: u64) -> HostTime {
-        let room = f64_to_i128(self.offset_at(local)) + i128::from(local);
+        let room = i128::from(local).saturating_add(f64_to_i128(self.offset_at(local)));
         HostTime(saturate_u64(room))
     }
 
@@ -162,7 +162,7 @@ impl Estimate {
         // room − ref = u·(1 + s) + offset_ns, where u = local − ref.
         let s = self.skew_ppm * 1e-6;
         let u = (diff_f64(room.0, self.reference_local) - self.offset_ns) / (1.0 + s);
-        saturate_u64(i128::from(self.reference_local) + f64_to_i128(u))
+        saturate_u64(i128::from(self.reference_local).saturating_add(f64_to_i128(u)))
     }
 }
 
