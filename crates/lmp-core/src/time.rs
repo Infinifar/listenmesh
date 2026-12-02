@@ -7,8 +7,8 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// A point on the **room clock**, in nanoseconds since an arbitrary,
-/// per-epoch origin chosen by the server.
+/// A point on the **room clock**, in nanoseconds since an arbitrary origin chosen
+/// by the server.
 ///
 /// The room clock is the server's monotonic clock. It is only guaranteed to
 /// be continuous within one connection: a server restart or room migration

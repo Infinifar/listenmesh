@@ -27,3 +27,5 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   error < 5 ppm.
 - Draft v0 protocol specification, six proposed ADRs, and a roadmap for the
   two-client playback demonstration.
+- `lmp-core`: derive media position from a timeline and room-clock time with
+  fixed-point rate scaling and saturation.
