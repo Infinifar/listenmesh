@@ -316,6 +316,90 @@ fn intent(action: PlayAction) -> ClientMessage {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_host_leave_transfers_authority_and_the_former_host_can_reclaim() -> TestResult {
+    let room = RoomId("reclaim".into());
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let server = server_endpoint(
+        loopback(),
+        tls.cert.der().clone(),
+        PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+    )?;
+    let target = server.local_addr()?;
+    let server_task = tokio::spawn(serve(server.clone(), room.clone(), RoomConfig::default()));
+    let host_endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let guest_endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let host_id = ClientId([24; 16]);
+    let guest_id = ClientId([25; 16]);
+    let mut host =
+        QuicSession::connect(&host_endpoint, target, NAME, room.clone(), host_id).await?;
+    let mut guest =
+        QuicSession::connect(&guest_endpoint, target, NAME, room.clone(), guest_id).await?;
+    guest
+        .send(ClientMessage::SetReady(SetReady {
+            ready: true,
+            buffered_until: None,
+        }))
+        .await?;
+    wait_for(&mut host, |host| {
+        host.snapshot().is_some_and(|snapshot| {
+            snapshot
+                .members
+                .iter()
+                .any(|member| member.client_id == guest_id && member.ready)
+        })
+    })
+    .await?;
+    let initial_epoch = host.version().ok_or("missing initial version")?.0;
+    let timeline = host.snapshot().ok_or("missing initial snapshot")?.timeline;
+
+    host_endpoint.close(0u32.into(), b"explicit host departure");
+    wait_for(&mut guest, |guest| {
+        guest
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.host == Some(guest_id))
+    })
+    .await
+    .map_err(|error| format!("deputy did not become host after departure: {error}"))?;
+    let deputy_epoch = guest.version().ok_or("missing deputy version")?.0;
+    assert_eq!(deputy_epoch.0, initial_epoch.0 + 1);
+    assert_eq!(
+        guest.snapshot().map(|snapshot| snapshot.timeline),
+        Some(timeline)
+    );
+
+    let impostor = QuicSession::connect(&guest_endpoint, target, NAME, room, host_id).await;
+    assert!(
+        impostor.is_err(),
+        "former host identity was accepted without its credential"
+    );
+    host.reconnect(&guest_endpoint, target, NAME).await?;
+    assert_eq!(
+        host.snapshot().and_then(|snapshot| snapshot.host),
+        Some(guest_id)
+    );
+    host.request_host_reclaim().await?;
+    wait_for(&mut guest, |guest| {
+        guest
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.host == Some(host_id))
+    })
+    .await
+    .map_err(|error| format!("authenticated former host did not reclaim: {error}"))?;
+    let reclaimed_epoch = guest.version().ok_or("missing reclaimed version")?.0;
+    assert_eq!(reclaimed_epoch.0, deputy_epoch.0 + 1);
+    assert_eq!(
+        guest.snapshot().map(|snapshot| snapshot.timeline),
+        Some(timeline)
+    );
+
+    drop(host);
+    drop(guest);
+    server.close(0u32.into(), b"test ended");
+    timeout(BUDGET, server_task).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_preserves_playback_until_new_clock_samples_arrive() -> TestResult {
     let room = RoomId("continuous".into());
     let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;

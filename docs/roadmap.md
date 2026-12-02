@@ -114,7 +114,9 @@ Issues: [#10](https://github.com/Infinifar/listenmesh/issues/10),
 
 QUIC clients now authenticate connection replacement and retain their local
 playback schedule through reconnect and clock re-estimation. The demo server
-can require a per-room token for admission.
+can require a per-room token for admission. The room actor elects a buffered
+deputy after host silence or explicit departure, and a former host can reclaim
+authority after authenticating its reconnect within the reclaim window.
 
 Acceptance criteria:
 

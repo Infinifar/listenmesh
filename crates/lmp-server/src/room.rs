@@ -8,10 +8,11 @@ use std::time::Duration;
 use lmp_core::clock::MonotonicClock;
 use lmp_core::codec::{CodecError, MAX_MESSAGE_SIZE, encode, encode_shared};
 use lmp_core::message::{
-    ClientEnvelope, ClientId, ClientMessage, Content, DRIFT_CANARY_EXTENSION, Envelope, Hello,
-    HostMode, Intent, Member, PROTOCOL_VERSION, PlayAction, PlaybackState, Probe, ProbeReply,
-    Profile, QueueChanged, QueueEntry, RESYNC_REQUEST_EXTENSION, Resync, RoomId, ServerMessage,
-    SetReady, Snapshot, Timeline, Welcome,
+    ClientEnvelope, ClientId, ClientMessage, Content, DRIFT_CANARY_EXTENSION, Envelope,
+    HOST_RECLAIM_EXTENSION, Hello, HostChangeReason, HostChanged, HostMode, Intent, Member,
+    PROTOCOL_VERSION, PlayAction, PlaybackState, Probe, ProbeReply, Profile, QueueChanged,
+    QueueEntry, RESYNC_REQUEST_EXTENSION, Resync, RoomId, ServerMessage, SetReady, Snapshot,
+    Timeline, Welcome,
 };
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 use lmp_core::timeline::position_at;
@@ -23,6 +24,8 @@ const MAX_QUEUE_ENTRIES: usize = 128;
 const BEST_EFFORT_LEAD_NS: u64 = 50_000_000;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const MAX_PROBE_HZ: u8 = 10;
+const HOST_SILENCE_NS: u64 = 30 * NANOS_PER_SECOND;
+const HOST_RECLAIM_NS: u64 = 10 * 60 * NANOS_PER_SECOND;
 
 /// Limits for the room mailbox, output queues and membership.
 #[derive(Clone, Copy, Debug)]
@@ -63,7 +66,7 @@ pub enum RoomInput {
         /// The receive time on the server's monotonic room clock.
         now: HostTime,
     },
-    /// A connection left the room.
+    /// A member explicitly left the room.
     Disconnected {
         /// Member whose connection ended.
         client_id: ClientId,
@@ -115,11 +118,47 @@ pub enum RoomError {
 struct Connection {
     member: Member,
     outbox: VecDeque<Arc<[u8]>>,
+    online: bool,
     welcome_pending: bool,
+    pending_host_change: Option<Arc<[u8]>>,
     probe_interval_ns: Option<u64>,
     last_probe_at: Option<HostTime>,
     drift_canary: bool,
     resume_secret: Option<MembershipSecret>,
+    resumed_in: Option<Epoch>,
+    rtt: Option<Duration>,
+}
+
+impl Connection {
+    fn replace_outbox(&mut self, snapshot: &Arc<[u8]>, capacity: usize) {
+        self.outbox.clear();
+        self.outbox.extend(self.pending_host_change.iter().cloned());
+        if self.outbox.len() < capacity {
+            self.outbox.push_back(Arc::clone(snapshot));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HostAuthority {
+    client_id: ClientId,
+    silent_at: HostTime,
+}
+
+impl HostAuthority {
+    fn new(client_id: ClientId, now: HostTime) -> Self {
+        Self {
+            client_id,
+            silent_at: HostTime(now.0.saturating_add(HOST_SILENCE_NS)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReclaimGrant {
+    secret: MembershipSecret,
+    expires_at: HostTime,
+    epoch: Epoch,
 }
 
 #[derive(Debug)]
@@ -148,10 +187,13 @@ pub struct Room {
     inbox: Receiver<RoomInput>,
     epoch: Epoch,
     rev: Rev,
-    host: Option<ClientId>,
+    now: HostTime,
+    host: Option<HostAuthority>,
+    reclaim_grants: BTreeMap<ClientId, ReclaimGrant>,
     members: BTreeMap<ClientId, Connection>,
     queue: Vec<QueueEntry>,
     queue_rev: Rev,
+    readiness_rev: Rev,
     queue_frame_budget: Option<usize>,
     active: Timeline,
     pending: Option<Timeline>,
@@ -174,10 +216,13 @@ impl Room {
             inbox,
             epoch: Epoch(0),
             rev: Rev(0),
+            now: HostTime(0),
             host: None,
+            reclaim_grants: BTreeMap::new(),
             members: BTreeMap::new(),
             queue: Vec::new(),
             queue_rev: Rev(0),
+            readiness_rev: Rev(0),
             queue_frame_budget,
             active: Timeline {
                 base_host_time: HostTime(0),
@@ -214,8 +259,10 @@ impl Room {
                 from,
                 envelope,
                 now,
-            } => self.message(from, envelope, now),
-            RoomInput::Disconnected { client_id } => self.remove(client_id),
+            } => self.message(from, envelope, now, now),
+            RoomInput::Disconnected { client_id } => {
+                self.transport_closed(client_id, self.now, true)
+            }
             RoomInput::Tick { now } => self.advance_time(now),
         }
     }
@@ -245,6 +292,20 @@ impl Room {
         let connection = self.members.get_mut(&client_id)?;
         let frame = connection.outbox.pop_front()?;
         connection.welcome_pending = false;
+        let sent_host_change = connection
+            .pending_host_change
+            .as_ref()
+            .is_some_and(|change| Arc::ptr_eq(change, &frame));
+        if sent_host_change {
+            connection.pending_host_change = None;
+        }
+        if sent_host_change
+            && self.config.outbox_capacity == 1
+            && let Ok(snapshot) = self.snapshot_frame(false)
+            && let Some(connection) = self.members.get_mut(&client_id)
+        {
+            connection.outbox.push_back(snapshot);
+        }
         Some(frame)
     }
 
@@ -258,7 +319,7 @@ impl Room {
             room: self.id.clone(),
             profile: Profile::ControlOnly,
             host_mode: HostMode::SingleHost,
-            host: self.host,
+            host: self.host.map(|host| host.client_id),
             state: match self.seek {
                 Some(SeekPhase::Buffering { .. }) => PlaybackState::Suspending,
                 _ if timeline.rate.is_stopped() => PlaybackState::Paused,
@@ -285,6 +346,7 @@ impl Room {
             .into_iter()
             .chain(self.next_seek_check())
             .chain(self.drift.next_at())
+            .chain(self.host_silence_at())
             .min()
     }
 
@@ -295,6 +357,7 @@ impl Room {
         if self
             .members
             .values()
+            .filter(|connection| connection.online)
             .all(|connection| connection.member.ready)
         {
             Some(self.latest_timeline().base_host_time)
@@ -304,7 +367,11 @@ impl Room {
     }
 
     fn advance_time(&mut self, now: HostTime) -> Result<(), RoomError> {
+        self.now = self.now.max(now);
         self.advance_playback(now)?;
+        if let Some(host) = self.host.filter(|host| host.silent_at <= now) {
+            self.failover(host.client_id, HostChangeReason::HostSilent, now)?;
+        }
         self.poll_drift_canary(now)
     }
 
@@ -345,7 +412,8 @@ impl Room {
             return Ok(());
         }
         let mut peers = self.members.iter().filter(|(_, member)| {
-            member.drift_canary
+            member.online
+                && member.drift_canary
                 && !member.welcome_pending
                 && member.outbox.len() < self.config.outbox_capacity
         });
@@ -367,26 +435,25 @@ impl Room {
         Ok(())
     }
 
-    fn message(
+    pub(crate) fn message(
         &mut self,
         from: ClientId,
         envelope: ClientEnvelope,
+        received_at: HostTime,
         now: HostTime,
     ) -> Result<(), RoomError> {
         if envelope.ver != PROTOCOL_VERSION {
             return Err(RoomError::UnsupportedPeer);
         }
+        self.observe_host_activity(from, &envelope, received_at);
         self.advance_time(now)?;
         if let ClientMessage::Hello(hello) = envelope.body {
             return self.join(from, hello, None);
         }
-        if !self.members.contains_key(&from) {
+        if !self.members.get(&from).is_some_and(|member| member.online) {
             return Err(RoomError::NotJoined);
         }
-        if let ClientMessage::Extension(ref extension) = envelope.body
-            && extension.name == RESYNC_REQUEST_EXTENSION
-            && extension.payload.is_empty()
-        {
+        if is_resync_request(&envelope.body) {
             // A recovery request does not mutate room state and may carry the
             // old epoch if the frame announcing the new one was lost.
             return self.send_snapshot_to(from);
@@ -399,6 +466,11 @@ impl Room {
             ClientMessage::SetReady(ready) => self.set_ready(from, ready, envelope.rev, now),
             ClientMessage::Suggest(suggestion) => self.suggest(from, suggestion.track),
             ClientMessage::Intent(intent) => self.intent(from, intent, now),
+            ClientMessage::Extension(extension)
+                if extension.name == HOST_RECLAIM_EXTENSION && extension.payload.is_empty() =>
+            {
+                self.reclaim(from, now)
+            }
             ClientMessage::ReportDrift(report)
                 if (self.active.rev..=self.rev).contains(&envelope.rev) =>
             {
@@ -431,13 +503,13 @@ impl Room {
             .extensions
             .iter()
             .any(|name| name == DRIFT_CANARY_EXTENSION);
+        let proof = admission
+            .as_ref()
+            .map_or(MembershipProof::default(), |admission| admission.proof);
         if let Some(existing) = self.members.get(&from) {
-            let offered = admission
-                .as_ref()
-                .and_then(|admission| admission.proof.resume);
             if !existing
                 .resume_secret
-                .zip(offered)
+                .zip(proof.resume)
                 .is_some_and(|(current, offered)| current.matches(&offered))
             {
                 return Err(RoomError::AlreadyJoined);
@@ -446,25 +518,28 @@ impl Room {
             if let Some(existing) = self.members.get_mut(&from) {
                 existing.outbox.clear();
                 existing.outbox.push_back(welcome);
+                existing.online = true;
                 existing.welcome_pending = true;
+                existing.pending_host_change = None;
                 existing.probe_interval_ns = probe_interval_ns;
+                existing.last_probe_at = None;
                 existing.drift_canary = drift_canary;
+                existing.resumed_in = Some(self.epoch);
             }
+            self.note_host_activity(from, self.now);
             return Ok(());
         }
-        if let Some(required) = self.config.join_token
-            && !admission
-                .as_ref()
-                .and_then(|admission| admission.proof.join)
-                .is_some_and(|offered| required.matches(&offered))
+        let resume_secret = match (self.reclaim_grant(from, self.now), proof.resume) {
+            (Some(grant), Some(secret)) if grant.secret.matches(&secret) => Some(secret),
+            (Some(_), _) => return Err(RoomError::AdmissionDenied),
+            (None, Some(_)) => return Err(RoomError::ResumeExpired),
+            (None, None) => None,
+        };
+        if resume_secret.is_none()
+            && let Some(required) = self.config.join_token
+            && !proof.join.is_some_and(|offered| required.matches(&offered))
         {
             return Err(RoomError::AdmissionDenied);
-        }
-        if admission
-            .as_ref()
-            .is_some_and(|admission| admission.proof.resume.is_some())
-        {
-            return Err(RoomError::ResumeExpired);
         }
         if self.members.len() >= self.config.max_members {
             return Err(RoomError::RoomFull);
@@ -473,8 +548,8 @@ impl Room {
             return Err(RoomError::SnapshotTooLarge);
         }
         let rev = self.next_rev()?;
-        if self.members.is_empty() {
-            self.host = Some(from);
+        if self.members.is_empty() && resume_secret.is_none() {
+            self.host = Some(HostAuthority::new(from, self.now));
         }
         self.members.insert(
             from,
@@ -485,36 +560,230 @@ impl Room {
                     buffered_until: None,
                 },
                 outbox: VecDeque::new(),
+                online: true,
                 welcome_pending: true,
+                pending_host_change: None,
                 probe_interval_ns,
                 last_probe_at: None,
                 drift_canary,
-                resume_secret: admission.map(|admission| admission.initial_secret),
+                resume_secret: resume_secret
+                    .or_else(|| admission.map(|admission| admission.initial_secret)),
+                resumed_in: resume_secret.map(|_| self.epoch),
+                rtt: None,
             },
         );
         self.rev = rev;
         self.publish(None)
     }
 
-    fn remove(&mut self, client_id: ClientId) -> Result<(), RoomError> {
-        if !self.members.contains_key(&client_id) {
+    pub(crate) fn transport_closed(
+        &mut self,
+        client_id: ClientId,
+        now: HostTime,
+        explicit: bool,
+    ) -> Result<(), RoomError> {
+        self.mark_offline(client_id);
+        if explicit && self.is_host(client_id) {
+            self.now = self.now.max(now);
+            self.advance_playback(now)?;
+            return self.failover(client_id, HostChangeReason::HostLeft, now);
+        }
+        self.advance_time(now)?;
+        if self.is_host(client_id) || !self.members.contains_key(&client_id) {
+            // Keep the membership available for authenticated reconnect during
+            // the silence interval.
             return Ok(());
         }
         let rev = self.next_rev()?;
-        let host_left = self.host == Some(client_id);
-        if host_left {
-            let epoch = self
-                .epoch
-                .0
-                .checked_add(1)
-                .ok_or(RoomError::CounterExhausted)?;
-            self.host = None;
-            self.epoch = Epoch(epoch);
-        }
         self.members.remove(&client_id);
-        self.drift.member_left(client_id, host_left);
+        self.drift.member_left(client_id, false);
         self.rev = rev;
-        self.publish(None)
+        self.publish(None)?;
+        self.advance_playback(now)
+    }
+
+    pub(crate) fn update_rtt(&mut self, from: ClientId, rtt: Duration) {
+        if let Some(connection) = self.members.get_mut(&from) {
+            connection.rtt = Some(rtt);
+        }
+    }
+
+    pub(crate) fn mark_offline(&mut self, from: ClientId) {
+        if let Some(connection) = self.members.get_mut(&from) {
+            connection.online = false;
+            connection.outbox.clear();
+            connection.pending_host_change = None;
+        }
+    }
+
+    pub(crate) fn is_host(&self, from: ClientId) -> bool {
+        self.host.is_some_and(|host| host.client_id == from)
+    }
+
+    pub(crate) fn host_silence_due(&self, now: HostTime) -> bool {
+        self.host_silence_at()
+            .is_some_and(|deadline| deadline <= now)
+    }
+
+    pub(crate) fn host_silence_at(&self) -> Option<HostTime> {
+        self.host.map(|host| host.silent_at)
+    }
+
+    fn observe_host_activity(
+        &mut self,
+        from: ClientId,
+        envelope: &ClientEnvelope,
+        received_at: HostTime,
+    ) {
+        if !self.is_host(from)
+            || envelope.ver != PROTOCOL_VERSION
+            || matches!(envelope.body, ClientMessage::Hello(_))
+            || (envelope.epoch != self.epoch && !is_resync_request(&envelope.body))
+        {
+            return;
+        }
+        if self.members.get(&from).is_some_and(|member| {
+            member.online
+                && !member.welcome_pending
+                && (!matches!(envelope.body, ClientMessage::Probe(_))
+                    || member.probe_interval_ns.is_some())
+        }) {
+            self.note_host_activity(from, received_at);
+        }
+    }
+
+    fn note_host_activity(&mut self, from: ClientId, now: HostTime) {
+        if let Some(host) = &mut self.host
+            && host.client_id == from
+            && now < host.silent_at
+        {
+            host.silent_at = host.silent_at.max(HostAuthority::new(from, now).silent_at);
+        }
+    }
+
+    fn failover(
+        &mut self,
+        previous: ClientId,
+        reason: HostChangeReason,
+        now: HostTime,
+    ) -> Result<(), RoomError> {
+        let playhead = position_at(&self.active, now);
+        let new_host = self
+            .members
+            .iter()
+            .filter(|&(&id, connection)| {
+                id != previous
+                    && connection.online
+                    && !connection.welcome_pending
+                    && connection.member.ready
+                    && connection
+                        .member
+                        .buffered_until
+                        .is_none_or(|until| until >= playhead)
+            })
+            .min_by_key(|&(&id, connection)| (connection.rtt.unwrap_or(Duration::MAX), id))
+            .map(|(&id, _)| id);
+        self.change_host(new_host, reason, now)
+    }
+
+    fn reclaim_grant(&self, from: ClientId, now: HostTime) -> Option<ReclaimGrant> {
+        self.reclaim_grants
+            .get(&from)
+            .copied()
+            .filter(|grant| now < grant.expires_at)
+    }
+
+    fn reclaim(&mut self, from: ClientId, now: HostTime) -> Result<(), RoomError> {
+        let Some(grant) = self.reclaim_grant(from, now) else {
+            return Ok(());
+        };
+        let eligible = self.members.get(&from).is_some_and(|connection| {
+            connection
+                .resumed_in
+                .is_some_and(|epoch| epoch >= grant.epoch)
+                && connection
+                    .resume_secret
+                    .is_some_and(|secret| grant.secret.matches(&secret))
+        });
+        if !eligible {
+            return Ok(());
+        }
+        self.change_host(Some(from), HostChangeReason::Reclaimed, now)
+    }
+
+    fn change_host(
+        &mut self,
+        new_host: Option<ClientId>,
+        reason: HostChangeReason,
+        now: HostTime,
+    ) -> Result<(), RoomError> {
+        let epoch = self
+            .epoch
+            .0
+            .checked_add(1)
+            .map(Epoch)
+            .ok_or(RoomError::CounterExhausted)?;
+        let rev = self.next_rev()?;
+        let event = new_host
+            .map(|new_host| {
+                encode_shared(&Envelope::new(
+                    epoch,
+                    rev,
+                    ServerMessage::HostChanged(HostChanged {
+                        epoch,
+                        new_host,
+                        reason,
+                    }),
+                ))
+            })
+            .transpose()?;
+        if let Some(previous) = self.host {
+            let id = previous.client_id;
+            if matches!(
+                reason,
+                HostChangeReason::HostLeft | HostChangeReason::HostSilent
+            ) && let Some(secret) = self
+                .members
+                .get(&id)
+                .and_then(|member| member.resume_secret)
+            {
+                self.reclaim_grants
+                    .retain(|_, grant| grant.expires_at > now);
+                if self.reclaim_grants.len() >= self.config.max_members
+                    && !self.reclaim_grants.contains_key(&id)
+                    && let Some((&oldest, _)) = self
+                        .reclaim_grants
+                        .iter()
+                        .min_by_key(|(_, grant)| grant.epoch)
+                {
+                    self.reclaim_grants.remove(&oldest);
+                }
+                self.reclaim_grants.insert(
+                    id,
+                    ReclaimGrant {
+                        secret,
+                        expires_at: HostTime(now.0.saturating_add(HOST_RECLAIM_NS)),
+                        epoch,
+                    },
+                );
+            }
+            if reason == HostChangeReason::HostLeft
+                || self.members.get(&id).is_some_and(|member| !member.online)
+            {
+                self.members.remove(&id);
+            }
+            self.drift.member_left(id, true);
+        }
+        if let Some(id) = new_host {
+            self.reclaim_grants.remove(&id);
+        }
+        self.host = new_host.map(|id| HostAuthority::new(id, now));
+        self.epoch = epoch;
+        self.rev = rev;
+        match event {
+            Some(frame) => self.publish_host_change(&frame),
+            None => self.publish(None),
+        }
     }
 
     fn set_ready(
@@ -524,17 +793,15 @@ impl Room {
         observed_rev: Rev,
         now: HostTime,
     ) -> Result<(), RoomError> {
-        if matches!(self.seek, Some(SeekPhase::Buffering { .. })) {
-            let seek = self.latest_timeline();
-            if observed_rev < seek.rev || observed_rev > self.rev {
-                return Ok(());
-            }
-            if report
+        if !(self.readiness_rev..=self.rev).contains(&observed_rev) {
+            return Ok(());
+        }
+        if matches!(self.seek, Some(SeekPhase::Buffering { .. }))
+            && report
                 .buffered_until
-                .is_some_and(|until| until < seek.base_pos_ms)
-            {
-                report.ready = false;
-            }
+                .is_some_and(|until| until < self.latest_timeline().base_pos_ms)
+        {
+            report.ready = false;
         }
         let connection = self.members.get_mut(&from).ok_or(RoomError::NotJoined)?;
         if connection.member.ready == report.ready
@@ -582,11 +849,14 @@ impl Room {
         };
         self.rev = rev;
         self.queue_rev = rev;
+        if self.queue.len() == 1 && self.reset_readiness(rev) {
+            return self.publish(None);
+        }
         self.publish(Some(frame))
     }
 
     fn intent(&mut self, from: ClientId, intent: Intent, now: HostTime) -> Result<(), RoomError> {
-        if self.host != Some(from) || self.queue.is_empty() {
+        if !self.is_host(from) || self.queue.is_empty() {
             return Ok(());
         }
         let effective_at = intent
@@ -639,11 +909,19 @@ impl Room {
             deadline: HostTime(effective_at.0.saturating_add(timeout_ns)),
             resume_rate,
         });
+        self.reset_readiness(rev);
+        self.publish(None)
+    }
+
+    fn reset_readiness(&mut self, rev: Rev) -> bool {
+        self.readiness_rev = rev;
+        let mut changed = false;
         for connection in self.members.values_mut() {
+            changed |= connection.member.ready || connection.member.buffered_until.is_some();
             connection.member.ready = false;
             connection.member.buffered_until = None;
         }
-        self.publish(None)
+        changed
     }
 
     fn schedule(&mut self, timeline: Timeline, now: HostTime) {
@@ -685,6 +963,7 @@ impl Room {
         received_at: HostTime,
         clock: &MonotonicClock,
     ) -> Result<Option<Vec<u8>>, RoomError> {
+        self.observe_host_activity(from, &envelope, received_at);
         let ClientMessage::Probe(probe) = envelope.body else {
             return Ok(None);
         };
@@ -708,7 +987,8 @@ impl Room {
         let Some(interval) = connection.probe_interval_ns else {
             return Ok(None);
         };
-        if connection.welcome_pending
+        if !connection.online
+            || connection.welcome_pending
             || connection
                 .last_probe_at
                 .is_some_and(|last| received_at.0.saturating_sub(last.0) < interval)
@@ -758,16 +1038,48 @@ impl Room {
         let connection = self.members.get(&client_id).ok_or(RoomError::NotJoined)?;
         let frame = self.snapshot_frame(connection.welcome_pending)?;
         if let Some(connection) = self.members.get_mut(&client_id) {
-            connection.outbox.clear();
-            connection.outbox.push_back(frame);
+            connection.replace_outbox(&frame, self.config.outbox_capacity);
+        }
+        Ok(())
+    }
+
+    fn publish_host_change(&mut self, change: &Arc<[u8]>) -> Result<(), RoomError> {
+        let welcome = self
+            .members
+            .values()
+            .any(|peer| peer.online && peer.welcome_pending)
+            .then(|| self.snapshot_frame(true))
+            .transpose()?;
+        let capacity = self.config.outbox_capacity;
+        let resync = (capacity > 1)
+            .then(|| self.snapshot_frame(false))
+            .transpose()?;
+        for peer in self.members.values_mut().filter(|peer| peer.online) {
+            if peer.welcome_pending {
+                peer.outbox.clear();
+                peer.outbox.extend(welcome.iter().cloned());
+            } else {
+                if peer.outbox.len() + 1 + usize::from(resync.is_some()) > capacity {
+                    peer.outbox.clear();
+                }
+                peer.outbox.push_back(Arc::clone(change));
+                // A one-frame outbox queues the snapshot after its writer
+                // takes HostChanged.
+                peer.pending_host_change = Some(Arc::clone(change));
+                peer.outbox.extend(resync.iter().cloned());
+            }
         }
         Ok(())
     }
 
     fn publish(&mut self, update: Option<Arc<[u8]>>) -> Result<(), RoomError> {
-        let has_welcomes = self.members.values().any(|member| member.welcome_pending);
+        let has_welcomes = self
+            .members
+            .values()
+            .any(|member| member.online && member.welcome_pending);
         let needs_resync = self.members.values().any(|member| {
-            !member.welcome_pending
+            member.online
+                && !member.welcome_pending
                 && (update.is_none() || member.outbox.len() >= self.config.outbox_capacity)
         });
         let welcome = has_welcomes
@@ -776,7 +1088,7 @@ impl Room {
         let resync = needs_resync
             .then(|| self.snapshot_frame(false))
             .transpose()?;
-        for connection in self.members.values_mut() {
+        for connection in self.members.values_mut().filter(|member| member.online) {
             let replacement = if connection.welcome_pending {
                 welcome.as_ref()
             } else if connection.outbox.len() >= self.config.outbox_capacity {
@@ -785,14 +1097,18 @@ impl Room {
                 None
             };
             if let Some(frame) = replacement {
-                connection.outbox.clear();
-                connection.outbox.push_back(Arc::clone(frame));
+                connection.replace_outbox(frame, self.config.outbox_capacity);
             } else if let Some(frame) = update.as_ref().or(resync.as_ref()) {
                 connection.outbox.push_back(Arc::clone(frame));
             }
         }
         Ok(())
     }
+}
+
+fn is_resync_request(message: &ClientMessage) -> bool {
+    matches!(message, ClientMessage::Extension(extension)
+        if extension.name == RESYNC_REQUEST_EXTENSION && extension.payload.is_empty())
 }
 
 fn increment_rev(rev: Rev) -> Result<Rev, RoomError> {
@@ -846,4 +1162,208 @@ fn queue_frame_budget(id: &RoomId, max_members: usize) -> Option<usize> {
     // including any growth in the sequence length prefix. Reserving both
     // frames together leaves room for future joins and timeline changes.
     MAX_MESSAGE_SIZE.checked_sub(overhead)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lmp_core::message::{Caps, ClockRequest, ProbeTransport, VersionRange};
+
+    const HOST: ClientId = ClientId([1; 16]);
+    const HOST_SECRET: MembershipSecret = MembershipSecret::new([1; 32]);
+
+    fn admit(
+        room: &mut Room,
+        id: ClientId,
+        resume: Option<MembershipSecret>,
+        now: HostTime,
+    ) -> Result<(), RoomError> {
+        room.admit_connection(
+            id,
+            Envelope::new(
+                Epoch(0),
+                Rev(0),
+                ClientMessage::Hello(Hello {
+                    client_id: id,
+                    caps: Caps {
+                        versions: VersionRange {
+                            min: PROTOCOL_VERSION,
+                            max: PROTOCOL_VERSION,
+                        },
+                        profiles: vec![Profile::ControlOnly],
+                        host_modes: vec![HostMode::SingleHost],
+                        extensions: Vec::new(),
+                    },
+                    clock_req: ClockRequest {
+                        transport: ProbeTransport::Datagram,
+                        max_probe_hz: 1,
+                    },
+                }),
+            ),
+            Some(Admission {
+                proof: MembershipProof { resume, join: None },
+                initial_secret: MembershipSecret::new([id.0[0]; 32]),
+            }),
+            now,
+        )?;
+        assert!(room.pop_for(id).is_some(), "member must receive Welcome");
+        Ok(())
+    }
+
+    fn make_ready(room: &mut Room, id: ClientId) -> Result<(), RoomError> {
+        room.set_ready(
+            id,
+            SetReady {
+                ready: true,
+                buffered_until: None,
+            },
+            room.rev,
+            room.now,
+        )
+    }
+
+    #[test]
+    fn deputy_selection_uses_smoothed_rtt_then_client_id() -> Result<(), RoomError> {
+        let (_, mut room) = Room::new(RoomId("deputies".into()), RoomConfig::default());
+        admit(&mut room, HOST, None, HostTime(0))?;
+        for (byte, rtt_ms) in [(2, 60), (4, 15), (3, 15)] {
+            let id = ClientId([byte; 16]);
+            admit(&mut room, id, None, HostTime(0))?;
+            make_ready(&mut room, id)?;
+            room.update_rtt(id, Duration::from_millis(rtt_ms));
+        }
+        room.transport_closed(HOST, HostTime(10), true)?;
+        assert_eq!(room.snapshot().host, Some(ClientId([3; 16])));
+        assert_eq!(room.epoch, Epoch(1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_deputy_disconnecting_at_the_silence_deadline_is_ineligible() -> Result<(), RoomError> {
+        let (_, mut room) = Room::new(RoomId("departure".into()), RoomConfig::default());
+        let deputy = ClientId([2; 16]);
+        admit(&mut room, HOST, None, HostTime(0))?;
+        admit(&mut room, deputy, None, HostTime(0))?;
+        make_ready(&mut room, deputy)?;
+
+        room.transport_closed(deputy, HostTime(HOST_SILENCE_NS), false)?;
+        assert_eq!(room.snapshot().host, None);
+        assert_eq!(room.epoch, Epoch(1));
+        Ok(())
+    }
+
+    #[test]
+    fn an_in_time_message_waiting_in_the_inbox_extends_the_host_lease() -> Result<(), RoomError> {
+        let (_, mut room) = Room::new(RoomId("inbox".into()), RoomConfig::default());
+        admit(&mut room, HOST, None, HostTime(0))?;
+        let probe = Envelope::new(
+            Epoch(0),
+            room.rev,
+            ClientMessage::Probe(Probe { seq: 1, t0: 0 }),
+        );
+        room.message(
+            HOST,
+            probe,
+            HostTime(HOST_SILENCE_NS - 1),
+            HostTime(HOST_SILENCE_NS + 1),
+        )?;
+        assert_eq!(room.snapshot().host, Some(HOST));
+        assert_eq!(room.epoch, Epoch(0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_one_frame_outbox_delivers_the_host_change_before_the_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = RoomConfig {
+            outbox_capacity: 1,
+            ..RoomConfig::default()
+        };
+        let (_, mut room) = Room::new(RoomId("one-frame".into()), config);
+        let deputy = ClientId([2; 16]);
+        admit(&mut room, HOST, None, HostTime(0))?;
+        admit(&mut room, deputy, None, HostTime(0))?;
+        make_ready(&mut room, deputy)?;
+        room.pop_for(deputy);
+
+        room.transport_closed(HOST, HostTime(1), true)?;
+        room.send_snapshot_to(deputy)?;
+        let frame = room.pop_for(deputy).ok_or("missing HostChanged")?;
+        let change = lmp_core::codec::decode::<ServerMessage>(&frame)?;
+        assert!(
+            matches!(change.body, ServerMessage::HostChanged(event) if event.reason == HostChangeReason::HostLeft)
+        );
+        let frame = room.pop_for(deputy).ok_or("missing Resync")?;
+        let update = lmp_core::codec::decode::<ServerMessage>(&frame)?;
+        assert_eq!((update.epoch, update.rev), (change.epoch, change.rev));
+        assert!(
+            matches!(update.body, ServerMessage::Resync(resync) if resync.snapshot.host == Some(deputy))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_former_host_has_to_reauthenticate_before_reclaiming() -> Result<(), RoomError> {
+        let (_, mut room) = Room::new(RoomId("stalled".into()), RoomConfig::default());
+        let deputy = ClientId([2; 16]);
+        admit(&mut room, HOST, None, HostTime(0))?;
+        admit(&mut room, deputy, None, HostTime(0))?;
+        make_ready(&mut room, deputy)?;
+
+        // A transport can die before the LMP silence deadline, then be resumed.
+        room.transport_closed(HOST, HostTime(1), false)?;
+        assert_eq!(room.snapshot().host, Some(HOST));
+        let restored_at = HostTime(HOST_SILENCE_NS - 1);
+        admit(&mut room, HOST, Some(HOST_SECRET), restored_at)?;
+        assert_eq!(room.epoch, Epoch(0));
+        room.advance_time(HostTime(HOST_SILENCE_NS))?;
+        assert_eq!(room.snapshot().host, Some(HOST));
+        let failover_at = HostTime(restored_at.0 + HOST_SILENCE_NS);
+        room.advance_time(failover_at)?;
+        assert_eq!(room.snapshot().host, Some(deputy));
+        room.reclaim(HOST, failover_at)?;
+        assert_eq!(room.snapshot().host, Some(deputy));
+        assert!(matches!(
+            admit(
+                &mut room,
+                HOST,
+                Some(MembershipSecret::new([0; 32])),
+                failover_at
+            ),
+            Err(RoomError::AlreadyJoined)
+        ));
+
+        admit(&mut room, HOST, Some(HOST_SECRET), failover_at)?;
+        room.transport_closed(deputy, failover_at, false)?;
+        assert!(room.members.contains_key(&deputy));
+        room.reclaim(HOST, failover_at)?;
+        assert_eq!(room.snapshot().host, Some(HOST));
+        assert!(!room.members.contains_key(&deputy));
+        assert_eq!(room.epoch, Epoch(2));
+        room.reclaim(HOST, failover_at)?;
+        assert_eq!(room.epoch, Epoch(2));
+        Ok(())
+    }
+
+    #[test]
+    fn the_reclaim_window_expires_even_after_the_former_host_has_rejoined() -> Result<(), RoomError>
+    {
+        let (_, mut room) = Room::new(RoomId("expiry".into()), RoomConfig::default());
+        admit(&mut room, HOST, None, HostTime(0))?;
+        room.transport_closed(HOST, HostTime(1), false)?;
+        room.advance_time(HostTime(HOST_SILENCE_NS))?;
+        assert!(room.snapshot().members.is_empty());
+        let expires_at = HostTime(HOST_SILENCE_NS + HOST_RECLAIM_NS);
+        let last_chance = HostTime(expires_at.0 - 1);
+        assert!(matches!(
+            admit(&mut room, HOST, None, last_chance),
+            Err(RoomError::AdmissionDenied)
+        ));
+        admit(&mut room, HOST, Some(HOST_SECRET), last_chance)?;
+        assert_eq!(room.snapshot().host, None);
+        room.reclaim(HOST, expires_at)?;
+        assert_eq!(room.epoch, Epoch(1));
+        assert_eq!(room.snapshot().host, None);
+        Ok(())
+    }
 }

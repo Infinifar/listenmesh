@@ -155,6 +155,7 @@ fn canary_uses_the_opted_in_clients_active_media_timeline() -> TestResult {
     driver.drain(&mut host, 1_700)?;
     driver.drain(&mut guest, 1_700)?;
     driver.tick(2_000)?;
+    driver.sync_clock(&mut host, 20_000)?;
     driver.tick(31_999)?;
     assert!(driver.room.pop_for(guest.id).is_none());
     driver.tick(32_000)?;

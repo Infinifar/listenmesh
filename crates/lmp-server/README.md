@@ -4,7 +4,14 @@ Part of the [ListenMesh Protocol (LMP)](https://github.com/Infinifar/listenmesh)
 
 The room actor processes messages through a bounded inbox and publishes encoded
 updates to bounded connection outboxes. It serves a single control-only room
-over QUIC and coordinates group seeks with a bounded readiness wait. See the
-[roadmap](../../docs/roadmap.md) for the remaining M1 work.
+over QUIC and coordinates group seeks with a bounded readiness wait.
+
+The actor promotes a ready member after 30 seconds of host silence or on an
+explicit host departure. It ranks eligible members by QUIC's smoothed RTT and
+then by client ID. Playback keeps its timeline through the authority change.
+A former host can reclaim authority after reconnecting with its original
+membership credential within 10 minutes. Each room retains up to its
+configured member limit of reclaim grants and drops the oldest grant on
+overflow. See the [roadmap](../../docs/roadmap.md) for the remaining milestones.
 
 Licensed under either of MIT or Apache-2.0 at your option.

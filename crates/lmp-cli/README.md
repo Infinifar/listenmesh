@@ -37,15 +37,23 @@ copy of the file.
   --audio ./sample.wav --seconds 20
 ```
 
-The audio client reports buffer readiness when its preloaded file covers the seek
-target. While playing, `rendered_ms` and `expected_ms` refer to the same estimated
-device presentation time. Omit `--audio` for a playhead-only client with simulated
-seek readiness. Use `127.0.0.1` and separate terminals for a local test. For IPv6,
-enclose the address in brackets in the socket argument.
+The audio client reports buffer readiness when its preloaded file covers the
+current playhead or group seek target. While playing, `rendered_ms` and
+`expected_ms` refer to the same estimated device presentation time. Omit
+`--audio` for a playhead-only client with simulated seek readiness. Use
+`127.0.0.1` and separate terminals for a local test. For IPv6, enclose the address
+in brackets in the socket argument.
 
 The client continues on its local playback schedule during a network interruption.
 After reconnecting, it probes the room clock again before switching to the new
 estimate for the current track.
+
+The room transfers authority after 30 seconds without host activity, or
+immediately on an explicit departure. It chooses a buffered member with the
+lowest measured RTT and keeps playing on the current timeline. The status line
+shows whether this client is currently the host. Pass `--reclaim-host` to
+request authority back after the original host process reconnects with its
+credential within 10 minutes.
 
 To require room admission credentials, make a 32-byte random token file. Pass
 `--join-token-file` with that file on the server and a private copy on each client.

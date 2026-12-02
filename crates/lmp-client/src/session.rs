@@ -7,9 +7,9 @@ use lmp_core::clock::{Estimate, SampleError};
 use lmp_core::codec::{CodecError, decode};
 use lmp_core::message::{
     Caps, ClientEnvelope, ClientId, ClientMessage, ClockRequest, DRIFT_CANARY_EXTENSION, Envelope,
-    Extension, Hello, HostMode, PROTOCOL_VERSION, PlaybackState, ProbeReply, ProbeTransport,
-    Profile, RESYNC_REQUEST_EXTENSION, ReportDrift, RoomId, ServerEnvelope, ServerMessage,
-    SetReady, Snapshot, Timeline, VersionRange,
+    Extension, Hello, HostChangeReason, HostMode, PROTOCOL_VERSION, PlaybackState, ProbeReply,
+    ProbeTransport, Profile, RESYNC_REQUEST_EXTENSION, ReportDrift, RoomId, ServerEnvelope,
+    ServerMessage, SetReady, Snapshot, Timeline, VersionRange,
 };
 use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_core::timeline::position_at;
@@ -277,7 +277,27 @@ impl Session {
                 if change.epoch != epoch {
                     return self.invalid("HostChanged epoch does not match its envelope");
                 }
-                if self.snapshot.is_some() {
+                if self.resync == ResyncState::Current
+                    && let Some((old_epoch, old_rev)) = self.last_applied
+                    && epoch > old_epoch
+                    && old_rev.0.checked_add(1) == Some(rev.0)
+                    && let Some(snapshot) = &mut self.snapshot
+                    && snapshot
+                        .members
+                        .iter()
+                        .any(|member| member.client_id == change.new_host)
+                {
+                    if change.reason == HostChangeReason::HostLeft
+                        && let Some(previous) = snapshot.host
+                    {
+                        snapshot
+                            .members
+                            .retain(|member| member.client_id != previous);
+                    }
+                    snapshot.host = Some(change.new_host);
+                    self.highest_epoch = epoch;
+                    self.last_applied = Some((epoch, rev));
+                } else if self.snapshot.is_some() {
                     self.observe_epoch(epoch);
                 }
                 Ok(())

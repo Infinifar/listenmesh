@@ -5,11 +5,11 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 
 use lmp_core::codec::{MAX_MESSAGE_SIZE, decode, encode};
 use lmp_core::message::{
-    Caps, ClientId, ClientMessage, ClockRequest, Content, Envelope, Hello, HostMode,
-    PROTOCOL_VERSION, ProbeTransport, Profile, RoomId, ServerEnvelope, ServerMessage, Suggest,
-    VersionRange,
+    Caps, ClientId, ClientMessage, ClockRequest, Content, Envelope, Hello, HostChangeReason,
+    HostMode, Intent, PROTOCOL_VERSION, PlayAction, Probe, ProbeTransport, Profile, RoomId,
+    ServerEnvelope, ServerMessage, SetReady, Suggest, VersionRange,
 };
-use lmp_core::time::{Epoch, HostTime, Rev};
+use lmp_core::time::{Epoch, HostTime, PosMs, Rev};
 use lmp_server::room::{Room, RoomConfig, RoomInput};
 
 const HOST: ClientId = ClientId([1; 16]);
@@ -114,6 +114,119 @@ fn established_pair(outbox_capacity: usize) -> (SyncSender<RoomInput>, Room, Rev
     assert!(matches!(host_update.body, ServerMessage::Resync(_)));
     assert_eq!(host_update.rev, guest_welcome.rev);
     (inbox, room, host_update.rev)
+}
+
+#[test]
+fn host_silence_is_measured_from_the_last_probe_and_requires_a_buffered_deputy() {
+    let (inbox, mut room, rev) = established_pair(16);
+    submit(&inbox, &mut room, hello(NEWCOMER, 2));
+    take(&mut room, NEWCOMER);
+    submit(&inbox, &mut room, suggest(HOST, rev, "track".into(), 0));
+    let queue_rev = room.snapshot().queue_rev;
+    let play = ClientMessage::Intent(Intent {
+        action: PlayAction::Play,
+        at_host_time: Some(HostTime(1_000_000_000)),
+    });
+    submit(
+        &inbox,
+        &mut room,
+        message(HOST, Epoch(0), queue_rev, play, 2_000),
+    );
+
+    for (id, until) in [(GUEST, 28_000), (NEWCOMER, 120_000)] {
+        let report = ClientMessage::SetReady(SetReady {
+            ready: true,
+            buffered_until: Some(PosMs(until)),
+        });
+        let input = message(
+            id,
+            Epoch(0),
+            room.snapshot().timeline.rev,
+            report,
+            2_000_000_000,
+        );
+        submit(&inbox, &mut room, input);
+    }
+    let timeline = room.snapshot().timeline;
+    let probe = ClientMessage::Probe(Probe { seq: 1, t0: 0 });
+    submit(
+        &inbox,
+        &mut room,
+        message(HOST, Epoch(0), timeline.rev, probe, 5_000_000_000),
+    );
+    let mut host_responded = false;
+    while let Some(frame) = room.pop_for(HOST) {
+        host_responded |= matches!(read(&frame).body, ServerMessage::ProbeReply(_));
+    }
+    assert!(host_responded);
+    while room.pop_for(NEWCOMER).is_some() {}
+
+    let deadline = 35_000_000_000;
+    submit(
+        &inbox,
+        &mut room,
+        RoomInput::Tick {
+            now: HostTime(deadline - 1),
+        },
+    );
+    assert_eq!(room.snapshot().host, Some(HOST));
+    submit(
+        &inbox,
+        &mut room,
+        RoomInput::Tick {
+            now: HostTime(deadline),
+        },
+    );
+    assert_eq!(room.snapshot().host, Some(NEWCOMER));
+    assert_eq!(room.snapshot().timeline, timeline);
+    let change = read(&take(&mut room, NEWCOMER));
+    assert!(matches!(
+        change.body,
+        ServerMessage::HostChanged(event)
+            if event.epoch == Epoch(1) && event.new_host == NEWCOMER
+                && event.reason == HostChangeReason::HostSilent
+    ));
+    assert!(matches!(
+        read(&take(&mut room, NEWCOMER)).body,
+        ServerMessage::Resync(_)
+    ));
+
+    let pause = ClientMessage::Intent(Intent {
+        action: PlayAction::Pause,
+        at_host_time: Some(HostTime(deadline)),
+    });
+    for (id, epoch) in [(NEWCOMER, Epoch(0)), (HOST, Epoch(1))] {
+        submit(
+            &inbox,
+            &mut room,
+            message(id, epoch, change.rev, pause.clone(), deadline),
+        );
+        assert_eq!(room.snapshot().timeline, timeline);
+    }
+    submit(
+        &inbox,
+        &mut room,
+        message(NEWCOMER, Epoch(1), change.rev, pause, deadline),
+    );
+    assert!(room.snapshot().timeline.rate.is_stopped());
+}
+
+#[test]
+fn host_departure_without_a_deputy_produces_a_hostless_snapshot() {
+    let (inbox, mut room, _) = established_pair(4);
+    let timeline = room.snapshot().timeline;
+    submit(
+        &inbox,
+        &mut room,
+        RoomInput::Disconnected { client_id: HOST },
+    );
+    let update = read(&take(&mut room, GUEST));
+    assert_eq!(update.epoch, Epoch(1));
+    assert!(matches!(
+        update.body,
+        ServerMessage::Resync(resync)
+            if resync.snapshot.host.is_none() && resync.snapshot.timeline == timeline
+    ));
 }
 
 #[test]

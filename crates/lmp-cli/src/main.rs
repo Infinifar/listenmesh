@@ -13,7 +13,7 @@ use std::time::Duration;
 use lmp_client::quic::{QuicClientError, QuicSession};
 use lmp_client::session::{DriftMeasurement, Session};
 use lmp_core::message::{
-    ClientId, ClientMessage, Content, Intent, PlayAction, RoomId, SetReady, Suggest,
+    ClientId, ClientMessage, Content, Intent, PlayAction, PlaybackState, RoomId, SetReady, Suggest,
 };
 use lmp_core::time::PosMs;
 use lmp_quic::{FrameError, MembershipSecret};
@@ -37,7 +37,7 @@ const USAGE: &str = "Usage:
   lmp serve <bind-addr> <room> <tls-name> <certificate.der> [--metrics-addr <addr>]
             [--join-token-file <path>]
   lmp join <server-addr> <room> <tls-name> <certificate.der>
-           [--join-token-file <path>]
+           [--join-token-file <path>] [--reclaim-host]
            [--audio <path>] [--output-offset-ms <signed-ms>]
            [--track <local-id>] [--seek-after <seconds> <position-ms>]
            [--pause-after <seconds>] [--resume-after <seconds>] [--seconds <seconds>]
@@ -47,6 +47,7 @@ its room timeline. --audio plays a matching local PCM WAV, FLAC or MP3 file.
 --wav is an alias for --audio.
 --output-offset-ms adds a measured residual delay to the device prediction.
 A join token file contains exactly 32 raw bytes.
+--reclaim-host asks for former host authority after reconnecting.
 Timing options are measured from the start of this client's room session.
 ";
 
@@ -61,6 +62,7 @@ struct ConnectionArgs {
 struct JoinOptions {
     audio: Option<PathBuf>,
     join_token_file: Option<PathBuf>,
+    reclaim_host: bool,
     output_offset_ms: Option<i32>,
     track: Option<String>,
     seek: Option<(Duration, PosMs)>,
@@ -96,6 +98,7 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
         match arg.as_str() {
             "--audio" | "--wav" => options.audio = Some(value(&mut args, &arg)?.into()),
             "--join-token-file" => options.join_token_file = Some(value(&mut args, &arg)?.into()),
+            "--reclaim-host" => options.reclaim_host = true,
             "--output-offset-ms" => {
                 options.output_offset_ms = Some(value(&mut args, &arg)?.parse()?);
             }
@@ -261,7 +264,11 @@ async fn rejoin_until_exit(
     }
 }
 
-fn print_position(client: &mut QuicSession, measurement: Option<DriftMeasurement>) -> AppResult {
+fn print_position(
+    client: &mut QuicSession,
+    id: ClientId,
+    measurement: Option<DriftMeasurement>,
+) -> AppResult {
     let playhead = client.position();
     let snapshot = client.snapshot().ok_or("missing room state")?;
     let track = snapshot
@@ -269,17 +276,18 @@ fn print_position(client: &mut QuicSession, measurement: Option<DriftMeasurement
         .first()
         .map_or("-", |entry| &entry.content.id);
     let mut stdout = io::stdout().lock();
+    let is_host = snapshot.host == Some(id);
     if let Some(position) = playhead {
         write!(
             stdout,
-            "position_ms={} members={} track={track:?}",
+            "position_ms={} members={} track={track:?} host={is_host}",
             position.0,
             snapshot.members.len(),
         )?;
     } else {
         write!(
             stdout,
-            "position_ms=- members={} track={track:?}",
+            "position_ms=- members={} track={track:?} host={is_host}",
             snapshot.members.len()
         )?;
     }
@@ -379,12 +387,18 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
         .seek
         .map(|(delay, position)| (start + delay, position));
     let mut reported_seek = None;
+    let mut reported_ready = None;
+    let mut reclaim_after_rejoin = false;
     let mut status = interval(Duration::from_secs(1));
     status.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
     loop {
         let step: AppResult<bool> = async {
+        if reclaim_after_rejoin {
+            client.request_host_reclaim().await?;
+            reclaim_after_rejoin = false;
+        }
         if let Some(audio) = &mut audio
             && !audio.update(&client)?
             && client
@@ -400,32 +414,48 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
         {
             client.reply_to_drift_canary(request, sample).await?;
         }
-        if let Some(request) = client.active_group_seek()
-            && reported_seek != Some(request)
+        if client.snapshot().is_some_and(|snapshot| snapshot.state == PlaybackState::Suspending) {
+            reported_ready = None;
+            if let Some(request) = client.active_group_seek()
+                && reported_seek != Some(request)
+            {
+                let readiness = audio.as_ref().map_or(
+                    SetReady {
+                        ready: true,
+                        buffered_until: None,
+                    },
+                    |audio| audio.readiness(request.target),
+                );
+                if client.report_group_seek_readiness(request, readiness).await? {
+                    reported_seek = Some(request);
+                    writeln!(
+                        io::stdout().lock(),
+                        "seek_ready_target_ms={} ready={}",
+                        request.target.0,
+                        readiness.ready,
+                    )?;
+                }
+            }
+        } else if let Some(position) = client.position()
+            && let Some(version) = client.version()
+            && let Some(member) = client.snapshot().and_then(|snapshot| {
+                snapshot.members.iter().find(|member| member.client_id == id)
+            })
         {
             let readiness = audio.as_ref().map_or(
-                SetReady {
-                    ready: true,
-                    buffered_until: None,
-                },
-                |audio| audio.readiness(request.target),
+                SetReady { ready: false, buffered_until: None },
+                |audio| audio.readiness(position),
             );
-            let ready = readiness.ready;
-            if client
-                .report_group_seek_readiness(request, readiness)
-                .await?
+            if (member.ready, member.buffered_until) != (readiness.ready, readiness.buffered_until)
+                && reported_ready != Some((version, readiness))
             {
-                reported_seek = Some(request);
-                writeln!(
-                    io::stdout().lock(),
-                    "seek_ready_target_ms={} ready={ready}",
-                    request.target.0
-                )?;
+                client.send(ClientMessage::SetReady(readiness)).await?;
+                reported_ready = Some((version, readiness));
             }
         }
         tokio::select! {
             result = client.drive() => result?,
-            _ = status.tick() => print_position(&mut client, audio.as_mut().and_then(Audio::measurement))?,
+            _ = status.tick() => print_position(&mut client, id, audio.as_mut().and_then(Audio::measurement))?,
             _ = wait_until(pause) => {
                 pause = None;
                 client.send(ClientMessage::Intent(Intent {
@@ -485,6 +515,8 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
                     break;
                 }
                 reported_seek = None;
+                reported_ready = None;
+                reclaim_after_rejoin = options.reclaim_host;
                 let snapshot = client.snapshot().ok_or("missing reconnect snapshot")?;
                 writeln!(
                     io::stdout().lock(),

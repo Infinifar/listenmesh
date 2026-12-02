@@ -34,6 +34,9 @@ pub const PROTOCOL_VERSION: u16 = 0;
 /// Optional empty-payload request for a fresh room snapshot (§6.1).
 pub const RESYNC_REQUEST_EXTENSION: &str = "x.lmp.resync";
 
+/// Empty-payload request to reclaim authority after an authenticated reconnect (§3.5).
+pub const HOST_RECLAIM_EXTENSION: &str = "x.lmp.host.reclaim";
+
 /// Opt-in server request for one device-clock drift report (§7.3).
 pub const DRIFT_CANARY_EXTENSION: &str = "x.lmp.canary";
 

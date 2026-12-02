@@ -5,8 +5,9 @@ use std::error::Error;
 use lmp_client::session::{Session, SessionError};
 use lmp_core::codec::encode;
 use lmp_core::message::{
-    ClientId, ClientMessage, Content, Envelope, HostMode, Member, PlaybackState, ProbeReply,
-    Profile, QueueEntry, Resync, RoomId, ServerMessage, Snapshot, Timeline, Welcome,
+    ClientId, ClientMessage, Content, Envelope, HostChangeReason, HostChanged, HostMode, Member,
+    PlaybackState, ProbeReply, Profile, QueueEntry, Resync, RoomId, ServerMessage, Snapshot,
+    Timeline, Welcome,
 };
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 
@@ -92,6 +93,65 @@ fn future_welcome_waits_for_the_room_anchor() -> TestResult {
     assert_eq!(session.position(3_999 * MS), None);
     assert_eq!(session.position(4_000 * MS), Some(PosMs(200)));
     assert_eq!(session.position(4_100 * MS), Some(PosMs(300)));
+    Ok(())
+}
+
+#[test]
+fn a_contiguous_host_change_updates_authority_and_rejects_the_previous_epoch() -> TestResult {
+    let mut state = snapshot();
+    let deputy = ClientId([8; 16]);
+    state.members.push(Member {
+        client_id: deputy,
+        ready: true,
+        buffered_until: None,
+    });
+    let mut session = Session::new(state.room.clone(), deputy);
+    welcome(&mut session, EPOCH, Rev(4), state.clone(), 3_450)?;
+    let new_epoch = Epoch(EPOCH.0 + 1);
+    let change = ServerMessage::HostChanged(HostChanged {
+        epoch: new_epoch,
+        new_host: deputy,
+        reason: HostChangeReason::HostLeft,
+    });
+    session.receive(
+        &encode(&Envelope::new(new_epoch, Rev(5), change))?,
+        3_500 * MS,
+    )?;
+    assert_eq!(session.version(), Some((new_epoch, Rev(5))));
+    assert_eq!(
+        session.snapshot().and_then(|snapshot| snapshot.host),
+        Some(deputy)
+    );
+    assert_eq!(
+        session.snapshot().map(|snapshot| snapshot.members.len()),
+        Some(1)
+    );
+    assert_eq!(
+        session.snapshot().map(|snapshot| snapshot.timeline),
+        Some(state.timeline)
+    );
+    assert!(session.take_resync_request().is_none());
+
+    let mut paused = state.timeline;
+    paused.rate = Rate::ZERO;
+    paused.rev = Rev(6);
+    let body = ServerMessage::Timeline(paused);
+    session.receive(
+        &encode(&Envelope::new(EPOCH, Rev(6), body.clone()))?,
+        3_510 * MS,
+    )?;
+    assert_eq!(
+        session.snapshot().map(|snapshot| snapshot.timeline),
+        Some(state.timeline)
+    );
+    session.receive(
+        &encode(&Envelope::new(new_epoch, Rev(6), body))?,
+        3_520 * MS,
+    )?;
+    assert_eq!(
+        session.snapshot().map(|snapshot| snapshot.timeline),
+        Some(paused)
+    );
     Ok(())
 }
 

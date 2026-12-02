@@ -7,10 +7,10 @@ use std::time::Duration;
 use lmp_core::clock::MonotonicClock;
 use lmp_core::codec::{CodecError, decode, encode};
 use lmp_core::message::{
-    ClientEnvelope, ClientId, ClientMessage, Envelope, PlaybackState, RoomId, ServerMessage,
-    SetReady, Snapshot,
+    ClientEnvelope, ClientId, ClientMessage, Envelope, Extension, HOST_RECLAIM_EXTENSION,
+    PlaybackState, RoomId, ServerMessage, SetReady, Snapshot,
 };
-use lmp_core::time::PosMs;
+use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_quic::{
     FrameError, MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESUME_EXPIRED_CLOSE_CODE,
     SUPERSEDED_CLOSE_CODE, has_lmp_alpn, read_frame, write_frame,
@@ -297,6 +297,12 @@ impl QuicSession {
         self.session.snapshot()
     }
 
+    /// Returns the epoch and revision of the last applied room state.
+    #[must_use]
+    pub fn version(&self) -> Option<(Epoch, Rev)> {
+        self.session.version()
+    }
+
     /// Clones the local monotonic clock used by this session's schedules.
     #[must_use]
     pub fn clock(&self) -> MonotonicClock {
@@ -403,6 +409,18 @@ impl QuicSession {
         };
         self.send_envelope(report).await?;
         Ok(true)
+    }
+
+    /// Asks the server to restore authority after an authenticated reconnect.
+    /// The resulting room snapshot indicates whether the request was granted.
+    /// # Errors
+    /// Returns an error if the request cannot be encoded or the writer is closed.
+    pub async fn request_host_reclaim(&mut self) -> Result<(), QuicClientError> {
+        self.send(ClientMessage::Extension(Extension {
+            name: HOST_RECLAIM_EXTENSION.into(),
+            payload: Vec::new(),
+        }))
+        .await
     }
 
     /// Queues one reliable control message for transmission.

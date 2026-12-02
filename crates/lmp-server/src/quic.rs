@@ -69,16 +69,19 @@ pub async fn serve(
     };
     let mut workers = JoinSet::new();
     loop {
+        let now = HostTime(driver.clock.now_ns());
         let timer_wait = driver
             .room
             .next_tick_at()
-            .map(|deadline| Duration::from_nanos(deadline.0.saturating_sub(driver.clock.now_ns())));
+            .map(|deadline| Duration::from_nanos(deadline.0.saturating_sub(now.0)));
         if timer_wait == Some(Duration::ZERO) {
-            driver.tick()?;
+            driver.advance(&mut events, None, now)?;
             continue;
         }
         tokio::select! {
-            () = wait_for_timer(timer_wait) => driver.tick()?,
+            () = wait_for_timer(timer_wait) => {
+                driver.advance(&mut events, None, HostTime(driver.clock.now_ns()))?;
+            }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
                     break;
@@ -89,13 +92,19 @@ pub async fn serve(
                     incoming.refuse();
                 }
             }
-            Some(event) = events.recv() => driver.dispatch(event)?,
+            Some(event) = events.recv() => {
+                driver.advance(&mut events, Some(event), HostTime(driver.clock.now_ns()))?;
+            }
             Some(result) = workers.join_next_with_id(), if !workers.is_empty() => {
                 let task = match result {
                     Ok((task, ())) => task,
                     Err(error) => error.id(),
                 };
-                driver.disconnect(task)?;
+                let now = HostTime(driver.clock.now_ns());
+                if driver.room.host_silence_due(now) {
+                    driver.advance(&mut events, None, now)?;
+                }
+                driver.disconnect(task, now)?;
             }
         }
     }
@@ -115,6 +124,7 @@ enum Event {
     Control {
         task: Id,
         envelope: ClientEnvelope,
+        received_at: HostTime,
     },
     Probe {
         task: Id,
@@ -141,15 +151,79 @@ struct Driver {
 }
 
 impl Driver {
-    fn tick(&mut self) -> Result<(), QuicServerError> {
-        self.room.handle(RoomInput::Tick {
-            now: HostTime(self.clock.now_ns()),
-        })?;
+    fn advance(
+        &mut self,
+        events: &mut mpsc::Receiver<Event>,
+        event: Option<Event>,
+        now: HostTime,
+    ) -> Result<(), QuicServerError> {
+        let Some(deadline) = self
+            .room
+            .host_silence_at()
+            .filter(|deadline| *deadline <= now)
+        else {
+            return match event {
+                Some(event) => self.dispatch(event, now),
+                None => self.tick(now),
+            };
+        };
+        // Use the state received before the deadline, including readiness.
+        // Bound the drain so continued traffic cannot delay expiry.
+        let mut pending = Vec::with_capacity(events.len() + usize::from(event.is_some()));
+        pending.extend(event);
+        for _ in 0..events.len() {
+            let Ok(event) = events.try_recv() else {
+                break;
+            };
+            pending.push(event);
+        }
+        let before_deadline = HostTime(deadline.0.saturating_sub(1));
+        let mut deferred = Vec::new();
+        for event in pending {
+            match &event {
+                Event::Control { received_at, .. } | Event::Probe { received_at, .. }
+                    if *received_at < deadline =>
+                {
+                    self.dispatch(event, before_deadline)?
+                }
+                _ => deferred.push(event),
+            }
+        }
+        if self.room.host_silence_due(now) {
+            let explicit_host = self.members.iter().find_map(|(&task, peer)| {
+                (self.room.is_host(peer.client_id) && explicitly_left(&peer.connection))
+                    .then_some(task)
+            });
+            if let Some(task) = explicit_host {
+                self.disconnect(task, now)?;
+            } else {
+                self.sample_deputies();
+            }
+        }
+        self.tick(now)?;
+        for event in deferred {
+            self.dispatch(event, now)?;
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self, now: HostTime) -> Result<(), QuicServerError> {
+        self.room.handle(RoomInput::Tick { now })?;
         self.flush();
         Ok(())
     }
 
-    fn dispatch(&mut self, event: Event) -> Result<(), QuicServerError> {
+    fn sample_deputies(&mut self) {
+        for peer in self.members.values() {
+            if peer.connection.close_reason().is_some() {
+                self.room.mark_offline(peer.client_id);
+            } else {
+                self.room.update_rtt(peer.client_id, peer.connection.rtt());
+            }
+        }
+    }
+
+    fn dispatch(&mut self, event: Event, now: HostTime) -> Result<(), QuicServerError> {
         match event {
             Event::Join {
                 task,
@@ -162,12 +236,10 @@ impl Driver {
                 if accepted.is_closed() || connection.close_reason().is_some() {
                     return Ok(());
                 }
-                if let Err(error) = self.room.admit_connection(
-                    client_id,
-                    envelope,
-                    admission,
-                    HostTime(self.clock.now_ns()),
-                ) {
+                if let Err(error) = self
+                    .room
+                    .admit_connection(client_id, envelope, admission, now)
+                {
                     let _ = accepted.send(Err(error));
                     return Ok(());
                 }
@@ -192,25 +264,28 @@ impl Driver {
                     },
                 );
                 if accepted.send(Ok(())).is_err() {
-                    return self.disconnect(task);
+                    return self.disconnect(task, now);
                 }
                 self.flush();
             }
-            Event::Control { task, envelope } => {
+            Event::Control {
+                task,
+                envelope,
+                received_at,
+            } => {
                 let Some(peer) = self.members.get(&task) else {
                     return Ok(());
                 };
+                if peer.connection.close_reason().is_some() {
+                    return self.disconnect(task, now);
+                }
                 if self
                     .room
-                    .handle(RoomInput::Message {
-                        from: peer.client_id,
-                        envelope,
-                        now: HostTime(self.clock.now_ns()),
-                    })
+                    .message(peer.client_id, envelope, received_at, now)
                     .is_err()
                 {
                     close_protocol(&peer.connection);
-                    return self.disconnect(task);
+                    return self.disconnect(task, now);
                 }
                 self.flush();
             }
@@ -243,11 +318,13 @@ impl Driver {
         Ok(())
     }
 
-    fn disconnect(&mut self, task: Id) -> Result<(), QuicServerError> {
+    fn disconnect(&mut self, task: Id, now: HostTime) -> Result<(), QuicServerError> {
         if let Some(peer) = self.members.remove(&task) {
-            self.room.handle(RoomInput::Disconnected {
-                client_id: peer.client_id,
-            })?;
+            let explicit = explicitly_left(&peer.connection);
+            if explicit && self.room.is_host(peer.client_id) {
+                self.sample_deputies();
+            }
+            self.room.transport_closed(peer.client_id, now, explicit)?;
             self.flush();
         }
         Ok(())
@@ -272,6 +349,13 @@ impl Driver {
             peer.writer = Some(writer);
         }
     }
+}
+
+fn explicitly_left(connection: &Connection) -> bool {
+    matches!(
+        connection.close_reason(),
+        Some(quinn::ConnectionError::ApplicationClosed(close)) if close.error_code.into_inner() == 0
+    )
 }
 
 async fn wait_for_timer(delay: Option<Duration>) {
@@ -329,11 +413,14 @@ async fn run_connection(incoming: Incoming, sender: mpsc::Sender<Event>, clock: 
     // The read and write futures are created once. A partly consumed frame
     // is abandoned only when the connection itself is being closed.
     tokio::select! {
-        () = read_control(recv, &sender, task) => {}
+        () = read_control(recv, &clock, &sender, task) => {}
         () = read_probes(&connection, &clock, &sender, task) => {}
         () = write_control(send, &sender, task) => {}
     }
-    connection.close(VarInt::from_u32(0), b"room connection ended");
+    // Preserve a peer close reason for the actor's departure classification.
+    if connection.close_reason().is_none() {
+        connection.close(VarInt::from_u32(0), b"room connection ended");
+    }
 }
 
 struct Handshake {
@@ -410,7 +497,12 @@ async fn handshake(incoming: Incoming) -> Option<Handshake> {
     })
 }
 
-async fn read_control(mut recv: RecvStream, sender: &mpsc::Sender<Event>, task: Id) {
+async fn read_control(
+    mut recv: RecvStream,
+    clock: &MonotonicClock,
+    sender: &mpsc::Sender<Event>,
+    task: Id,
+) {
     while let Ok(Some(bytes)) = read_frame(&mut recv).await {
         let Ok(envelope) = decode::<ClientMessage>(&bytes) else {
             return;
@@ -422,7 +514,11 @@ async fn read_control(mut recv: RecvStream, sender: &mpsc::Sender<Event>, task: 
             return;
         }
         if sender
-            .send(Event::Control { task, envelope })
+            .send(Event::Control {
+                task,
+                envelope,
+                received_at: HostTime(clock.now_ns()),
+            })
             .await
             .is_err()
         {
