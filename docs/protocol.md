@@ -124,10 +124,21 @@ stream and sends `Hello` first. A QUIC datagram carries one `Probe` or
 `ProbeReply` envelope. Native clients send a padded 64-byte request with a
 one-byte envelope length, the encoded `Probe`, and zero padding. Replies are
 compact envelopes. The server also accepts compact requests and drops them
-when the reply would exceed their byte budget. The reference binding selects
-a single room by UDP endpoint. See [ADR-0007](adr/0007-quinn-tokio-room-transport.md)
+when the reply would exceed their byte budget. A single-room listener selects
+its room by UDP endpoint. See [ADR-0007](adr/0007-quinn-tokio-room-transport.md)
 and the [padded request vector](../crates/lmp-quic/tests/golden/probe-v0.1.hex)
 for `Probe{seq: 1, t0: 1000000007}` at epoch 3, revision 5.
+
+A sharded listener requires the `x.lmp.room-route` capability in `Hello` and
+its matching reliable extension after the optional membership proof. Use the
+`Hello` epoch and revision. The payload is the opaque room ID as 1–512 UTF-8
+bytes. The native client can route to the indicated node before connecting.
+A node receiving a request for a room assigned elsewhere closes with QUIC
+application code 14. Clients can resolve the room against their latest trusted
+routing table before retrying. Code 15 signals that the owner could not open
+the requested room. See [ADR-0012](adr/0012-native-room-shards.md)
+and the [route frame vector](../crates/lmp-quic/tests/golden/room-route-v0.1.hex)
+for room `β/room` at epoch 3, revision 5.
 
 ---
 

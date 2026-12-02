@@ -50,6 +50,10 @@ Write-behind uses [redb 2.6.4](https://docs.rs/crate/redb/2.6.4) for atomic
 room snapshots and revision ceilings at the current MSRV.
 [ADR-0011](adr/0011-write-behind-room-storage.md)
 
+Native sharding uses the existing `ring` SHA-256 implementation for stable
+placement and `fs4` for shared node leases and exclusive catalog updates.
+[ADR-0012](adr/0012-native-room-shards.md)
+
 ## Local WAV playback (M1)
 
 | Crate | Version | Role |

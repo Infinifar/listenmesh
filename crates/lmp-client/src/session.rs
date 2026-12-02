@@ -197,6 +197,10 @@ impl Session {
         self.client_id
     }
 
+    pub(crate) fn room(&self) -> &RoomId {
+        &self.room
+    }
+
     /// Returns the last accepted room state, including any announced timeline.
     #[must_use]
     pub fn snapshot(&self) -> Option<&Snapshot> {

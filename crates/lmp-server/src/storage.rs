@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::room::checkpoint::{Checkpoint, ElectionCheckpoint};
 
+pub(crate) mod catalog;
 pub(crate) mod database;
 
 use database::CheckpointDb;
@@ -113,38 +114,8 @@ impl RoomStore {
     /// # Errors
     /// Returns an error if the directory cannot be opened or is already locked.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let directory = path.as_ref();
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        io_at(builder.create(directory), directory)?;
-        let directory = io_at(fs::canonicalize(directory), directory)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let permissions = io_at(fs::metadata(&directory), &directory)?.permissions();
-            if permissions.mode() & 0o022 != 0 {
-                return Err(invalid(
-                    &directory,
-                    "state directory is writable by other accounts",
-                ));
-            }
-        }
-        let path = directory.join("room.lock");
-        let lock = io_at(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path),
-            &path,
-        )?;
-        fs4::FileExt::try_lock(&lock).map_err(|source| StorageError::Lock { path, source })?;
+        let directory = private_directory(path.as_ref())?;
+        let lock = lock_file(directory.join("room.lock"), false)?;
         Ok(Self {
             directory,
             _lock: lock,
@@ -251,6 +222,49 @@ impl RoomStore {
         io_at(output.persist(&path).map_err(|error| error.error), &path)?;
         sync_directory(&self.directory)
     }
+}
+
+fn private_directory(path: &Path) -> Result<PathBuf, StorageError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    io_at(builder.create(path), path)?;
+    let directory = io_at(fs::canonicalize(path), path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let permissions = io_at(fs::metadata(&directory), &directory)?.permissions();
+        if permissions.mode() & 0o022 != 0 {
+            return Err(invalid(
+                &directory,
+                "state directory is writable by other accounts",
+            ));
+        }
+    }
+    Ok(directory)
+}
+
+fn lock_file(path: PathBuf, shared: bool) -> Result<File, StorageError> {
+    let lock = io_at(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path),
+        &path,
+    )?;
+    let result = if shared {
+        fs4::FileExt::try_lock_shared(&lock)
+    } else {
+        fs4::FileExt::try_lock(&lock)
+    };
+    result.map_err(|source| StorageError::Lock { path, source })?;
+    Ok(lock)
 }
 
 fn sync_directory(path: &Path) -> Result<(), StorageError> {

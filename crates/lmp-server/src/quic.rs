@@ -1,4 +1,4 @@
-//! Native QUIC binding for one control-only room.
+//! Native QUIC binding for control-only rooms.
 
 use std::collections::HashMap;
 use std::future::{Future, pending};
@@ -10,13 +10,15 @@ use std::time::Duration;
 
 use lmp_core::clock::MonotonicClock;
 use lmp_core::codec::decode;
-use lmp_core::message::{ClientEnvelope, ClientId, ClientMessage, ProbeTransport, RoomId};
-use lmp_core::time::HostTime;
+use lmp_core::message::{
+    ClientEnvelope, ClientId, ClientMessage, Extension, ProbeTransport, RoomId,
+};
+use lmp_core::time::{Epoch, HostTime, Rev};
 use lmp_quic::{
     ADMISSION_RATE_LIMITED_CLOSE_CODE, CONTROL_RATE_LIMITED_CLOSE_CODE, DEFAULT_RESTART_RETRY_MS,
     MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESTART_CLOSE_CODE,
-    RESUME_EXPIRED_CLOSE_CODE, SUPERSEDED_CLOSE_CODE, decode_probe_datagram, has_lmp_alpn,
-    read_frame, write_frame,
+    RESUME_EXPIRED_CLOSE_CODE, ROOM_ROUTE_EXTENSION, SUPERSEDED_CLOSE_CODE, decode_probe_datagram,
+    decode_room_route, has_lmp_alpn, read_frame, write_frame,
 };
 use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, VarInt};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -30,13 +32,16 @@ use crate::room::{Admission, Room, RoomConfig, RoomError, RoomInput};
 use crate::storage::{RoomStore, StorageError, WriteBehindConfig};
 
 mod durability;
+mod node;
 
 use durability::Durability;
+pub use node::{NodeConfig, serve_node};
 
 const MAX_PENDING_HANDSHAKES: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const EMPTY_ROOM_IDLE_NS: u64 = 2_000_000_000;
 const PROBE_YIELD_INTERVAL: u8 = 32;
 
 /// The room could not finish an internal state transition.
@@ -61,6 +66,9 @@ pub enum QuicServerError {
     /// The requested shutdown signal could not be read.
     #[error("could not read the shutdown signal: {0}")]
     Shutdown(#[source] io::Error),
+    /// A shard's room actor stopped unexpectedly.
+    #[error("room actor failed: {0}")]
+    RoomTask(#[source] tokio::task::JoinError),
 }
 
 /// Serves one room on an already configured LMP QUIC endpoint.
@@ -79,7 +87,7 @@ pub async fn serve(
 ) -> Result<(), QuicServerError> {
     let (_, room) = Room::new(room_id, actor_config(config));
     serve_room(
-        endpoint,
+        RoomIngress::Socket(endpoint),
         room,
         MonotonicClock::new(),
         config,
@@ -125,13 +133,25 @@ pub async fn serve_persistent_with_policy(
     policy: WriteBehindConfig,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), QuicServerError> {
-    let durability::Worker { ready, done } = durability::start(store, room_id, config, policy)?;
-    let Ok((room, clock, durability)) = ready.await else {
-        done.await.map_err(|_| QuicServerError::StorageStopped)??;
-        return Err(QuicServerError::StorageStopped);
-    };
-    let result = serve_room(endpoint, room, clock, config, Some(durability), shutdown).await;
-    let storage = done.await.map_err(|_| QuicServerError::StorageStopped)?;
+    let worker = durability::start(durability::Store::Single(store)).await?;
+    let result = async {
+        let (room, clock, durable) = worker
+            .writer
+            .open_room(room_id, config, policy, None)
+            .await?
+            .ok_or(RoomError::AdmissionDenied)?;
+        serve_room(
+            RoomIngress::Socket(endpoint),
+            room,
+            clock,
+            config,
+            Some(durable),
+            shutdown,
+        )
+        .await
+    }
+    .await;
+    let storage = worker.stop().await;
     result.and(storage)
 }
 
@@ -143,8 +163,33 @@ fn actor_config(config: RoomConfig) -> RoomConfig {
     }
 }
 
+enum RoomIngress {
+    Socket(Endpoint),
+    Routed {
+        first: Option<Box<Handshake>>,
+        recv: mpsc::Receiver<Handshake>,
+    },
+}
+
+enum JoiningPeer {
+    Incoming(Incoming),
+    Routed(Handshake),
+}
+
+impl RoomIngress {
+    async fn accept(&mut self) -> Option<JoiningPeer> {
+        match self {
+            Self::Socket(endpoint) => endpoint.accept().await.map(JoiningPeer::Incoming),
+            Self::Routed { first, recv } => match first.take() {
+                Some(peer) => Some(JoiningPeer::Routed(*peer)),
+                None => recv.recv().await.map(JoiningPeer::Routed),
+            },
+        }
+    }
+}
+
 async fn serve_room(
-    endpoint: Endpoint,
+    mut ingress: RoomIngress,
     room: Room,
     clock: MonotonicClock,
     config: RoomConfig,
@@ -164,10 +209,27 @@ async fn serve_room(
     };
     let mut workers = JoinSet::new();
     let restarting_peers = Arc::new(AtomicBool::new(false));
+    let mut idle_at = None;
     tokio::pin!(shutdown);
     let restarting = loop {
         let now = HostTime(driver.clock.now_ns());
-        let timer_wait = driver.timer_wait(now);
+        if let RoomIngress::Routed { first: None, recv } = &mut ingress
+            && workers.is_empty()
+            && !driver.room.has_members()
+            && recv.is_empty()
+        {
+            let due = *idle_at.get_or_insert(HostTime(now.0.saturating_add(EMPTY_ROOM_IDLE_NS)));
+            if due <= now {
+                // The route remains registered until its final write finishes.
+                // A handshake racing retirement can retry once it is removed.
+                reject_pending(recv, ADMISSION_RATE_LIMITED_CLOSE_CODE, b"room is retiring").await;
+                driver.checkpoint().await?;
+                break false;
+            }
+        } else {
+            idle_at = None;
+        }
+        let timer_wait = driver.timer_wait(now, idle_at);
         if timer_wait == Some(Duration::ZERO) {
             driver.advance(&mut events, None, now).await?;
             continue;
@@ -181,7 +243,7 @@ async fn serve_room(
             () = wait_for_timer(timer_wait) => {
                 driver.advance(&mut events, None, HostTime(driver.clock.now_ns())).await?;
             }
-            incoming = endpoint.accept() => {
+            incoming = ingress.accept() => {
                 let Some(incoming) = incoming else {
                     break false;
                 };
@@ -190,7 +252,12 @@ async fn serve_room(
                         incoming, sender.clone(), driver.clock.clone(), Arc::clone(&restarting_peers),
                     ));
                 } else {
-                    incoming.refuse();
+                    match incoming {
+                        JoiningPeer::Incoming(incoming) => incoming.refuse(),
+                        JoiningPeer::Routed(peer) => peer.connection.close(
+                            VarInt::from_u32(ADMISSION_RATE_LIMITED_CLOSE_CODE), b"room is busy",
+                        ),
+                    }
                 }
             }
             Some(event) = events.recv() => {
@@ -218,9 +285,19 @@ async fn serve_room(
             while workers.join_next().await.is_some() {}
         })
         .await;
-        endpoint.close(VarInt::from_u32(RESTART_CLOSE_CODE), b"service restart");
+        let code = VarInt::from_u32(RESTART_CLOSE_CODE);
+        match &ingress {
+            RoomIngress::Socket(endpoint) => endpoint.close(code, b"service restart"),
+            RoomIngress::Routed { .. } => {
+                for peer in driver.members.values() {
+                    peer.connection.close(code, b"service restart");
+                }
+            }
+        }
         workers.shutdown().await;
-        endpoint.wait_idle().await;
+        if let RoomIngress::Socket(endpoint) = ingress {
+            endpoint.wait_idle().await;
+        }
     } else {
         workers.shutdown().await;
     }
@@ -274,11 +351,12 @@ struct Driver {
 }
 
 impl Driver {
-    fn timer_wait(&self, now: HostTime) -> Option<Duration> {
+    fn timer_wait(&self, now: HostTime, idle_at: Option<HostTime>) -> Option<Duration> {
         self.room
             .next_tick_at()
             .into_iter()
             .chain(self.durability.as_ref().and_then(Durability::due_at))
+            .chain(idle_at)
             .min()
             .map(|deadline| Duration::from_nanos(deadline.0.saturating_sub(now.0)))
     }
@@ -302,6 +380,10 @@ impl Driver {
             self.disconnect(task, now).await?;
         }
         self.room.handle(RoomInput::Tick { now })?;
+        self.checkpoint().await
+    }
+
+    async fn checkpoint(&mut self) -> Result<(), QuicServerError> {
         if let Some(durability) = &mut self.durability {
             durability.commit(&mut self.room, &self.clock).await?;
         }
@@ -593,13 +675,20 @@ async fn wait_for_timer(delay: Option<Duration>) {
 }
 
 async fn run_connection(
-    incoming: Incoming,
+    incoming: JoiningPeer,
     sender: mpsc::Sender<Event>,
     clock: MonotonicClock,
     restarting: Arc<AtomicBool>,
 ) {
     let task = tokio::task::id();
-    let Ok(Some(Handshake {
+    let peer = match incoming {
+        JoiningPeer::Incoming(incoming) => timeout(HANDSHAKE_TIMEOUT, handshake(incoming))
+            .await
+            .ok()
+            .flatten(),
+        JoiningPeer::Routed(peer) => Some(peer),
+    };
+    let Some(Handshake {
         connection,
         send,
         recv,
@@ -607,7 +696,8 @@ async fn run_connection(
         source,
         envelope,
         admission,
-    })) = timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await
+        ..
+    }) = peer
     else {
         return;
     };
@@ -676,6 +766,14 @@ struct Handshake {
     source: IpAddr,
     envelope: ClientEnvelope,
     admission: Option<Admission>,
+    room: Option<RoomId>,
+}
+
+async fn reject_pending(recv: &mut mpsc::Receiver<Handshake>, code: u32, reason: &[u8]) {
+    recv.close();
+    while let Some(peer) = recv.recv().await {
+        peer.connection.close(VarInt::from_u32(code), reason);
+    }
 }
 
 async fn handshake(incoming: Incoming) -> Option<Handshake> {
@@ -699,26 +797,20 @@ async fn handshake(incoming: Incoming) -> Option<Handshake> {
         close_protocol(&connection);
         return None;
     };
-    if hello.clock_req.transport != ProbeTransport::Datagram || hello.clock_req.max_probe_hz == 0 {
+    if hello.clock_req.transport != ProbeTransport::Datagram
+        || hello.clock_req.max_probe_hz == 0
+        || !Room::supports_hello(hello)
+    {
         close_protocol(&connection);
         return None;
     }
-    let admission = if hello
-        .caps
-        .extensions
-        .iter()
-        .any(|name| name == MEMBERSHIP_EXTENSION)
-    {
-        let proof = read_frame(&mut recv)
+    let supports = |extension| hello.caps.extensions.iter().any(|name| name == extension);
+    let version = (envelope.epoch, envelope.rev);
+    let admission = if supports(MEMBERSHIP_EXTENSION) {
+        let proof = handshake_extension(&mut recv, version)
             .await
-            .ok()
-            .flatten()
-            .and_then(|bytes| decode::<ClientMessage>(&bytes).ok())
-            .filter(|proof| (proof.epoch, proof.rev) == (envelope.epoch, envelope.rev))
-            .and_then(|proof| match proof.body {
-                ClientMessage::Extension(extension) => MembershipProof::from_extension(&extension),
-                _ => None,
-            });
+            .as_ref()
+            .and_then(MembershipProof::from_extension);
         let (Some(proof), Some(initial_secret)) = (
             proof,
             MembershipSecret::from_connection(&connection, hello.client_id),
@@ -733,6 +825,18 @@ async fn handshake(incoming: Incoming) -> Option<Handshake> {
     } else {
         None
     };
+    let room = if supports(ROOM_ROUTE_EXTENSION) {
+        let Some(room) = handshake_extension(&mut recv, version)
+            .await
+            .and_then(decode_room_route)
+        else {
+            close_protocol(&connection);
+            return None;
+        };
+        Some(room)
+    } else {
+        None
+    };
 
     Some(Handshake {
         connection,
@@ -742,7 +846,20 @@ async fn handshake(incoming: Incoming) -> Option<Handshake> {
         source,
         envelope,
         admission,
+        room,
     })
+}
+
+async fn handshake_extension(recv: &mut RecvStream, version: (Epoch, Rev)) -> Option<Extension> {
+    let frame = read_frame(recv).await.ok().flatten()?;
+    let envelope = decode::<ClientMessage>(&frame).ok()?;
+    if (envelope.epoch, envelope.rev) != version {
+        return None;
+    }
+    match envelope.body {
+        ClientMessage::Extension(extension) => Some(extension),
+        _ => None,
+    }
 }
 
 async fn read_control(

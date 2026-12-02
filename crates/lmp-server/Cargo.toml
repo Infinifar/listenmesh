@@ -22,6 +22,7 @@ metrics.workspace = true
 postcard.workspace = true
 quinn.workspace = true
 redb.workspace = true
+ring.workspace = true
 serde.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

@@ -14,8 +14,9 @@ use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_quic::{
     ADMISSION_RATE_LIMITED_CLOSE_CODE, CONTROL_RATE_LIMITED_CLOSE_CODE, DEFAULT_RESTART_RETRY_MS,
     FrameError, MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESTART_CLOSE_CODE,
-    RESUME_EXPIRED_CLOSE_CODE, SUPERSEDED_CLOSE_CODE, encode_probe_datagram, has_lmp_alpn,
-    read_frame, write_frame,
+    RESUME_EXPIRED_CLOSE_CODE, ROOM_ROUTE_EXTENSION, ROOM_UNAVAILABLE_CLOSE_CODE,
+    SUPERSEDED_CLOSE_CODE, WRONG_NODE_CLOSE_CODE, encode_probe_datagram, encode_room_route,
+    has_lmp_alpn, read_frame, write_frame,
 };
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
@@ -65,6 +66,12 @@ pub enum QuicClientError {
     /// The server temporarily refused room admission due to a rate limit.
     #[error("room admission rate limited")]
     AdmissionRateLimited,
+    /// The topology assigns this room to a different server.
+    #[error("this node does not own the requested room")]
+    WrongNode,
+    /// The node could not open this room's state.
+    #[error("the node could not open the requested room")]
+    RoomUnavailable,
     /// The server closed this connection after its member exceeded the control budget.
     #[error("room control rate limited")]
     ControlRateLimited,
@@ -93,7 +100,7 @@ pub enum QuicClientError {
     #[error("received a clock probe reply on the control stream")]
     ProbeOnControlStream,
     /// The caller tried to send a message reserved for the transport itself.
-    #[error("Hello and Probe are sent by the session driver")]
+    #[error("this control message is sent by the session driver")]
     ReservedControlMessage,
 }
 
@@ -203,9 +210,13 @@ impl QuicSession {
             .resume
             .or_else(|| MembershipSecret::from_connection(&connection, session.client_id()))
             .ok_or(QuicClientError::MembershipSecretUnavailable)?;
+        let route = encode_room_route(session.room());
         let mut hello = session.hello();
         if let ClientMessage::Hello(body) = &mut hello.body {
             body.caps.extensions.push(MEMBERSHIP_EXTENSION.into());
+            if route.is_some() {
+                body.caps.extensions.push(ROOM_ROUTE_EXTENSION.into());
+            }
         }
         write_frame(&mut send, &encode(&hello)?).await?;
         let membership = Envelope::new(
@@ -215,6 +226,10 @@ impl QuicSession {
         );
         let welcome = async {
             write_frame(&mut send, &encode(&membership)?).await?;
+            if let Some(route) = route {
+                let frame = Envelope::new(hello.epoch, hello.rev, ClientMessage::Extension(route));
+                write_frame(&mut send, &encode(&frame)?).await?;
+            }
             read_frame(&mut recv)
                 .await?
                 .ok_or(QuicClientError::ControlClosed)
@@ -225,6 +240,10 @@ impl QuicSession {
                 QuicClientError::ResumeExpired
             } else if closed_with(&connection, ADMISSION_RATE_LIMITED_CLOSE_CODE) {
                 QuicClientError::AdmissionRateLimited
+            } else if closed_with(&connection, WRONG_NODE_CLOSE_CODE) {
+                QuicClientError::WrongNode
+            } else if closed_with(&connection, ROOM_UNAVAILABLE_CLOSE_CODE) {
+                QuicClientError::RoomUnavailable
             } else {
                 error
             }
@@ -527,7 +546,9 @@ impl QuicSession {
     /// Rejects Hello and Probe, a frame that the codec cannot encode, or a
     /// closed writer.
     pub async fn send(&mut self, body: ClientMessage) -> Result<(), QuicClientError> {
-        if matches!(&body, ClientMessage::Hello(_) | ClientMessage::Probe(_)) {
+        if matches!(&body, ClientMessage::Hello(_) | ClientMessage::Probe(_))
+            || matches!(&body, ClientMessage::Extension(extension) if extension.name == ROOM_ROUTE_EXTENSION)
+        {
             return Err(QuicClientError::ReservedControlMessage);
         }
         let (epoch, rev) = self

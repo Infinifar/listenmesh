@@ -393,6 +393,10 @@ impl Room {
         self.pending.unwrap_or(self.active)
     }
 
+    pub(crate) fn has_members(&self) -> bool {
+        !self.members.is_empty()
+    }
+
     pub(crate) fn next_tick_at(&self) -> Option<HostTime> {
         self.pending
             .map(|timeline| timeline.base_host_time)
@@ -566,6 +570,12 @@ impl Room {
         }
     }
 
+    pub(crate) fn supports_hello(hello: &Hello) -> bool {
+        (hello.caps.versions.min..=hello.caps.versions.max).contains(&PROTOCOL_VERSION)
+            && hello.caps.profiles.contains(&Profile::ControlOnly)
+            && hello.caps.host_modes.contains(&HostMode::SingleHost)
+    }
+
     fn join(
         &mut self,
         from: ClientId,
@@ -575,10 +585,7 @@ impl Room {
         if from != hello.client_id {
             return Err(RoomError::IdentityMismatch);
         }
-        if hello.caps.versions.min > PROTOCOL_VERSION
-            || !hello.caps.profiles.contains(&Profile::ControlOnly)
-            || !hello.caps.host_modes.contains(&HostMode::SingleHost)
-        {
+        if !Self::supports_hello(&hello) {
             return Err(RoomError::UnsupportedPeer);
         }
         let hz = hello.clock_req.max_probe_hz.min(MAX_PROBE_HZ);

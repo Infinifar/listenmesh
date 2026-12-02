@@ -152,9 +152,11 @@ Issues: [#7](https://github.com/Infinifar/listenmesh/issues/7),
 
 ## M4 — Scale and SDKs
 
-The native persistent server writes room snapshots to redb with a configurable
-revision bound. The QUIC integration test kills the server process during a
-dirty window and verifies the restored room and its new epoch.
+Native QUIC nodes route rooms by consistent hashing and write snapshots to
+redb with a configurable revision bound. Integration tests kill a node while
+two rooms are dirty, verify recovery, and move one room to a new owner. The
+CLI rereads the routing table on reconnect. See
+[ADR-0012](adr/0012-native-room-shards.md) for coordinated offline rebalancing.
 
 Acceptance criteria:
 

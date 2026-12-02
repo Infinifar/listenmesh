@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
 mod audio;
+mod cluster;
 mod media;
 
 use audio::Audio;
@@ -38,11 +39,17 @@ const USAGE: &str = "Usage:
   lmp serve <bind-addr> <room> <tls-name> <certificate.der> [--metrics-addr <addr>]
             [--join-token-file <path>] [--state-dir <directory>]
             [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
+  lmp serve-node <bind-addr> <catalog-dir> <node> <tls-name> <certificate.der>
+                 [--metrics-addr <addr>] [--join-token-file <path>] [--max-rooms <count>]
+                 [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
+  lmp rebalance <catalog-dir> <nodes-file>
+  lmp route <routing-file> <room>
   lmp join <server-addr> <room> <tls-name> <certificate.der>
            [--join-token-file <path>] [--reclaim-host]
            [--audio <path>] [--output-offset-ms <signed-ms>]
            [--track <local-id>] [--seek-after <seconds> <position-ms>]
            [--pause-after <seconds>] [--resume-after <seconds>] [--seconds <seconds>]
+  lmp join-cluster <routing-file> <room> <tls-name> <certificate-dir> [join options]
 
 The first client becomes host. --track adds a local content reference and starts
 its room timeline. --audio plays a matching local PCM WAV, FLAC or MP3 file.
@@ -61,6 +68,81 @@ struct ConnectionArgs {
     room: RoomId,
     tls_name: String,
     certificate: PathBuf,
+}
+
+struct ClientArgs {
+    target: ClientTarget,
+    room: RoomId,
+    tls_name: String,
+}
+
+enum ClientTarget {
+    Direct(SocketAddr, PathBuf),
+    Routed {
+        routing: PathBuf,
+        certificates: PathBuf,
+    },
+}
+
+struct ActiveTarget {
+    endpoint: quinn::Endpoint,
+    remote: SocketAddr,
+}
+
+impl ClientTarget {
+    async fn resolve(&self, room: &RoomId) -> AppResult<ActiveTarget> {
+        let (remote, certificate) = match self {
+            Self::Direct(address, path) => (*address, path.clone()),
+            Self::Routed {
+                routing,
+                certificates,
+            } => {
+                let topology = cluster::read_topology(routing).await?;
+                let (node, address) = topology.owner(room);
+                (address, certificates.join(format!("{node}.der")))
+            }
+        };
+        let certificate = CertificateDer::from(tokio::fs::read(certificate).await?);
+        let bind = if remote.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        };
+        let endpoint = lmp_quic::client_endpoint(SocketAddr::new(bind, 0), certificate)?;
+        Ok(ActiveTarget { endpoint, remote })
+    }
+}
+
+#[derive(Default)]
+struct ServerOptions {
+    metrics_addr: Option<SocketAddr>,
+    join_token_file: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    max_rooms: Option<usize>,
+    policy: WriteBehindConfig,
+    checkpoint_options: bool,
+}
+
+fn server_options(mut args: impl Iterator<Item = String>) -> AppResult<ServerOptions> {
+    let mut options = ServerOptions::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--metrics-addr" => options.metrics_addr = Some(value(&mut args, &arg)?.parse()?),
+            "--join-token-file" => options.join_token_file = Some(value(&mut args, &arg)?.into()),
+            "--state-dir" => options.state_dir = Some(value(&mut args, &arg)?.into()),
+            "--max-rooms" => options.max_rooms = Some(value(&mut args, &arg)?.parse()?),
+            "--checkpoint-revs" => {
+                options.checkpoint_options = true;
+                options.policy.max_revisions = value(&mut args, &arg)?.parse()?;
+            }
+            "--checkpoint-ms" => {
+                options.checkpoint_options = true;
+                options.policy.max_delay = Duration::from_millis(value(&mut args, &arg)?.parse()?);
+            }
+            _ => return Err(format!("unexpected server argument {arg}").into()),
+        }
+    }
+    Ok(options)
 }
 
 #[derive(Default)]
@@ -179,25 +261,7 @@ async fn run_server(
     let state_dir = state_dir.map(Path::to_path_buf);
     let (store, identity) = tokio::task::spawn_blocking(move || {
         let store = state_dir.map(RoomStore::open).transpose()?;
-        let identity = match store
-            .as_ref()
-            .map(RoomStore::load_identity)
-            .transpose()?
-            .flatten()
-        {
-            Some(identity) => identity,
-            None => {
-                let tls = rcgen::generate_simple_self_signed(vec![args.tls_name])?;
-                let identity = ServerIdentity {
-                    certificate: tls.cert.der().clone(),
-                    key: PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()),
-                };
-                if let Some(store) = &store {
-                    store.save_identity(&identity)?;
-                }
-                identity
-            }
-        };
+        let identity = load_identity(args.tls_name, store.as_ref())?;
         Ok::<_, Box<dyn Error + Send + Sync>>((store, identity))
     })
     .await?
@@ -241,6 +305,26 @@ async fn run_server(
     }
     endpoint.wait_idle().await;
     Ok(())
+}
+
+fn load_identity(
+    tls_name: String,
+    store: Option<&RoomStore>,
+) -> Result<ServerIdentity, Box<dyn Error + Send + Sync>> {
+    if let Some(store) = store
+        && let Some(identity) = store.load_identity()?
+    {
+        return Ok(identity);
+    }
+    let tls = rcgen::generate_simple_self_signed(vec![tls_name])?;
+    let identity = ServerIdentity {
+        certificate: tls.cert.der().clone(),
+        key: PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()),
+    };
+    if let Some(store) = store {
+        store.save_identity(&identity)?;
+    }
+    Ok(identity)
 }
 
 async fn export_certificate(path: &Path, cert: &[u8], reuse: bool) -> AppResult {
@@ -309,9 +393,8 @@ fn transport_lost(error: &QuicClientError) -> bool {
 
 async fn rejoin_until_exit(
     client: &mut QuicSession,
-    endpoint: &quinn::Endpoint,
-    remote: SocketAddr,
-    tls_name: &str,
+    active: &mut ActiveTarget,
+    args: &ClientArgs,
     stop: Option<Instant>,
     mut shutdown: Pin<&mut impl Future<Output = io::Result<()>>>,
 ) -> AppResult<bool> {
@@ -322,7 +405,18 @@ async fn rejoin_until_exit(
             let delay =
                 Duration::from_millis(u64::from(delay_ms + jitter)).max(client.restart_delay());
             tokio::time::sleep(delay).await;
-            client.reconnect(endpoint, remote, tls_name).await
+            if matches!(&args.target, ClientTarget::Routed { .. }) {
+                let next = args.target.resolve(&args.room).await?;
+                client
+                    .reconnect(&next.endpoint, next.remote, &args.tls_name)
+                    .await?;
+                *active = next;
+            } else {
+                client
+                    .reconnect(&active.endpoint, active.remote, &args.tls_name)
+                    .await?;
+            }
+            Ok::<_, Box<dyn Error>>(())
         };
         let result = tokio::select! {
             result = attempt => result,
@@ -380,32 +474,26 @@ fn print_position(
     Ok(())
 }
 
-async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
+async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
     let join_token = read_join_token(options.join_token_file.as_deref()).await?;
     let pcm = options
         .audio
         .as_deref()
         .map(|path| Pcm::load(path).map_err(|error| format!("{}: {error}", path.display())))
         .transpose()?;
-    let certificate = CertificateDer::from(tokio::fs::read(args.certificate).await?);
-    let bind_ip = if args.addr.is_ipv4() {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-    };
-    let endpoint = lmp_quic::client_endpoint(SocketAddr::new(bind_ip, 0), certificate)?;
+    let mut active = args.target.resolve(&args.room).await?;
     let mut id = [0; 16];
     getrandom::fill(&mut id)?;
     let id = ClientId(id);
-    let session = Session::new(args.room, id);
+    let session = Session::new(args.room.clone(), id);
     let session = if pcm.is_some() {
         session.with_drift_canary()
     } else {
         session
     };
     let mut client = QuicSession::connect_session_with_token(
-        &endpoint,
-        args.addr,
+        &active.endpoint,
+        active.remote,
         &args.tls_name,
         session,
         join_token,
@@ -593,15 +681,8 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
                     io::stderr().lock(),
                     "room transport lost ({error}). Rejoining."
                 )?;
-                if !rejoin_until_exit(
-                    &mut client,
-                    &endpoint,
-                    args.addr,
-                    &args.tls_name,
-                    stop,
-                    shutdown.as_mut(),
-                )
-                .await?
+                if !rejoin_until_exit(&mut client, &mut active, &args, stop, shutdown.as_mut())
+                    .await?
                 {
                     break;
                 }
@@ -621,7 +702,7 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
     }
     drop(audio);
     drop(client);
-    endpoint.wait_idle().await;
+    active.endpoint.wait_idle().await;
     Ok(())
 }
 
@@ -634,43 +715,49 @@ async fn run() -> AppResult {
         }
         Some("serve") => {
             let settings = connection_args(&mut args)?;
-            let mut metrics_addr = None;
-            let mut join_token_file: Option<PathBuf> = None;
-            let mut state_dir: Option<PathBuf> = None;
-            let mut policy = WriteBehindConfig::default();
-            let mut checkpoint_options = false;
-            while let Some(arg) = args.next() {
-                match arg.as_str() {
-                    "--metrics-addr" => metrics_addr = Some(value(&mut args, &arg)?.parse()?),
-                    "--join-token-file" => join_token_file = Some(value(&mut args, &arg)?.into()),
-                    "--state-dir" => state_dir = Some(value(&mut args, &arg)?.into()),
-                    "--checkpoint-revs" => {
-                        checkpoint_options = true;
-                        policy.max_revisions = value(&mut args, &arg)?.parse()?;
-                    }
-                    "--checkpoint-ms" => {
-                        checkpoint_options = true;
-                        policy.max_delay = Duration::from_millis(value(&mut args, &arg)?.parse()?);
-                    }
-                    _ => return Err(format!("unexpected serve argument {arg}").into()),
-                }
+            let options = server_options(args)?;
+            if options.max_rooms.is_some() {
+                return Err("--max-rooms requires serve-node".into());
             }
-            if checkpoint_options && state_dir.is_none() {
+            if options.checkpoint_options && options.state_dir.is_none() {
                 return Err("checkpoint options require --state-dir".into());
             }
-            let join_token = read_join_token(join_token_file.as_deref()).await?;
+            let join_token = read_join_token(options.join_token_file.as_deref()).await?;
             run_server(
                 settings,
-                metrics_addr,
+                options.metrics_addr,
                 join_token,
-                state_dir.as_deref(),
-                policy,
+                options.state_dir.as_deref(),
+                options.policy,
             )
             .await
         }
+        Some("serve-node") => cluster::node_command(args).await,
+        Some("rebalance") => cluster::rebalance_command(args).await,
+        Some("route") => cluster::route_command(args).await,
         Some("join") => {
             let settings = connection_args(&mut args)?;
-            run_client(settings, join_options(args)?).await
+            let client = ClientArgs {
+                target: ClientTarget::Direct(settings.addr, settings.certificate),
+                room: settings.room,
+                tls_name: settings.tls_name,
+            };
+            run_client(client, join_options(args)?).await
+        }
+        Some("join-cluster") => {
+            let routing = value(&mut args, "routing file")?.into();
+            let room = cluster::routed_room(value(&mut args, "room")?)?;
+            let tls_name = value(&mut args, "TLS name")?;
+            let certificates = value(&mut args, "certificate directory")?.into();
+            let client = ClientArgs {
+                target: ClientTarget::Routed {
+                    routing,
+                    certificates,
+                },
+                room,
+                tls_name,
+            };
+            run_client(client, join_options(args)?).await
         }
         Some(other) => Err(format!("unknown command {other}; see lmp --help").into()),
     }

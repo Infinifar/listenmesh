@@ -92,6 +92,58 @@ one second. Set `--checkpoint-revs` or `--checkpoint-ms` to change these values.
 Set either to zero to commit every changed revision before publishing it.
 The first start with redb can import a prior `room.postcard` checkpoint.
 
+## Serve a sharded cluster
+
+Write one stable node ID and published UDP address per line in `nodes.txt`.
+Use lowercase ASCII letters, digits, hyphens and underscores in node IDs.
+The listener's bind address may differ from its published address.
+
+```text
+alpha 127.0.0.1:4433
+beta 127.0.0.1:4434
+```
+
+Initialize a private catalog. Start the two `serve-node` commands in separate
+terminals. Each process opens its own redb file and serves its assigned rooms.
+
+```sh
+mkdir -p ./pins
+./target/debug/lmp rebalance ./cluster ./nodes.txt
+./target/debug/lmp serve-node 127.0.0.1:4433 ./cluster alpha listenmesh.test ./pins/alpha.der
+./target/debug/lmp serve-node 127.0.0.1:4434 ./cluster beta listenmesh.test ./pins/beta.der
+```
+
+Give clients the routing file and certificate pins over a trusted channel.
+`join-cluster` takes the same playback options as `join` and reloads the routing
+file and pin on each reconnect. If you use a join token, provision it on both
+nodes and provide it to the client.
+
+```sh
+./target/debug/lmp route ./cluster/routing.conf demo
+./target/debug/lmp join-cluster ./cluster/routing.conf demo listenmesh.test ./pins --audio ./sample.wav
+```
+
+Stop all nodes before applying an updated `nodes.txt` with `rebalance`.
+Rebalance copies the saved rooms to a new generation and publishes
+`routing.conf` atomically. Keep the published generation and distribute the new
+routing file and any new pins before clients reconnect. The former node
+rejects rooms that have moved. Compare the room epoch before and after a move
+to verify that authority advanced.
+
+Keep a copy of the published `routing.conf` with the database backups. A
+catalog with existing generations requires its routing file to rebalance.
+Use a separate catalog directory when starting a cluster alongside a
+single-room `--state-dir` server. If first initialization stops before it
+publishes `routing.conf` and no node has served, start again in an empty
+catalog directory.
+
+For separate hosts, keep each node's TLS identity in its local catalog. During
+maintenance collect the stopped nodes' database directories for the same
+generation in one management catalog. Run `rebalance` there. Install each
+node's new database directory and then replace its routing file before starting
+it. File locks coordinate processes that share a catalog. Operators coordinate
+startup and shutdown across catalogs on different hosts.
+
 ## Measure two machines on a LAN
 
 Build the release binary and generate the fixture from the workspace root.

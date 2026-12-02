@@ -5,6 +5,7 @@ mod endpoint;
 mod frame;
 mod membership;
 mod probe;
+mod routing;
 
 pub use endpoint::{ALPN, EndpointError, client_endpoint, has_lmp_alpn, server_endpoint};
 pub use frame::{FrameError, read_frame, write_frame};
@@ -13,6 +14,10 @@ pub use membership::{
     SUPERSEDED_CLOSE_CODE,
 };
 pub use probe::{PROBE_DATAGRAM_SIZE, decode_probe_datagram, encode_probe_datagram};
+pub use routing::{
+    MAX_ROUTED_ROOM_BYTES, ROOM_ROUTE_EXTENSION, ROOM_UNAVAILABLE_CLOSE_CODE,
+    WRONG_NODE_CLOSE_CODE, decode_room_route, encode_room_route,
+};
 
 /// Application close code for a planned server restart (LMP §6.8).
 pub const RESTART_CLOSE_CODE: u32 = 1012;

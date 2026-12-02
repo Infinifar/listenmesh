@@ -47,6 +47,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   playback check for host loss, link interruption and planned restart.
 - Persistent room snapshots in redb with a configurable crash-loss revision
   bound and restart recovery that preserves the client's revision floor.
+- Native multi-room nodes, consistent-hash placement, offline shard migration,
+  and automatic CLI reconnection through an updated routing table.
 
 ### Changed
 

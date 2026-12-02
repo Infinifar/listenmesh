@@ -11,7 +11,8 @@ not depend on reliable stream retransmission.
 ## Decision
 
 Use Quinn with its Tokio runtime and rustls ring backend. Use ALPN `lmp/0.1`.
-Bind each reference server UDP endpoint to one room. The client opens one
+The LAN demo binds a UDP endpoint to one room. Sharded endpoints select room
+actors using [ADR-0012](0012-native-room-shards.md). The client opens one
 bidirectional control stream and writes its length-prefixed `Hello` first.
 Clock probes and replies use QUIC datagrams. A padded request provides a
 byte budget for its reply. Require TLS certificate and name validation

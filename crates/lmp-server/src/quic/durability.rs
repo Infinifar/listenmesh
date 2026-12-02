@@ -1,13 +1,15 @@
 //! Crash recovery and publication gates for a persistent room actor.
 
 use lmp_core::clock::MonotonicClock;
-use lmp_core::message::RoomId;
+use lmp_core::message::{ClientId, RoomId};
 use lmp_core::time::{Epoch, HostTime, Rev};
+use lmp_quic::MembershipProof;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{QuicServerError, actor_config};
 use crate::room::checkpoint::{BootTime, Checkpoint};
 use crate::room::{Room, RoomConfig, RoomError};
+use crate::sharding::ShardNode;
 use crate::storage::database::{CheckpointDb, SavedRoom};
 use crate::storage::{RoomStore, StorageError, WriteBehindConfig};
 
@@ -19,38 +21,125 @@ struct WriteRequest {
 
 type ReadyRoom = (Room, MonotonicClock, Durability);
 
-pub(super) struct Worker {
-    pub(super) ready: oneshot::Receiver<ReadyRoom>,
-    pub(super) done: oneshot::Receiver<Result<(), QuicServerError>>,
+pub(super) enum Store {
+    Single(RoomStore),
+    Node(ShardNode),
 }
 
-pub(super) fn start(
-    store: RoomStore,
-    id: RoomId,
-    config: RoomConfig,
-    policy: WriteBehindConfig,
-) -> Result<Worker, QuicServerError> {
+impl Store {
+    fn database(&self) -> Result<CheckpointDb, StorageError> {
+        match self {
+            Self::Single(store) => store.checkpoint_db(),
+            Self::Node(node) => node.open_database(),
+        }
+    }
+
+    fn load(
+        &self,
+        database: &CheckpointDb,
+        id: &RoomId,
+    ) -> Result<Option<SavedRoom>, StorageError> {
+        match (database.load(id)?, self) {
+            (None, Self::Single(store)) => {
+                Ok(store.load_checkpoint()?.map(|checkpoint| SavedRoom {
+                    through: checkpoint.version().1,
+                    checkpoint,
+                }))
+            }
+            (saved, _) => Ok(saved),
+        }
+    }
+}
+
+enum Request {
+    Write(WriteRequest),
+    Open {
+        id: RoomId,
+        config: RoomConfig,
+        policy: WriteBehindConfig,
+        first_join: Option<(ClientId, MembershipProof)>,
+        writer: Writer,
+        restored: oneshot::Sender<Result<Option<ReadyRoom>, QuicServerError>>,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct Writer(mpsc::Sender<Request>);
+
+impl Writer {
+    pub(super) async fn open_room(
+        &self,
+        id: RoomId,
+        config: RoomConfig,
+        policy: WriteBehindConfig,
+        first_join: Option<(ClientId, MembershipProof)>,
+    ) -> Result<Option<ReadyRoom>, QuicServerError> {
+        let (restored, ready) = oneshot::channel();
+        self.0
+            .send(Request::Open {
+                id,
+                config,
+                policy,
+                first_join,
+                writer: self.clone(),
+                restored,
+            })
+            .await
+            .map_err(|_| QuicServerError::StorageStopped)?;
+        ready.await.map_err(|_| QuicServerError::StorageStopped)?
+    }
+}
+
+pub(super) struct Worker {
+    pub(super) writer: Writer,
+    done: oneshot::Receiver<Result<(), QuicServerError>>,
+}
+
+impl Worker {
+    pub(super) async fn stop(self) -> Result<(), QuicServerError> {
+        drop(self.writer);
+        self.done
+            .await
+            .map_err(|_| QuicServerError::StorageStopped)?
+    }
+}
+
+pub(super) async fn start(store: Store) -> Result<Worker, QuicServerError> {
     let (started, ready) = oneshot::channel();
     let (finished, done) = oneshot::channel();
-    let (writer, mut requests) = mpsc::channel::<WriteRequest>(1);
+    let (writer, mut requests) = mpsc::channel::<Request>(128);
     std::thread::Builder::new()
         .name("lmp-checkpoint".into())
         .spawn(move || {
             let result = (|| {
-                let database = store.checkpoint_db()?;
-                let saved = match database.load(&id)? {
-                    Some(saved) => Some(saved),
-                    None => store.load_checkpoint()?.map(|checkpoint| SavedRoom {
-                        through: checkpoint.version().1,
-                        checkpoint,
-                    }),
-                };
-                let (_, room) = Room::new(id, actor_config(config));
-                let restored = Durability::restore(room, &database, saved, policy, writer)?;
-                if started.send(restored).is_ok() {
+                let database = store.database()?;
+                if started.send(()).is_ok() {
                     while let Some(request) = requests.blocking_recv() {
-                        let saved = database.save(&request.checkpoint, request.through);
-                        let _ = request.complete.send(saved);
+                        match request {
+                            Request::Write(request) => {
+                                let saved = database.save(&request.checkpoint, request.through);
+                                let _ = request.complete.send(saved);
+                            }
+                            Request::Open {
+                                id,
+                                config,
+                                policy,
+                                first_join,
+                                writer,
+                                restored,
+                            } => {
+                                if restored.is_closed() {
+                                    continue;
+                                }
+                                let result = (|| {
+                                    let saved = store.load(&database, &id)?;
+                                    Durability::restore(
+                                        id, config, &database, saved, policy, writer, first_join,
+                                    )
+                                })();
+                                let _ = restored.send(result);
+                            }
+                        }
                     }
                 }
                 // redb can flush on close. Hold the directory lock until it
@@ -62,11 +151,18 @@ pub(super) fn start(
             let _ = finished.send(result);
         })
         .map_err(QuicServerError::StorageStart)?;
-    Ok(Worker { ready, done })
+    if ready.await.is_err() {
+        done.await.map_err(|_| QuicServerError::StorageStopped)??;
+        return Err(QuicServerError::StorageStopped);
+    }
+    Ok(Worker {
+        writer: Writer(writer),
+        done,
+    })
 }
 
 pub(super) struct Durability {
-    writer: mpsc::Sender<WriteRequest>,
+    writer: Writer,
     policy: WriteBehindConfig,
     boot_time: Option<BootTime>,
     committed: (Epoch, Rev),
@@ -76,12 +172,24 @@ pub(super) struct Durability {
 
 impl Durability {
     fn restore(
-        mut room: Room,
+        id: RoomId,
+        config: RoomConfig,
         database: &CheckpointDb,
         saved: Option<SavedRoom>,
         policy: WriteBehindConfig,
-        writer: mpsc::Sender<WriteRequest>,
-    ) -> Result<ReadyRoom, QuicServerError> {
+        writer: Writer,
+        first_join: Option<(ClientId, MembershipProof)>,
+    ) -> Result<Option<ReadyRoom>, QuicServerError> {
+        if saved.is_none()
+            && let Some((_, proof)) = first_join
+            && (proof.resume.is_some()
+                || config.join_token.is_some_and(|expected| {
+                    !proof.join.is_some_and(|offered| expected.matches(&offered))
+                }))
+        {
+            return Ok(None);
+        }
+        let (_, mut room) = Room::new(id, actor_config(config));
         let mut clock = MonotonicClock::new();
         let boot_time = BootTime::sample();
         if let Some(SavedRoom {
@@ -93,6 +201,15 @@ impl Durability {
             let now = checkpoint.room_time_after(elapsed.unwrap_or_default())?;
             clock = MonotonicClock::starting_at(now.0);
             room.restore_checkpoint(checkpoint, through, now, elapsed.is_some())?;
+        }
+        if let Some((client, proof)) = first_join
+            && let Some(token) = config.join_token
+            && !proof.join.is_some_and(|offered| token.matches(&offered))
+            && room
+                .verified_resume(client, proof.resume, HostTime(clock.now_ns()))
+                .is_none()
+        {
+            return Ok(None);
         }
         let committed = room.version();
         let through = ceiling(committed.1, policy)?;
@@ -106,7 +223,7 @@ impl Durability {
             through,
             due_at: None,
         };
-        Ok((room, clock, durability))
+        Ok(Some((room, clock, durability)))
     }
 
     pub(super) const fn due_at(&self) -> Option<HostTime> {
@@ -144,11 +261,12 @@ impl Durability {
         let checkpoint = room.checkpoint(HostTime(clock.now_ns()), boot);
         let (complete, written) = oneshot::channel();
         self.writer
-            .send(WriteRequest {
+            .0
+            .send(Request::Write(WriteRequest {
                 checkpoint,
                 through,
                 complete,
-            })
+            }))
             .await
             .map_err(|_| QuicServerError::StorageStopped)?;
         written
@@ -183,23 +301,31 @@ mod tests {
         store.save_legacy_checkpoint(&room.checkpoint(saved_at, None))?;
 
         let policy = WriteBehindConfig::default();
-        let Worker { ready, done } = start(store, id.clone(), config, policy)?;
-        let (room, clock, durable) = ready.await?;
+        let worker = start(Store::Single(store)).await?;
+        let (room, clock, durable) = worker
+            .writer
+            .open_room(id.clone(), config, policy, None)
+            .await?
+            .ok_or("legacy room was rejected")?;
         let imported = room.version();
         assert_eq!(imported.0, Epoch(1));
         assert!(clock.now_ns() >= saved_at.0);
         drop(durable);
-        done.await??;
+        worker.stop().await?;
 
         // A later restart uses redb even if the obsolete checkpoint is unreadable.
         std::fs::write(directory.path().join("room.postcard"), b"obsolete")?;
         let store = RoomStore::open(directory.path())?;
-        let Worker { ready, done } = start(store, id, config, policy)?;
-        let (room, _, durable) = ready.await?;
+        let worker = start(Store::Single(store)).await?;
+        let (room, _, durable) = worker
+            .writer
+            .open_room(id, config, policy, None)
+            .await?
+            .ok_or("imported room was rejected")?;
         assert_eq!(room.version().0, Epoch(2));
         assert!(room.version().1 > imported.1);
         drop(durable);
-        done.await??;
+        worker.stop().await?;
         Ok(())
     }
 }

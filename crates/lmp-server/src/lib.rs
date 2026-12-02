@@ -11,4 +11,5 @@ pub mod drift;
 mod limits;
 pub mod quic;
 pub mod room;
+pub mod sharding;
 pub mod storage;
