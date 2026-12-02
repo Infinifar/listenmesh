@@ -27,10 +27,10 @@ Normative requirements are in [`protocol.md` §10](protocol.md#10-security-consi
 
 | ID | Threat | Vector | Mitigation (planned) | Status |
 |---|---|---|---|---|
-| T1 | **Room hijack via supersede** | Attacker sends `Hello` with a victim's `client_id`; supersede (§6.7) closes the victim and inherits membership/host. | Bind supersede and reclaim to a per-membership **resume credential** issued in `Welcome`; `client_id` alone never suffices. | Open (#16) |
+| T1 | **Room hijack via supersede** | Attacker sends `Hello` with a victim's `client_id`; supersede (§6.7) closes the victim and inherits membership/host. | Require the original per-membership resume credential for replacement. | QUIC implemented and tested |
 | T2 | **Host takeover via reclaim** | Attacker claims to be the former host within the reclaim window. | Same credential as T1; reclaim window bounded; room policy may disable reclaim. | Open (#16) |
 | T3 | **Unauthorized intents** | Non-host member sends `Intent`. | Server enforces authority rules (§3.3); intents from non-hosts ignored. | Specified |
-| T4 | **Sybil joins** | Many fake members to exhaust capacity, win deputy election (lowest RTT) or flood. | Join tokens per room; member caps; per-source join rate limits; deputy eligibility requires readiness and minimum tenure. | Open (#16) |
+| T4 | **Sybil joins** | Many fake members to exhaust capacity, win deputy election (lowest RTT) or flood. | Join tokens per room, member caps and per-source join rate limits. Deputy eligibility requires readiness and minimum tenure. | Room tokens and member caps implemented. Rate limiting and election hardening are open (#16). |
 | T5 | **Drift-report poisoning** | Members send fake `ReportDrift` to distort metrics or trigger operator action. | Reports are diagnostic only (never change the timeline); plausibility bounds; per-client rate limits; robust aggregation (median / trimmed). | Partially specified |
 | T6 | **Probe amplification / flooding** | Spoofed or high-rate probes. | QUIC address validation; reply ≤ request + 16 bytes; per-connection rate limit (10 Hz). | Specified |
 | T7 | **Intent / queue flooding** | High-rate `Intent` or `Suggest`. | Per-member rate limits; bounded room inbox (ADR-0006) with backpressure. | Open (#12, #16) |

@@ -7,9 +7,9 @@ use lmp_core::clock::{Estimate, SampleError};
 use lmp_core::codec::{CodecError, decode};
 use lmp_core::message::{
     Caps, ClientEnvelope, ClientId, ClientMessage, ClockRequest, DRIFT_CANARY_EXTENSION, Envelope,
-    Extension, Hello, HostMode, PROTOCOL_VERSION, PlaybackState, ProbeTransport, Profile,
-    RESYNC_REQUEST_EXTENSION, ReportDrift, RoomId, ServerEnvelope, ServerMessage, SetReady,
-    Snapshot, Timeline, VersionRange,
+    Extension, Hello, HostMode, PROTOCOL_VERSION, PlaybackState, ProbeReply, ProbeTransport,
+    Profile, RESYNC_REQUEST_EXTENSION, ReportDrift, RoomId, ServerEnvelope, ServerMessage,
+    SetReady, Snapshot, Timeline, VersionRange,
 };
 use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_core::timeline::position_at;
@@ -169,6 +169,19 @@ impl Session {
         self.last_drift_reply_at = None;
     }
 
+    pub(crate) fn for_rejoin(&self) -> Self {
+        Self {
+            highest_epoch: self.highest_epoch,
+            last_applied: self.last_applied,
+            drift_canaries: self.drift_canaries,
+            ..Self::new(self.room.clone(), self.client_id)
+        }
+    }
+
+    pub(crate) fn client_id(&self) -> ClientId {
+        self.client_id
+    }
+
     /// Returns the last accepted room state, including any announced timeline.
     #[must_use]
     pub fn snapshot(&self) -> Option<&Snapshot> {
@@ -230,15 +243,7 @@ impl Session {
                 self.replace_snapshot(resync.snapshot, epoch, rev, local_now_ns)
             }
             ServerMessage::ProbeReply(reply) => {
-                if self.snapshot.is_some()
-                    && self
-                        .probes
-                        .receive_reply(&reply, local_now_ns)
-                        .map_err(SessionError::Probe)?
-                        .is_some()
-                {
-                    self.observe_epoch(epoch);
-                }
+                self.receive_probe_reply(epoch, &reply, local_now_ns)?;
                 Ok(())
             }
             ServerMessage::Timeline(timeline) => {
@@ -341,6 +346,26 @@ impl Session {
         self.snapshot.as_ref()?;
         let probe = self.probes.poll_probe(local_now_ns)?;
         Some(self.envelope(ClientMessage::Probe(probe)))
+    }
+
+    pub(crate) fn receive_probe_reply(
+        &mut self,
+        epoch: Epoch,
+        reply: &ProbeReply,
+        local_now_ns: u64,
+    ) -> Result<bool, SessionError> {
+        if epoch < self.highest_epoch
+            || self.snapshot.is_none()
+            || self
+                .probes
+                .receive_reply(reply, local_now_ns)
+                .map_err(SessionError::Probe)?
+                .is_none()
+        {
+            return Ok(false);
+        }
+        self.observe_epoch(epoch);
+        Ok(true)
     }
 
     pub(crate) fn next_probe_at(&self) -> Option<u64> {

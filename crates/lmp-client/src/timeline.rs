@@ -11,6 +11,19 @@ struct Playback {
     state: PlaybackState,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Projection {
+    playback: Playback,
+    estimate: Estimate,
+}
+
+impl Projection {
+    fn deadline(self) -> u64 {
+        self.estimate
+            .room_to_local(self.playback.timeline.base_host_time)
+    }
+}
+
 /// The media position and playback state projected at a local time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaybackPoint {
@@ -28,41 +41,55 @@ pub struct PlaybackPoint {
 /// future presentation time never activates a transition in the room session.
 #[derive(Clone, Copy, Debug)]
 pub struct PlaybackSchedule {
-    estimate: Estimate,
-    current: Option<Playback>,
-    pending: Option<Playback>,
+    current: Option<Projection>,
+    pending: Option<Projection>,
 }
 
 impl PlaybackSchedule {
     pub(crate) fn starting(timeline: Timeline, state: PlaybackState, estimate: Estimate) -> Self {
         Self {
-            estimate,
             current: None,
-            pending: Some(Playback { timeline, state }),
+            pending: Some(Projection {
+                playback: Playback { timeline, state },
+                estimate,
+            }),
         }
+    }
+
+    pub(crate) fn retain_announced(mut self, timeline: Timeline, local_ns: u64) -> Self {
+        self.pending = self
+            .pending
+            .filter(|next| next.deadline() <= local_ns || next.playback.timeline == timeline);
+        self
+    }
+
+    pub(crate) fn with_fallback(mut self, fallback: Self, now: u64) -> Self {
+        self.current = self.current.or_else(|| fallback.project_at(now));
+        self
     }
 
     /// Returns the pending transition's deadline in local monotonic nanoseconds.
     #[must_use]
     pub fn transition_at(&self) -> Option<u64> {
-        self.pending
-            .map(|next| self.estimate.room_to_local(next.timeline.base_host_time))
+        self.pending.map(Projection::deadline)
     }
 
     /// Projects playback at a local time, such as the start of an output frame.
     /// Returns `None` before the initial timeline takes effect.
     #[must_use]
     pub fn at(&self, local_ns: u64) -> Option<PlaybackPoint> {
-        let playback = if self.transition_at().is_some_and(|at| at <= local_ns) {
-            self.pending
-        } else {
-            self.current
-        }?;
+        let Projection { playback, estimate } = self.project_at(local_ns)?;
         Some(PlaybackPoint {
             timeline: playback.timeline,
             state: playback.state,
-            position: position_at(&playback.timeline, self.estimate.local_to_room(local_ns)),
+            position: position_at(&playback.timeline, estimate.local_to_room(local_ns)),
         })
+    }
+
+    fn project_at(&self, local_ns: u64) -> Option<Projection> {
+        self.pending
+            .filter(|next| next.deadline() <= local_ns)
+            .or(self.current)
     }
 }
 
@@ -144,9 +171,72 @@ impl PlaybackTimeline {
 
     pub(crate) fn schedule_for_media(&self, estimate: Estimate) -> PlaybackSchedule {
         PlaybackSchedule {
-            estimate,
-            current: Some(self.current),
-            pending: self.pending,
+            current: Some(Projection {
+                playback: self.current,
+                estimate,
+            }),
+            pending: self
+                .pending
+                .map(|playback| Projection { playback, estimate }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lmp_core::time::{HostTime, Rate, Rev};
+
+    fn estimate(offset_ns: f64) -> Estimate {
+        Estimate {
+            reference_local: 0,
+            offset_ns,
+            skew_ppm: 0.0,
+            skew_estimated: false,
+            samples_used: 1,
+            min_rtt_ns: 0,
+            residual_rms_ns: 0.0,
+        }
+    }
+
+    #[test]
+    fn rejoin_discards_superseded_pending_playback_and_uses_the_new_device_deadline() {
+        let mut old = PlaybackTimeline::new(Timeline {
+            base_host_time: HostTime(0),
+            base_pos_ms: PosMs(0),
+            rate: Rate::NORMAL,
+            rev: Rev(1),
+        });
+        old.schedule(Timeline {
+            base_host_time: HostTime(1_000_000_000),
+            base_pos_ms: PosMs(1000),
+            rate: Rate::ZERO,
+            rev: Rev(2),
+        });
+        let announced = Timeline {
+            base_host_time: HostTime(2_500_000_000),
+            base_pos_ms: PosMs(1750),
+            rate: Rate::NORMAL,
+            rev: Rev(3),
+        };
+        let held = old
+            .schedule_for_media(estimate(0.0))
+            .retain_announced(announced, 600_000_000);
+        assert_eq!(
+            held.at(1_200_000_000).map(|point| point.position),
+            Some(PosMs(1200))
+        );
+        let schedule =
+            PlaybackSchedule::starting(announced, PlaybackState::Playing, estimate(500_000_000.0))
+                .with_fallback(held, 700_000_000);
+        assert_eq!(schedule.transition_at(), Some(2_000_000_000));
+        assert_eq!(
+            schedule.at(1_999_000_000).map(|point| point.position),
+            Some(PosMs(1999))
+        );
+        assert_eq!(
+            schedule.at(2_000_000_000).map(|point| point.position),
+            Some(PosMs(1750))
+        );
     }
 }

@@ -43,6 +43,17 @@ device presentation time. Omit `--audio` for a playhead-only client with simulat
 seek readiness. Use `127.0.0.1` and separate terminals for a local test. For IPv6,
 enclose the address in brackets in the socket argument.
 
+The client continues on its local playback schedule during a network interruption.
+After reconnecting, it probes the room clock again before switching to the new
+estimate for the current track.
+
+To require room admission credentials, make a 32-byte random token file. Pass
+`--join-token-file` with that file on the server and a private copy on each client.
+
+```sh
+(umask 077 && head -c 32 /dev/urandom > room.token)
+```
+
 For calibrated playback, pass `--output-offset-ms` with the signed, measured
 residual delay on each client. To export drift histograms, add
 `--metrics-addr 127.0.0.1:9000` to `serve`. The [media clock guide](../../docs/media-clock.md#7-desync-canary-and-acceptance)

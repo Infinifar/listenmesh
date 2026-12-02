@@ -11,7 +11,10 @@ use lmp_core::message::{
     SetReady, Snapshot,
 };
 use lmp_core::time::PosMs;
-use lmp_quic::{FrameError, has_lmp_alpn, read_frame, write_frame};
+use lmp_quic::{
+    FrameError, MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESUME_EXPIRED_CLOSE_CODE,
+    SUPERSEDED_CLOSE_CODE, has_lmp_alpn, read_frame, write_frame,
+};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
 use tokio::task::JoinSet;
@@ -22,6 +25,7 @@ use crate::timeline::PlaybackSchedule;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_QUEUE_CAPACITY: usize = 8;
+const SERVER_SILENCE_NS: u64 = 5_000_000_000;
 
 /// Why the QUIC client could not join or drive the room session.
 #[derive(Debug, thiserror::Error)]
@@ -36,12 +40,21 @@ pub enum QuicClientError {
     /// The connection was closed or could not be established.
     #[error("QUIC connection failed: {0}")]
     Connection(#[from] quinn::ConnectionError),
+    /// The room stopped responding before the transport closed.
+    #[error("the room did not respond for five seconds")]
+    ConnectionSilent,
     /// The peer did not negotiate the LMP application protocol.
     #[error("the peer did not negotiate LMP over QUIC")]
     ApplicationProtocolUnavailable,
     /// The peer has not enabled QUIC datagrams.
     #[error("the peer did not negotiate QUIC datagrams")]
     DatagramsUnavailable,
+    /// The TLS connection did not supply a membership secret.
+    #[error("could not derive the TLS membership secret")]
+    MembershipSecretUnavailable,
+    /// The peer requested fresh admission because the previous membership ended.
+    #[error("the previous room membership has expired")]
+    ResumeExpired,
     /// A probe could not be queued as a datagram.
     #[error("could not send clock probe: {0}")]
     Datagram(#[from] quinn::SendDatagramError),
@@ -81,6 +94,10 @@ pub struct QuicSession {
     connection: Connection,
     session: Session,
     clock: MonotonicClock,
+    membership_secret: MembershipSecret,
+    join_token: Option<MembershipSecret>,
+    held_playback: Option<(u64, PlaybackSchedule)>,
+    last_server_activity_ns: u64,
     inbound: Receiver<Result<Vec<u8>, QuicClientError>>,
     outbound: Sender<Vec<u8>>,
     pending_resync: Option<Vec<u8>>,
@@ -116,12 +133,36 @@ impl QuicSession {
         server_name: &str,
         session: Session,
     ) -> Result<Self, QuicClientError> {
+        Self::connect_session_with_token(endpoint, remote, server_name, session, None).await
+    }
+
+    /// Connects with an optional room admission token.
+    ///
+    /// # Errors
+    /// Returns an error if the server rejects admission or the handshake fails.
+    pub async fn connect_session_with_token(
+        endpoint: &Endpoint,
+        remote: SocketAddr,
+        server_name: &str,
+        session: Session,
+        join_token: Option<MembershipSecret>,
+    ) -> Result<Self, QuicClientError> {
         if session.snapshot().is_some() {
             return Err(QuicClientError::SessionStillJoined);
         }
         timeout(
             HANDSHAKE_TIMEOUT,
-            Self::join(endpoint, remote, server_name, session),
+            Self::join(
+                endpoint,
+                remote,
+                server_name,
+                session,
+                MonotonicClock::new(),
+                MembershipProof {
+                    resume: None,
+                    join: join_token,
+                },
+            ),
         )
         .await
         .map_err(|_| QuicClientError::HandshakeTimeout)?
@@ -132,6 +173,8 @@ impl QuicSession {
         remote: SocketAddr,
         server_name: &str,
         mut session: Session,
+        clock: MonotonicClock,
+        proof: MembershipProof,
     ) -> Result<Self, QuicClientError> {
         let connection = endpoint.connect(remote, server_name)?.await?;
         if !has_lmp_alpn(&connection) {
@@ -141,12 +184,36 @@ impl QuicSession {
             return Err(QuicClientError::DatagramsUnavailable);
         }
         let (mut send, mut recv) = connection.open_bi().await?;
-        let clock = MonotonicClock::new();
-        write_frame(&mut send, &encode(&session.hello())?).await?;
-        let welcome = read_frame(&mut recv)
-            .await?
-            .ok_or(QuicClientError::ControlClosed)?;
-        session.receive(&welcome, clock.now_ns())?;
+        let membership_secret = proof
+            .resume
+            .or_else(|| MembershipSecret::from_connection(&connection, session.client_id()))
+            .ok_or(QuicClientError::MembershipSecretUnavailable)?;
+        let mut hello = session.hello();
+        if let ClientMessage::Hello(body) = &mut hello.body {
+            body.caps.extensions.push(MEMBERSHIP_EXTENSION.into());
+        }
+        write_frame(&mut send, &encode(&hello)?).await?;
+        let membership = Envelope::new(
+            hello.epoch,
+            hello.rev,
+            ClientMessage::Extension(proof.into_extension()),
+        );
+        let welcome = async {
+            write_frame(&mut send, &encode(&membership)?).await?;
+            read_frame(&mut recv)
+                .await?
+                .ok_or(QuicClientError::ControlClosed)
+        }
+        .await
+        .map_err(|error| {
+            if proof.resume.is_some() && closed_with(&connection, RESUME_EXPIRED_CLOSE_CODE) {
+                QuicClientError::ResumeExpired
+            } else {
+                error
+            }
+        })?;
+        let received_at = clock.now_ns();
+        session.receive(&welcome, received_at)?;
         if session.snapshot().is_none() {
             return Err(QuicClientError::ExpectedWelcome);
         }
@@ -160,11 +227,68 @@ impl QuicSession {
             connection,
             session,
             clock,
+            membership_secret,
+            join_token: proof.join,
+            held_playback: None,
+            last_server_activity_ns: received_at,
             inbound,
             outbound,
             pending_resync: None,
             stream_tasks,
         })
+    }
+
+    /// Replaces the transport using the current membership credential and revision floor.
+    ///
+    /// Retains the local monotonic clock and keeps playing the current track
+    /// while fresh probes establish the replacement connection's room clock.
+    ///
+    /// # Errors
+    /// Returns an error and keeps the previous session if rejoining fails.
+    pub async fn reconnect(
+        &mut self,
+        endpoint: &Endpoint,
+        remote: SocketAddr,
+        server_name: &str,
+    ) -> Result<(), QuicClientError> {
+        let join = |resume| {
+            Self::join(
+                endpoint,
+                remote,
+                server_name,
+                self.session.for_rejoin(),
+                self.clock.clone(),
+                MembershipProof {
+                    resume,
+                    join: self.join_token,
+                },
+            )
+        };
+        let mut next = timeout(HANDSHAKE_TIMEOUT, async {
+            match join(Some(self.membership_secret)).await {
+                Err(QuicClientError::ResumeExpired) => join(None).await,
+                result => result,
+            }
+        })
+        .await
+        .map_err(|_| QuicClientError::HandshakeTimeout)??;
+        let head = self.snapshot().and_then(|snapshot| snapshot.queue.first());
+        if let Some(snapshot) = next.snapshot()
+            && head == snapshot.queue.first()
+            && let Some(head) = head
+            && let Some(schedule) = self.playback_schedule()
+        {
+            let held = schedule.retain_announced(snapshot.timeline, self.clock.now_ns());
+            next.held_playback = Some((head.entry_id, held));
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// Reports an intentional replacement by a newer authenticated connection.
+    #[must_use]
+    pub fn was_superseded(&self) -> bool {
+        closed_with(&self.connection, SUPERSEDED_CLOSE_CODE)
     }
 
     /// Returns the last accepted room state.
@@ -182,7 +306,38 @@ impl QuicSession {
     /// Captures the known playback schedule for device presentation times.
     #[must_use]
     pub fn playback_schedule(&self) -> Option<PlaybackSchedule> {
-        self.session.playback_schedule()
+        let schedule = self.session.playback_schedule();
+        match (schedule, self.held_schedule()) {
+            (Some(schedule), Some(held)) => Some(schedule.with_fallback(held, self.clock.now_ns())),
+            (schedule, held) => schedule.or(held),
+        }
+    }
+
+    fn held_schedule(&self) -> Option<PlaybackSchedule> {
+        let (entry_id, schedule) = self.held_playback?;
+        (self.snapshot()?.queue.first()?.entry_id == entry_id).then_some(schedule)
+    }
+
+    fn release_held_schedule(&mut self) {
+        let Some((entry_id, held)) = self.held_playback else {
+            return;
+        };
+        let now = self.clock.now_ns();
+        if let Some(snapshot) = self.snapshot()
+            && snapshot
+                .queue
+                .first()
+                .is_some_and(|entry| entry.entry_id == entry_id)
+            && self
+                .session
+                .playback_schedule()
+                .and_then(|schedule| schedule.at(now))
+                .is_none()
+        {
+            self.held_playback = Some((entry_id, held.retain_announced(snapshot.timeline, now)));
+        } else {
+            self.held_playback = None;
+        }
     }
 
     /// Takes the latest drift canary for the local media pipeline.
@@ -211,12 +366,18 @@ impl QuicSession {
 
     /// Returns the active playhead once the room clock and track are known.
     pub fn position(&mut self) -> Option<PosMs> {
-        self.session.position(self.clock.now_ns())
+        let now = self.clock.now_ns();
+        self.session
+            .position(now)
+            .or_else(|| self.held_schedule()?.at(now).map(|point| point.position))
     }
 
     /// Returns the playback state at the local playhead, including suspension.
     pub fn playback_state(&mut self) -> Option<PlaybackState> {
-        self.session.playback_state(self.clock.now_ns())
+        let now = self.clock.now_ns();
+        self.session
+            .playback_state(now)
+            .or_else(|| self.held_schedule()?.at(now).map(|point| point.state))
     }
 
     /// Returns the active group seek if the media pipeline can start buffering it.
@@ -291,8 +452,16 @@ impl QuicSession {
     /// Returns an error if the connection or control stream fails, if the peer
     /// sends a probe reply on the control stream, or if a probe cannot be sent.
     pub async fn drive(&mut self) -> Result<(), QuicClientError> {
+        let silent_at = self
+            .last_server_activity_ns
+            .saturating_add(SERVER_SILENCE_NS);
+        let now = self.clock.now_ns();
+        if now >= silent_at {
+            return Err(QuicClientError::ConnectionSilent);
+        }
         self.queue_resync()?;
-        if self.session.activate_playback(self.clock.now_ns()) || self.send_due_probe()? {
+        if self.session.activate_playback(now) || self.send_due_probe()? {
+            self.release_held_schedule();
             return Ok(());
         }
 
@@ -301,6 +470,7 @@ impl QuicSession {
             .next_probe_at()
             .into_iter()
             .chain(self.session.next_playback_at())
+            .chain([silent_at])
             .min()
             .map(|deadline| Duration::from_nanos(deadline.saturating_sub(self.clock.now_ns())));
         let deadline_elapsed = tokio::select! {
@@ -311,7 +481,10 @@ impl QuicSession {
                         return Err(QuicClientError::ProbeOnControlStream);
                     }
                     // The session records a resync request on validation failure.
-                    let _ = self.session.apply_envelope(envelope, self.clock.now_ns());
+                    let received_at = self.clock.now_ns();
+                    if self.session.apply_envelope(envelope, received_at).is_ok() {
+                        self.last_server_activity_ns = received_at;
+                    }
                 }
                 false
             },
@@ -319,9 +492,10 @@ impl QuicSession {
                 let datagram = datagram?;
                 let received_at = self.clock.now_ns();
                 if let Ok(envelope) = decode::<ServerMessage>(&datagram)
-                    && matches!(&envelope.body, ServerMessage::ProbeReply(_))
+                    && let ServerMessage::ProbeReply(reply) = envelope.body
+                    && matches!(self.session.receive_probe_reply(envelope.epoch, &reply, received_at), Ok(true))
                 {
-                    let _ = self.session.apply_envelope(envelope, received_at);
+                    self.last_server_activity_ns = received_at;
                 }
                 false
             },
@@ -334,9 +508,16 @@ impl QuicSession {
                 false
             },
         };
-        if deadline_elapsed && !self.session.activate_playback(self.clock.now_ns()) {
-            self.send_due_probe()?;
+        if deadline_elapsed {
+            let now = self.clock.now_ns();
+            if now >= silent_at {
+                return Err(QuicClientError::ConnectionSilent);
+            }
+            if !self.session.activate_playback(now) {
+                self.send_due_probe()?;
+            }
         }
+        self.release_held_schedule();
         self.queue_resync()
     }
 
@@ -361,6 +542,11 @@ impl QuicSession {
         }
         Ok(())
     }
+}
+
+fn closed_with(connection: &Connection, code: u32) -> bool {
+    matches!(connection.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(close))
+        if close.error_code.into_inner() == u64::from(code))
 }
 
 impl Drop for QuicSession {

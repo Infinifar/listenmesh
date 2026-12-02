@@ -9,13 +9,16 @@ use lmp_core::clock::MonotonicClock;
 use lmp_core::codec::decode;
 use lmp_core::message::{ClientEnvelope, ClientId, ClientMessage, ProbeTransport, RoomId};
 use lmp_core::time::HostTime;
-use lmp_quic::{has_lmp_alpn, read_frame, write_frame};
+use lmp_quic::{
+    MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESUME_EXPIRED_CLOSE_CODE,
+    SUPERSEDED_CLOSE_CODE, has_lmp_alpn, read_frame, write_frame,
+};
 use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, VarInt};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{Id, JoinSet};
 use tokio::time::{sleep, timeout};
 
-use crate::room::{Room, RoomConfig, RoomError, RoomInput};
+use crate::room::{Admission, Room, RoomConfig, RoomError, RoomInput};
 
 const MAX_PENDING_HANDSHAKES: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,7 +109,8 @@ enum Event {
         client_id: ClientId,
         connection: Connection,
         envelope: ClientEnvelope,
-        accepted: oneshot::Sender<bool>,
+        admission: Option<Admission>,
+        accepted: oneshot::Sender<Result<(), RoomError>>,
     },
     Control {
         task: Id,
@@ -152,22 +156,32 @@ impl Driver {
                 client_id,
                 connection,
                 envelope,
+                admission,
                 accepted,
             } => {
-                if accepted.is_closed() {
+                if accepted.is_closed() || connection.close_reason().is_some() {
                     return Ok(());
                 }
-                if self
-                    .room
-                    .handle(RoomInput::Message {
-                        from: client_id,
-                        envelope,
-                        now: HostTime(self.clock.now_ns()),
-                    })
-                    .is_err()
-                {
-                    let _ = accepted.send(false);
+                if let Err(error) = self.room.admit_connection(
+                    client_id,
+                    envelope,
+                    admission,
+                    HostTime(self.clock.now_ns()),
+                ) {
+                    let _ = accepted.send(Err(error));
                     return Ok(());
+                }
+                let prior = self
+                    .members
+                    .iter()
+                    .find_map(|(&id, peer)| (peer.client_id == client_id).then_some(id));
+                if let Some(prior) = prior
+                    && let Some(old) = self.members.remove(&prior)
+                {
+                    old.connection.close(
+                        VarInt::from_u32(SUPERSEDED_CLOSE_CODE),
+                        b"room connection replaced",
+                    );
                 }
                 self.members.insert(
                     task,
@@ -177,7 +191,7 @@ impl Driver {
                         writer: None,
                     },
                 );
-                if accepted.send(true).is_err() {
+                if accepted.send(Ok(())).is_err() {
                     return self.disconnect(task);
                 }
                 self.flush();
@@ -269,11 +283,49 @@ async fn wait_for_timer(delay: Option<Duration>) {
 
 async fn run_connection(incoming: Incoming, sender: mpsc::Sender<Event>, clock: MonotonicClock) {
     let task = tokio::task::id();
-    let Ok(Some((connection, send, recv))) =
-        timeout(HANDSHAKE_TIMEOUT, handshake(incoming, &sender, task)).await
+    let Ok(Some(Handshake {
+        connection,
+        send,
+        recv,
+        client_id,
+        envelope,
+        admission,
+    })) = timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await
     else {
         return;
     };
+    let (accepted, result) = oneshot::channel();
+    if sender
+        .send(Event::Join {
+            task,
+            client_id,
+            connection: connection.clone(),
+            envelope,
+            admission,
+            accepted,
+        })
+        .await
+        .is_err()
+    {
+        return;
+    }
+    // Once the admission request is queued, wait for the actor's decision.
+    // Cancelling this wait can abandon a replacement already installed by it.
+    match result.await {
+        Ok(Ok(())) => {}
+        Ok(Err(RoomError::ResumeExpired)) => {
+            connection.close(
+                VarInt::from_u32(RESUME_EXPIRED_CLOSE_CODE),
+                b"room membership expired",
+            );
+            return;
+        }
+        Ok(Err(_)) => {
+            close_protocol(&connection);
+            return;
+        }
+        Err(_) => return,
+    }
     // The read and write futures are created once. A partly consumed frame
     // is abandoned only when the connection itself is being closed.
     tokio::select! {
@@ -284,11 +336,16 @@ async fn run_connection(incoming: Incoming, sender: mpsc::Sender<Event>, clock: 
     connection.close(VarInt::from_u32(0), b"room connection ended");
 }
 
-async fn handshake(
-    incoming: Incoming,
-    sender: &mpsc::Sender<Event>,
-    task: Id,
-) -> Option<(Connection, SendStream, RecvStream)> {
+struct Handshake {
+    connection: Connection,
+    send: SendStream,
+    recv: RecvStream,
+    client_id: ClientId,
+    envelope: ClientEnvelope,
+    admission: Option<Admission>,
+}
+
+async fn handshake(incoming: Incoming) -> Option<Handshake> {
     let connection = incoming.await.ok()?;
     if !has_lmp_alpn(&connection) || connection.max_datagram_size().is_none() {
         close_protocol(&connection);
@@ -312,24 +369,45 @@ async fn handshake(
         close_protocol(&connection);
         return None;
     }
-
-    let (accepted, result) = oneshot::channel();
-    sender
-        .send(Event::Join {
-            task,
-            client_id: hello.client_id,
-            connection: connection.clone(),
-            envelope,
-            accepted,
+    let admission = if hello
+        .caps
+        .extensions
+        .iter()
+        .any(|name| name == MEMBERSHIP_EXTENSION)
+    {
+        let proof = read_frame(&mut recv)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|bytes| decode::<ClientMessage>(&bytes).ok())
+            .filter(|proof| (proof.epoch, proof.rev) == (envelope.epoch, envelope.rev))
+            .and_then(|proof| match proof.body {
+                ClientMessage::Extension(extension) => MembershipProof::from_extension(&extension),
+                _ => None,
+            });
+        let (Some(proof), Some(initial_secret)) = (
+            proof,
+            MembershipSecret::from_connection(&connection, hello.client_id),
+        ) else {
+            close_protocol(&connection);
+            return None;
+        };
+        Some(Admission {
+            proof,
+            initial_secret,
         })
-        .await
-        .ok()?;
-    if result.await.ok()? {
-        Some((connection, send, recv))
     } else {
-        close_protocol(&connection);
         None
-    }
+    };
+
+    Some(Handshake {
+        connection,
+        send,
+        recv,
+        client_id: hello.client_id,
+        envelope,
+        admission,
+    })
 }
 
 async fn read_control(mut recv: RecvStream, sender: &mpsc::Sender<Event>, task: Id) {

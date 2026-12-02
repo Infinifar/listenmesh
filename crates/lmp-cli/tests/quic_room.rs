@@ -5,11 +5,14 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use lmp_client::quic::QuicSession;
+use lmp_client::session::Session;
+use lmp_core::codec::{decode, encode};
 use lmp_core::message::{
-    ClientId, ClientMessage, Content, Intent, PlayAction, PlaybackState, RoomId, SetReady, Suggest,
+    ClientId, ClientMessage, Content, Envelope, Extension, Intent, PlayAction, PlaybackState,
+    RoomId, ServerEnvelope, ServerMessage, SetReady, Suggest,
 };
 use lmp_core::time::PosMs;
-use lmp_quic::{client_endpoint, server_endpoint};
+use lmp_quic::{MembershipSecret, client_endpoint, read_frame, server_endpoint, write_frame};
 use lmp_server::quic::serve;
 use lmp_server::room::RoomConfig;
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
@@ -39,11 +42,350 @@ async fn wait_for(
     .await?
 }
 
+async fn open_control(
+    endpoint: &quinn::Endpoint,
+    target: SocketAddr,
+    mut hello: lmp_core::message::ClientEnvelope,
+    membership: Option<Vec<u8>>,
+) -> TestResult<(quinn::Connection, quinn::SendStream, quinn::RecvStream)> {
+    let connection = endpoint.connect(target, NAME)?.await?;
+    let (mut send, recv) = connection.open_bi().await?;
+    if let (Some(_), ClientMessage::Hello(body)) = (&membership, &mut hello.body) {
+        body.caps.extensions.push("x.lmp.membership".into());
+    }
+    write_frame(&mut send, &encode(&hello)?).await?;
+    if let Some(payload) = membership {
+        let proof = Envelope::new(
+            hello.epoch,
+            hello.rev,
+            ClientMessage::Extension(Extension {
+                name: "x.lmp.membership".into(),
+                payload,
+            }),
+        );
+        write_frame(&mut send, &encode(&proof)?).await?;
+    }
+    Ok((connection, send, recv))
+}
+
+async fn receive_control(recv: &mut quinn::RecvStream) -> TestResult<ServerEnvelope> {
+    let bytes = timeout(BUDGET, read_frame(recv))
+        .await??
+        .ok_or("missing control envelope")?;
+    Ok(decode(&bytes)?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authenticated_replacement_keeps_the_existing_room_slot() -> TestResult {
+    let room = RoomId("replacement".into());
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let server = server_endpoint(
+        loopback(),
+        tls.cert.der().clone(),
+        PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+    )?;
+    let target = server.local_addr()?;
+    let server_task = tokio::spawn(serve(
+        server.clone(),
+        room.clone(),
+        RoomConfig {
+            max_members: 2,
+            ..RoomConfig::default()
+        },
+    ));
+    let endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let host = ClientId([7; 16]);
+    let hello = Session::new(room.clone(), host).hello();
+    let (first, _send, mut first_recv) =
+        open_control(&endpoint, target, hello.clone(), Some(vec![0])).await?;
+    receive_control(&mut first_recv).await?;
+    let mut credential = [0; 32];
+    first
+        .export_keying_material(
+            &mut credential,
+            b"EXPORTER-ListenMesh-v0-membership",
+            &host.0,
+        )
+        .map_err(|_| "could not derive membership credential")?;
+
+    let observer = Session::new(room, ClientId([8; 16]));
+    let (_observer, _observer_send, mut observer_recv) =
+        open_control(&endpoint, target, observer.hello(), None).await?;
+    let prior = receive_control(&mut observer_recv).await?;
+    let ServerMessage::Welcome(prior_snapshot) = &prior.body else {
+        return Err("observer did not join the room".into());
+    };
+    receive_control(&mut first_recv).await?;
+
+    let mut incorrect = vec![1];
+    incorrect.extend([0xA5; 32]);
+    let (rejected, _rejected_send, _rejected_recv) =
+        open_control(&endpoint, target, hello.clone(), Some(incorrect)).await?;
+    assert!(matches!(timeout(BUDGET, rejected.closed()).await?,
+        quinn::ConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == 1));
+    assert!(first.close_reason().is_none());
+
+    let mut proof = vec![1];
+    proof.extend(credential);
+    let (_second, _second_send, mut second_recv) =
+        open_control(&endpoint, target, hello, Some(proof)).await?;
+    let replacement = receive_control(&mut second_recv).await?;
+    let ServerMessage::Welcome(rejoined) = replacement.body else {
+        return Err("replacement did not receive a full Welcome".into());
+    };
+    assert_eq!(replacement.rev, prior.rev);
+    assert_eq!(replacement.epoch, prior.epoch);
+    assert_eq!(rejoined.snapshot, prior_snapshot.snapshot);
+    assert_eq!(rejoined.snapshot.host, Some(host));
+    assert!(matches!(timeout(BUDGET, first.closed()).await?,
+        quinn::ConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == 10));
+    assert!(
+        timeout(Duration::from_millis(100), read_frame(&mut observer_recv))
+            .await
+            .is_err()
+    );
+
+    server.close(0u32.into(), b"test ended");
+    timeout(BUDGET, server_task).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_room_admits_only_a_matching_join_token() -> TestResult {
+    let room = RoomId("private".into());
+    let token = MembershipSecret::new([42; 32]);
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let server = server_endpoint(
+        loopback(),
+        tls.cert.der().clone(),
+        PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+    )?;
+    let target = server.local_addr()?;
+    let server_task = tokio::spawn(serve(
+        server.clone(),
+        room.clone(),
+        RoomConfig {
+            join_token: Some(token),
+            ..RoomConfig::default()
+        },
+    ));
+    let endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let id = ClientId([12; 16]);
+    for credential in [None, Some(MembershipSecret::new([43; 32]))] {
+        assert!(
+            QuicSession::connect_session_with_token(
+                &endpoint,
+                target,
+                NAME,
+                Session::new(room.clone(), id),
+                credential
+            )
+            .await
+            .is_err()
+        );
+    }
+    let client = QuicSession::connect_session_with_token(
+        &endpoint,
+        target,
+        NAME,
+        Session::new(room, id),
+        Some(token),
+    )
+    .await?;
+    assert_eq!(
+        client.snapshot().and_then(|snapshot| snapshot.host),
+        Some(id)
+    );
+    drop(client);
+    server.close(0u32.into(), b"test ended");
+    timeout(BUDGET, server_task).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_without_an_existing_slot_requires_fresh_admission() -> TestResult {
+    let room = RoomId("expired".into());
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let server = server_endpoint(
+        loopback(),
+        tls.cert.der().clone(),
+        PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+    )?;
+    let target = server.local_addr()?;
+    let server_task = tokio::spawn(serve(server.clone(), room.clone(), RoomConfig::default()));
+    let endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let id = ClientId([13; 16]);
+    let hello = Session::new(room.clone(), id).hello();
+
+    let mut proof = vec![1];
+    proof.extend([14; 32]);
+    let (attempt, _send, mut recv) = open_control(&endpoint, target, hello, Some(proof)).await?;
+    assert!(timeout(BUDGET, read_frame(&mut recv)).await?.is_err());
+    assert!(matches!(timeout(BUDGET, attempt.closed()).await?,
+        quinn::ConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == 11));
+    let client = QuicSession::connect(&endpoint, target, NAME, room, id).await?;
+    assert_eq!(
+        client.snapshot().map(|snapshot| snapshot.members.len()),
+        Some(1)
+    );
+
+    drop(client);
+    server.close(0u32.into(), b"test ended");
+    timeout(BUDGET, server_task).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnected_member_can_rejoin_a_protected_room() -> TestResult {
+    let room = RoomId("readmission".into());
+    let token = MembershipSecret::new([21; 32]);
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let server = server_endpoint(
+        loopback(),
+        tls.cert.der().clone(),
+        PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+    )?;
+    let target = server.local_addr()?;
+    let server_task = tokio::spawn(serve(
+        server.clone(),
+        room.clone(),
+        RoomConfig {
+            join_token: Some(token),
+            ..RoomConfig::default()
+        },
+    ));
+    let host_endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let guest_endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let host_id = ClientId([22; 16]);
+    let guest_id = ClientId([23; 16]);
+    let mut host = QuicSession::connect_session_with_token(
+        &host_endpoint,
+        target,
+        NAME,
+        Session::new(room.clone(), host_id),
+        Some(token),
+    )
+    .await?;
+    let mut guest = QuicSession::connect_session_with_token(
+        &guest_endpoint,
+        target,
+        NAME,
+        Session::new(room, guest_id),
+        Some(token),
+    )
+    .await?;
+    wait_for(&mut host, |host| {
+        host.snapshot()
+            .is_some_and(|snapshot| snapshot.members.len() == 2)
+    })
+    .await?;
+    guest_endpoint.close(0u32.into(), b"test confirms the transport closed");
+    wait_for(&mut host, |host| {
+        host.snapshot()
+            .is_some_and(|snapshot| snapshot.members.len() == 1)
+    })
+    .await?;
+
+    guest.reconnect(&host_endpoint, target, NAME).await?;
+    let snapshot = guest.snapshot().ok_or("guest did not rejoin")?;
+    assert_eq!(snapshot.members.len(), 2);
+    assert_eq!(snapshot.host, Some(host_id));
+    assert!(
+        snapshot
+            .members
+            .iter()
+            .any(|member| member.client_id == guest_id)
+    );
+    guest.reconnect(&host_endpoint, target, NAME).await?;
+    assert_eq!(
+        guest.snapshot().and_then(|snapshot| snapshot.host),
+        Some(host_id)
+    );
+
+    drop((guest, host));
+    server.close(0u32.into(), b"test ended");
+    timeout(BUDGET, server_task).await???;
+    Ok(())
+}
+
 fn intent(action: PlayAction) -> ClientMessage {
     ClientMessage::Intent(Intent {
         action,
         at_host_time: None,
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_preserves_playback_until_new_clock_samples_arrive() -> TestResult {
+    let room = RoomId("continuous".into());
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let server = server_endpoint(
+        loopback(),
+        tls.cert.der().clone(),
+        PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+    )?;
+    let target = server.local_addr()?;
+    let server_task = tokio::spawn(serve(server.clone(), room.clone(), RoomConfig::default()));
+    let endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let id = ClientId([9; 16]);
+    let mut client = QuicSession::connect(&endpoint, target, NAME, room, id).await?;
+    client
+        .send(ClientMessage::Suggest(Suggest {
+            track: Content {
+                provider: "local".into(),
+                id: "test.wav".into(),
+                duration_hint: None,
+                fingerprint: None,
+            },
+            client_seq: 1,
+        }))
+        .await?;
+    client.send(intent(PlayAction::Play)).await?;
+    wait_for(&mut client, |client| {
+        client
+            .position()
+            .is_some_and(|position| position >= PosMs(200))
+    })
+    .await?;
+    let clock = client.clock();
+    let before = client
+        .position()
+        .ok_or("missing playhead before replacement")?;
+
+    assert!(
+        client
+            .reconnect(&endpoint, target, "wrong-name.test")
+            .await
+            .is_err()
+    );
+    assert!(client.position().is_some_and(|position| position >= before));
+    client.reconnect(&endpoint, target, NAME).await?;
+    assert_eq!(
+        client.snapshot().and_then(|snapshot| snapshot.host),
+        Some(id)
+    );
+    let left = clock.now_ns();
+    let current = client.clock().now_ns();
+    assert!(
+        (left..=clock.now_ns()).contains(&current),
+        "local clock origin changed"
+    );
+    assert!(
+        client.playback_schedule().is_some(),
+        "playback schedule absent before driving the new transport"
+    );
+    assert!(client.position().is_some_and(|position| position >= before));
+
+    client.send(intent(PlayAction::Pause)).await?;
+    wait_for(&mut client, |client| {
+        client.playback_state() == Some(PlaybackState::Paused)
+    })
+    .await?;
+    assert!(client.position().is_some_and(|position| position >= before));
+    drop(client);
+    server.close(0u32.into(), b"test ended");
+    timeout(BUDGET, server_task).await???;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

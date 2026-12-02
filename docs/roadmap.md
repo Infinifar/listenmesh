@@ -112,6 +112,10 @@ Issues: [#10](https://github.com/Infinifar/listenmesh/issues/10),
 
 ## M3 — Session resilience
 
+QUIC clients now authenticate connection replacement and retain their local
+playback schedule through reconnect and clock re-estimation. The demo server
+can require a per-room token for admission.
+
 Acceptance criteria:
 
 - epoch/rev enforcement on both sides; stale-epoch discard.

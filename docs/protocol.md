@@ -420,7 +420,8 @@ MUST NOT be clamped to it, and the media's real length wins.
    digits, `-` and `_`, at least a vendor and one name label, at most 128 bytes.
    Decoders MUST reject envelopes with invalid names.
 3. The `x.lmp.` namespace is reserved for this project. It includes
-   `x.lmp.host.reclaim` (§3.5) and `x.lmp.resync` (§6.1).
+   `x.lmp.host.reclaim` (§3.5), `x.lmp.resync` (§6.1) and
+   `x.lmp.membership` (§6.7).
 4. Receivers that do not understand an extension MUST ignore it (and MUST NOT close the
    connection). Therefore an extension MUST NOT be required for correct operation of
    the core protocol.
@@ -558,18 +559,39 @@ catches up through the drift ladder or a local seek after rebuffering.
 
 1. A connection can be half-dead (no FIN, no traffic). Implementations MUST design for
    connection replacement rather than detection.
-2. A new connection presenting a `client_id` that already has a live connection in the
-   room **supersedes** the old one: the server MUST close the old connection, keep the
-   membership (no leave/join broadcast to others), and send `Welcome` with a full
+2. A new connection presenting the credential for a live `client_id` in the room
+   **supersedes** the old one. The server MUST close the old connection, keep the
+   membership, and send `Welcome` with a full
    snapshot on the new connection.
 3. Clients MUST keep their room state and continue local playback on the last
    timeline while reconnecting, and SHOULD reconnect with jittered exponential
    backoff.
-4. Supersede MUST be bound to a resume credential once one is defined
-   ([#16](https://github.com/Infinifar/listenmesh/issues/16)); until then servers MUST
-   treat rooms as trusted environments.
+4. Supersede MUST be bound to a resume credential. For QUIC, a client opts in by
+   advertising `x.lmp.membership` in Hello and sending that extension as its next
+   control frame with the same epoch and revision. The first payload byte is a
+   bitmask. Bit 0 adds a 32-byte resume credential, and bit 1 adds a 32-byte room
+   admission token. Fields occur in bit order. Reserved bits and trailing bytes
+   are invalid.
+5. On a fresh QUIC join the two peers derive the credential using the 1-RTT TLS
+   exporter, label `EXPORTER-ListenMesh-v0-membership`, and the 16 client ID bytes
+   as context. The accepted Welcome confirms the membership. A replacement
+   presents that credential over its verified QUIC connection and retains it
+   for subsequent replacements. Close the previous connection with QUIC
+   application code 10 after authorization, then deliver a full Welcome to the
+   replacement. Connection replacement leaves the membership revision and the
+   other members' views undisturbed.
+6. When configured, the room admission token is required to create a membership.
+   A client with the matching resume credential can replace its existing
+   connection. The reference client starts reconnecting after five seconds
+   without a server message or probe reply.
+7. When a valid admission request presents a resume credential for a membership
+   that has ended, QUIC application close code 11 asks for a fresh join. The
+   client uses the configured admission token and derives a new credential on
+   the subsequent accepted connection.
 
 Implementation: [#7](https://github.com/Infinifar/listenmesh/issues/7).
+See [ADR-0009](adr/0009-quic-membership-credentials.md) for the QUIC credential
+binding.
 
 ### 6.8 Server restart
 

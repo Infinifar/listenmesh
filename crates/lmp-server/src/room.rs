@@ -15,6 +15,7 @@ use lmp_core::message::{
 };
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 use lmp_core::timeline::position_at;
+use lmp_quic::{MembershipProof, MembershipSecret};
 
 use crate::drift::DriftCanary;
 
@@ -34,6 +35,8 @@ pub struct RoomConfig {
     pub max_members: usize,
     /// Maximum time to wait for buffers once a group seek takes effect.
     pub seek_timeout: Duration,
+    /// Optional admission token for a new room membership.
+    pub join_token: Option<MembershipSecret>,
 }
 
 impl Default for RoomConfig {
@@ -43,6 +46,7 @@ impl Default for RoomConfig {
             outbox_capacity: 16,
             max_members: 200,
             seek_timeout: Duration::from_secs(5),
+            join_token: None,
         }
     }
 }
@@ -87,6 +91,12 @@ pub enum RoomError {
     /// There is already a live member with this identity.
     #[error("member is already joined")]
     AlreadyJoined,
+    /// The room's required admission token did not match.
+    #[error("room admission token was missing or invalid")]
+    AdmissionDenied,
+    /// The resume proof refers to a membership that has already ended.
+    #[error("room membership has expired")]
+    ResumeExpired,
     /// No more members can be admitted.
     #[error("room membership limit reached")]
     RoomFull,
@@ -109,6 +119,13 @@ struct Connection {
     probe_interval_ns: Option<u64>,
     last_probe_at: Option<HostTime>,
     drift_canary: bool,
+    resume_secret: Option<MembershipSecret>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Admission {
+    pub(crate) proof: MembershipProof,
+    pub(crate) initial_secret: MembershipSecret,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -201,6 +218,23 @@ impl Room {
             RoomInput::Disconnected { client_id } => self.remove(client_id),
             RoomInput::Tick { now } => self.advance_time(now),
         }
+    }
+
+    pub(crate) fn admit_connection(
+        &mut self,
+        from: ClientId,
+        envelope: ClientEnvelope,
+        admission: Option<Admission>,
+        now: HostTime,
+    ) -> Result<(), RoomError> {
+        let ClientMessage::Hello(hello) = envelope.body else {
+            return Err(RoomError::UnsupportedPeer);
+        };
+        if envelope.ver != PROTOCOL_VERSION {
+            return Err(RoomError::UnsupportedPeer);
+        }
+        self.advance_time(now)?;
+        self.join(from, hello, admission)
     }
 
     /// Pops the next encoded message for this member.
@@ -344,7 +378,7 @@ impl Room {
         }
         self.advance_time(now)?;
         if let ClientMessage::Hello(hello) = envelope.body {
-            return self.join(from, hello);
+            return self.join(from, hello, None);
         }
         if !self.members.contains_key(&from) {
             return Err(RoomError::NotJoined);
@@ -375,7 +409,12 @@ impl Room {
         }
     }
 
-    fn join(&mut self, from: ClientId, hello: Hello) -> Result<(), RoomError> {
+    fn join(
+        &mut self,
+        from: ClientId,
+        hello: Hello,
+        admission: Option<Admission>,
+    ) -> Result<(), RoomError> {
         if from != hello.client_id {
             return Err(RoomError::IdentityMismatch);
         }
@@ -385,8 +424,47 @@ impl Room {
         {
             return Err(RoomError::UnsupportedPeer);
         }
-        if self.members.contains_key(&from) {
-            return Err(RoomError::AlreadyJoined);
+        let hz = hello.clock_req.max_probe_hz.min(MAX_PROBE_HZ);
+        let probe_interval_ns = (hz > 0).then(|| NANOS_PER_SECOND.div_ceil(u64::from(hz)));
+        let drift_canary = hello
+            .caps
+            .extensions
+            .iter()
+            .any(|name| name == DRIFT_CANARY_EXTENSION);
+        if let Some(existing) = self.members.get(&from) {
+            let offered = admission
+                .as_ref()
+                .and_then(|admission| admission.proof.resume);
+            if !existing
+                .resume_secret
+                .zip(offered)
+                .is_some_and(|(current, offered)| current.matches(&offered))
+            {
+                return Err(RoomError::AlreadyJoined);
+            }
+            let welcome = self.snapshot_frame(true)?;
+            if let Some(existing) = self.members.get_mut(&from) {
+                existing.outbox.clear();
+                existing.outbox.push_back(welcome);
+                existing.welcome_pending = true;
+                existing.probe_interval_ns = probe_interval_ns;
+                existing.drift_canary = drift_canary;
+            }
+            return Ok(());
+        }
+        if let Some(required) = self.config.join_token
+            && !admission
+                .as_ref()
+                .and_then(|admission| admission.proof.join)
+                .is_some_and(|offered| required.matches(&offered))
+        {
+            return Err(RoomError::AdmissionDenied);
+        }
+        if admission
+            .as_ref()
+            .is_some_and(|admission| admission.proof.resume.is_some())
+        {
+            return Err(RoomError::ResumeExpired);
         }
         if self.members.len() >= self.config.max_members {
             return Err(RoomError::RoomFull);
@@ -398,7 +476,6 @@ impl Room {
         if self.members.is_empty() {
             self.host = Some(from);
         }
-        let hz = hello.clock_req.max_probe_hz.min(MAX_PROBE_HZ);
         self.members.insert(
             from,
             Connection {
@@ -409,13 +486,10 @@ impl Room {
                 },
                 outbox: VecDeque::new(),
                 welcome_pending: true,
-                probe_interval_ns: (hz > 0).then(|| NANOS_PER_SECOND.div_ceil(u64::from(hz))),
+                probe_interval_ns,
                 last_probe_at: None,
-                drift_canary: hello
-                    .caps
-                    .extensions
-                    .iter()
-                    .any(|name| name == DRIFT_CANARY_EXTENSION),
+                drift_canary,
+                resume_secret: admission.map(|admission| admission.initial_secret),
             },
         );
         self.rev = rev;

@@ -784,6 +784,7 @@ dependencies = [
  "lmp-core",
  "quinn",
  "rcgen",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
 ]

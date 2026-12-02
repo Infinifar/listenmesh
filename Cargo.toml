@@ -40,6 +40,7 @@ quinn = { version = "0.11.12", default-features = false, features = ["runtime-to
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
 getrandom = { version = "0.4.3", features = ["std"] }
+subtle = "2.6"
 
 # Local WAV playback (ADR-0008).
 audioadapter-buffers = "5.2"

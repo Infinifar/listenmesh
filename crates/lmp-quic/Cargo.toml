@@ -15,6 +15,7 @@ publish = false
 [dependencies]
 lmp-core.workspace = true
 quinn.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
