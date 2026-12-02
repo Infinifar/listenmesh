@@ -1,4 +1,4 @@
-//! A single-room QUIC server and client for the LAN transport demo.
+//! A single-room QUIC server and client for the LAN audio demo.
 
 #![forbid(unsafe_code)]
 
@@ -20,16 +20,21 @@ use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
+mod audio;
+
+use audio::{Audio, Measurement, Wav};
+
 type AppResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "Usage:
   lmp serve <bind-addr> <room> <tls-name> <certificate.der>
   lmp join <server-addr> <room> <tls-name> <certificate.der>
-           [--track <local-id>] [--seek-after <seconds> <position-ms>]
-           [--pause-after <seconds>] [--seconds <seconds>]
+           [--wav <path>] [--track <local-id>] [--seek-after <seconds> <position-ms>]
+           [--pause-after <seconds>] [--resume-after <seconds>] [--seconds <seconds>]
 
 The first client becomes host. --track adds a local content reference and starts
-its room timeline. The demo displays the synchronized position.
+its room timeline. --wav plays a local copy of the matching PCM WAV file.
+Timing options are measured from the start of this client's room session.
 ";
 
 struct ConnectionArgs {
@@ -41,9 +46,11 @@ struct ConnectionArgs {
 
 #[derive(Default)]
 struct JoinOptions {
+    wav: Option<PathBuf>,
     track: Option<String>,
     seek: Option<(Duration, PosMs)>,
     pause_after: Option<Duration>,
+    resume_after: Option<Duration>,
     seconds: Option<Duration>,
 }
 
@@ -72,6 +79,7 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
     let mut options = JoinOptions::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--wav" => options.wav = Some(value(&mut args, "--wav")?.into()),
             "--track" => options.track = Some(value(&mut args, "--track")?),
             "--seek-after" => {
                 let after = seconds(&mut args, &arg)?;
@@ -79,12 +87,17 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
                 options.seek = Some((after, PosMs(target)));
             }
             "--pause-after" => options.pause_after = Some(seconds(&mut args, &arg)?),
+            "--resume-after" => options.resume_after = Some(seconds(&mut args, &arg)?),
             "--seconds" => options.seconds = Some(seconds(&mut args, &arg)?),
             _ => return Err(format!("unknown option {arg}").into()),
         }
     }
-    if options.track.is_none() && (options.pause_after.is_some() || options.seek.is_some()) {
-        return Err("--pause-after and --seek-after require --track".into());
+    if options.track.is_none()
+        && (options.pause_after.is_some()
+            || options.resume_after.is_some()
+            || options.seek.is_some())
+    {
+        return Err("--pause-after, --resume-after and --seek-after require --track".into());
     }
     Ok(options)
 }
@@ -132,7 +145,7 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
-fn print_position(client: &mut QuicSession) -> AppResult {
+fn print_position(client: &mut QuicSession, measurement: Option<Measurement>) -> AppResult {
     let playhead = client.position();
     let snapshot = client.snapshot().ok_or("missing room state")?;
     let track = snapshot
@@ -141,23 +154,36 @@ fn print_position(client: &mut QuicSession) -> AppResult {
         .map_or("-", |entry| &entry.content.id);
     let mut stdout = io::stdout().lock();
     if let Some(position) = playhead {
-        writeln!(
+        write!(
             stdout,
             "position_ms={} members={} track={track:?}",
             position.0,
             snapshot.members.len(),
         )?;
     } else {
-        writeln!(
+        write!(
             stdout,
             "position_ms=- members={} track={track:?}",
             snapshot.members.len()
         )?;
     }
+    if let Some(sample) = measurement {
+        write!(
+            stdout,
+            " rendered_ms={} expected_ms={} playback_at_ns={}",
+            sample.rendered.0, sample.expected.0, sample.playback_at_ns,
+        )?;
+    }
+    writeln!(stdout)?;
     Ok(())
 }
 
 async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
+    let wav = options
+        .wav
+        .as_deref()
+        .map(|path| Wav::load(path).map_err(|error| format!("{}: {error}", path.display())))
+        .transpose()?;
     let certificate = CertificateDer::from(tokio::fs::read(args.certificate).await?);
     let bind_ip = if args.addr.is_ipv4() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -172,6 +198,12 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
         QuicSession::connect(&endpoint, args.addr, &args.tls_name, args.room, id).await?;
     let snapshot = client.snapshot().ok_or("missing Welcome")?;
     let is_host = snapshot.host == Some(id);
+    if options.track.is_some() && !is_host {
+        return Err("--track requires joining an empty room as host".into());
+    }
+    let mut audio = wav
+        .map(|wav| Audio::open(wav, client.clock()))
+        .transpose()?;
     writeln!(
         io::stdout().lock(),
         "joined={} members={} host={is_host}",
@@ -180,17 +212,19 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
     )?;
 
     if let Some(track) = options.track {
-        if !is_host {
-            return Err("--track requires joining an empty room as host".into());
-        }
+        let track = if let Some(audio) = &audio {
+            audio.track(track)
+        } else {
+            Content {
+                provider: "local".into(),
+                id: track,
+                duration_hint: None,
+                fingerprint: None,
+            }
+        };
         client
             .send(ClientMessage::Suggest(Suggest {
-                track: Content {
-                    provider: "local".into(),
-                    id: track,
-                    duration_hint: None,
-                    fingerprint: None,
-                },
+                track,
                 client_seq: 0,
             }))
             .await?;
@@ -205,6 +239,7 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
     let start = Instant::now();
     let stop = options.seconds.map(|duration| start + duration);
     let mut pause = options.pause_after.map(|duration| start + duration);
+    let mut resume = options.resume_after.map(|duration| start + duration);
     let mut seek = options
         .seek
         .map(|(delay, position)| (start + delay, position));
@@ -212,33 +247,51 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
     let mut status = interval(Duration::from_secs(1));
     status.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        // This playhead demo has no audio pipeline to buffer.
+        if let Some(audio) = &mut audio
+            && !audio.update(&client)?
+            && client
+                .snapshot()
+                .is_some_and(|snapshot| !snapshot.queue.is_empty())
+        {
+            return Err("local WAV does not match the room's current track fingerprint".into());
+        }
         if let Some(request) = client.active_group_seek()
             && reported_seek != Some(request)
-            && client
-                .report_group_seek_readiness(
-                    request,
-                    SetReady {
-                        ready: true,
-                        buffered_until: None,
-                    },
-                )
-                .await?
         {
-            reported_seek = Some(request);
-            writeln!(
-                io::stdout().lock(),
-                "seek_ready_target_ms={}",
-                request.target.0
-            )?;
+            let readiness = audio.as_ref().map_or(
+                SetReady {
+                    ready: true,
+                    buffered_until: None,
+                },
+                |audio| audio.readiness(request.target),
+            );
+            let ready = readiness.ready;
+            if client
+                .report_group_seek_readiness(request, readiness)
+                .await?
+            {
+                reported_seek = Some(request);
+                writeln!(
+                    io::stdout().lock(),
+                    "seek_ready_target_ms={} ready={ready}",
+                    request.target.0
+                )?;
+            }
         }
         tokio::select! {
             result = client.drive() => result?,
-            _ = status.tick() => print_position(&mut client)?,
+            _ = status.tick() => print_position(&mut client, audio.as_mut().and_then(Audio::measurement))?,
             _ = wait_until(pause) => {
                 pause = None;
                 client.send(ClientMessage::Intent(Intent {
                     action: PlayAction::Pause,
+                    at_host_time: None,
+                })).await?;
+            }
+            _ = wait_until(resume) => {
+                resume = None;
+                client.send(ClientMessage::Intent(Intent {
+                    action: PlayAction::Play,
                     at_host_time: None,
                 })).await?;
             }
@@ -257,6 +310,7 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
             }
         }
     }
+    drop(audio);
     drop(client);
     endpoint.wait_idle().await;
     Ok(())

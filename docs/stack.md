@@ -38,14 +38,25 @@ No async runtime is used in M0.
 Runtime and transport choices are recorded in
 [ADR-0007](adr/0007-quinn-tokio-room-transport.md).
 
+## Local WAV playback (M1)
+
+| Crate | Version | Role |
+|---|---|---|
+| [cpal](https://docs.rs/cpal/0.18.2/cpal/) | 0.18 | Output stream and device timing. Uses ALSA on Linux, Core Audio on macOS and WASAPI on Windows. |
+| [hound](https://docs.rs/hound/3.5.1/hound/) | 3.5 | PCM WAV parsing. |
+| [ring](https://docs.rs/ring/0.17.14/ring/digest/) | 0.17 | SHA-256 for matching local copies. Already used through the QUIC TLS stack. |
+| [rubato](https://docs.rs/rubato/5.1.0/rubato/) | 5.1 | Asynchronous sinc resampling with bounded ratio changes. |
+| [audioadapter-buffers](https://docs.rs/audioadapter-buffers/5.2.0/audioadapter_buffers/) | 5.2 | Adapts preallocated sample buffers to the resampler. |
+| [triple_buffer](https://docs.rs/triple_buffer/9.0.1/triple_buffer/) | 9.0 | Publishes the latest playback schedule and device measurement across threads. |
+
+The media path is recorded in [ADR-0008](adr/0008-local-wav-playback.md).
+
 ## Planned (later milestones; not yet dependencies)
 
 | Crate | Version at study | Milestone | Role |
 |---|---|---|---|
 | [iroh](https://crates.io/crates/iroh) | 1.4.1 (2026-10) | M1+ | QUIC with hole punching, relays and content addressing — the foundation for P2P rooms without building a STUN/TURN ecosystem. |
 | [rkyv](https://crates.io/crates/rkyv) | — | later | Zero-copy decoding on hot paths (relay profile) if profiling justifies it; postcard stays the canonical encoding. |
-| [cpal](https://crates.io/crates/cpal) | — | M1 | PCM WAV playback with callback frame tracking; device latency compensation in M2. |
-| [rubato](https://crates.io/crates/rubato) | — | M1 | Asynchronous resampling for bounded slew in the demo; refine and validate rate ramps and audio quality in M2. |
 | [symphonia](https://crates.io/crates/symphonia) | — | M2 | Pure-Rust decoding for additional demo formats. |
 | [opus](https://crates.io/crates/opus) | — | M2+ | Encoded chunks for the `control+relay` profile. |
 | [metrics](https://crates.io/crates/metrics) + [tracing](https://crates.io/crates/tracing) | — | M1+ | Observability: drift histograms (desync canary), structured logs. |

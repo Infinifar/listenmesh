@@ -1,9 +1,10 @@
 # Media clock and drift correction
 
 Companion to [`protocol.md` §7](protocol.md#7-media-alignment-algorithms). Status:
-**design**. The M1 demo uses callback frame progress and rate correction with a
-local PCM WAV file. M2 adds output-latency compensation and validates the media
-clock and resampling at the tighter sync target. See the [roadmap](roadmap.md)
+**M1 implementation and M2 design**. The M1 demo uses callback frame progress,
+device-reported timing and rate correction with a local PCM WAV file. M2 adds
+latency calibration and validates the media clock and resampling at the tighter
+sync target. See the [roadmap](roadmap.md)
 and issues [#3](https://github.com/Infinifar/listenmesh/issues/3) and
 [#10](https://github.com/Infinifar/listenmesh/issues/10).
 
@@ -25,30 +26,22 @@ the sample domain.
 
 ## 2. Measuring the rendered position
 
-The audio callback (cpal) tells the client which frames it is supplying to the
-output stream. Track their corresponding source position across resampling and
-seek operations, then use the output latency to estimate the position actually
-being rendered. Per callback:
+The M1 audio callback tracks the source frame represented by the first output
+frame and uses CPAL's predicted playback timestamp for that frame. It projects
+the room timeline to that same instant, including a pending transition if it is
+due within the buffer.
 
 ```
 callback_local = monotonic_now()               // MonotonicClock, ADR-0005
-output_latency = device-reported (+ calibrated offset)
-heard_frame    = output frame audible at callback_local, estimated from stream timing and output_latency
-heard_pos_ms   = source position represented by heard_frame
-heard_at_local = callback_local
+playback_at    = callback_local + (cpal.playback_time − cpal.callback_time)
+rendered_ms    = source position represented by the first output frame
+expected_ms    = position_at(timeline, room(playback_at))
 ```
 
-The pair `(heard_pos_ms, heard_at_local)` is published from the real-time thread to the
-control thread through a lock-free single-writer structure (no allocation, no locks in
-the callback). The control thread computes:
-
-```
-expected_pos = position_at(timeline, room(heard_at_local))   // protocol.md §6.4
-error_ms     = heard_pos − expected_pos
-```
-
-Callback progress follows the output stream, so the estimate captures device
-clock drift. Latency uncertainty still affects the estimated position.
+The M1 callback applies drift correction locally and publishes the three values
+through a nonblocking single-writer buffer for reporting. Callback progress
+follows the output stream, so the estimate captures device clock drift. M2 uses
+loopback measurements to calibrate the timestamp for the hardware output path.
 
 ## 3. Correcting with asynchronous resampling
 

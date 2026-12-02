@@ -51,6 +51,9 @@ The actor shares encoded broadcasts and replaces a full outbox with a fresh
 snapshot. It admits new queue entries only while a full snapshot for the
 configured membership cap still fits the wire limit. If a guest joins with a
 future timeline in its snapshot, it waits for that anchor before rendering.
+The audio demo preloads a matching local WAV, schedules rendering against CPAL's
+predicted output times, and uses rubato to apply the drift controller's bounded
+rate corrections. The two-machine analog exit test is pending.
 See the [CLI demo](../crates/lmp-cli/README.md) for launching separate processes.
 
 Acceptance criteria:
@@ -75,6 +78,8 @@ playing, including the first shared markers after resume, seek and join. The
 maximum must be **< 50 ms**, and expected markers must be present in both channels.
 Record the event times and when the late joiner starts rendering. The shared
 recorder provides the time base for this measurement independently of LMP.
+The [capture instructions](../crates/lmp-cli/README.md#measure-two-machines-on-a-lan)
+include a coded marker fixture and a checker for the stereo recording.
 
 Issues: [#2](https://github.com/Infinifar/listenmesh/issues/2),
 [#3](https://github.com/Infinifar/listenmesh/issues/3),

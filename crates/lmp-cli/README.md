@@ -2,13 +2,14 @@
 
 Part of the [ListenMesh Protocol (LMP)](https://github.com/Infinifar/listenmesh) workspace.
 
-The LAN demo prints room membership and the synchronized playhead over QUIC.
-The track is a content reference. The demo can schedule a group seek and
-simulates immediate buffer readiness on each client. See the
-[roadmap](../../docs/roadmap.md) for audio output.
+The LAN demo prints the room playhead and can play a local WAV on the default
+audio device. It supports 16-bit mono or stereo PCM from 8 to 192 kHz and
+preloads files up to 256 MiB. The host publishes a SHA-256 fingerprint in the
+track reference. Each audio client checks its copy and keeps the audio local.
 
-Build with `cargo build --locked -p lmp-cli`. Start the room on a host with a
-reachable UDP port:
+Build with `cargo build --locked -p lmp-cli`. On Linux, install the ALSA
+development headers (`libasound2-dev` on Debian and Ubuntu). Start the room on
+a host with a reachable UDP port.
 
 ```sh
 ./target/debug/lmp serve 0.0.0.0:4433 demo listenmesh.test ./listenmesh.der
@@ -16,21 +17,66 @@ reachable UDP port:
 
 The server writes an ephemeral public certificate to a new file. Choose an
 unused path for each start and give each client that certificate over a trusted
-path. Use the same TLS name. The first client becomes the room host. Run the
-following with `SERVER_IP` set to the server's LAN address:
+path. Use the same TLS name. The first client becomes the room host. Set
+`SERVER_IP` to the room server's LAN address and use a WAV with at least 40
+seconds of audio for this example.
 
 ```sh
 ./target/debug/lmp join "$SERVER_IP:4433" demo listenmesh.test ./listenmesh.der \
-  --track sample.wav --seek-after 6 30000 --pause-after 12 --seconds 18
+  --wav ./sample.wav --track sample --pause-after 8 --resume-after 11 \
+  --seek-after 15 30000 --seconds 24
 ```
 
-On another machine, join while the host timeline is running:
+On another machine, join while the host timeline is running with an identical
+copy of the file.
 
 ```sh
-./target/debug/lmp join "$SERVER_IP:4433" demo listenmesh.test ./listenmesh.der --seconds 14
+./target/debug/lmp join "$SERVER_IP:4433" demo listenmesh.test ./listenmesh.der \
+  --wav ./sample.wav --seconds 20
 ```
 
-Use `127.0.0.1` and separate terminals for a local smoke test. For IPv6, enclose
-the address in brackets in the socket argument.
+The audio client reports buffer readiness when its preloaded file covers the seek
+target. While playing, `rendered_ms` and `expected_ms` refer to the same estimated
+device presentation time. Omit `--wav` for a playhead-only client with simulated
+seek readiness. Use `127.0.0.1` and separate terminals for a local test. For IPv6,
+enclose the address in brackets in the socket argument.
+
+## Measure two machines on a LAN
+
+Build the release binary and generate the fixture from the workspace root.
+Copy the WAV to both machines. It contains one coded marker per second, starting
+at 250 ms. Each marker's number is its source second.
+
+```sh
+cargo build --release --locked -p lmp-cli
+python3 tools/m1_audio.py make-fixture marker.wav
+```
+
+Start a single stereo recorder before the host joins. Wire the host and guest
+analog outputs to the left and right recorder inputs. Use the demo commands above
+with `target/release/lmp` and `--wav marker.wav`. On the host, use these times for
+the pause, resume, forward seek and stop.
+
+```text
+--pause-after 22 --resume-after 28 --seek-after 61 90000 --seconds 625
+```
+
+Join the guest during the first eight seconds of host playback and keep it running
+through the host's stop. Record the join, pause, resume, and seek times on the
+capture time base. Check the first guest marker against when it should have started
+playing. Export the recording as stereo 16-bit PCM at 44.1 kHz or higher.
+
+Pass the expected shared marker ranges to the checker. With this schedule, marker
+22 follows the pause and marker 90 follows the seek. If the guest first should
+have played marker 7, run the following from the workspace root.
+
+```sh
+python3 tools/m1_audio.py compare capture.wav --expect 7:21 --expect 22:54 --expect 90:653
+```
+
+The checker gives the first onset in each range and the worst skew. It fails if
+an expected marker is missing from either channel or the maximum skew is at least
+50 ms. Verify the pause interval and record the first markers after join, resume
+and seek as part of the [M1 exit test](../../docs/roadmap.md#m1--two-clients-one-room).
 
 Licensed under either of MIT or Apache-2.0 at your option.

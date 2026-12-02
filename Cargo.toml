@@ -41,6 +41,14 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
 getrandom = { version = "0.4.3", features = ["std"] }
 
+# Local WAV playback (ADR-0008).
+audioadapter-buffers = "5.2"
+cpal = { version = "0.18.2", default-features = false }
+hound = "3.5.1"
+ring = "0.17"
+rubato = { version = "5.1", default-features = false }
+triple_buffer = "9.0.1"
+
 # Dev-only.
 proptest = "1.12"
 approx = "0.5"

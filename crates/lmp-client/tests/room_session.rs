@@ -335,6 +335,16 @@ fn group_seek_waits_for_three_buffers_and_schedules_one_resume() -> TestResult {
             if timeline.base_pos_ms == target
                 && timeline.base_host_time == HostTime(3_150 * MS)
                 && timeline.rate == Rate::NORMAL));
+        let schedule = peer
+            .session
+            .playback_schedule()
+            .ok_or("missing media schedule")?;
+        assert_eq!(schedule.transition_at(), Some(peer.local_at(3_150)));
+        let future = schedule
+            .at(peer.local_at(3_400))
+            .ok_or("missing future point")?;
+        assert_eq!(future.state, PlaybackState::Playing);
+        assert_eq!(future.position, PosMs(15_250));
         assert_eq!(peer.playback_state(3_149), Some(PlaybackState::Suspending));
         assert_eq!(peer.position(3_149), Some(target));
         assert_eq!(peer.playback_state(3_150), Some(PlaybackState::Playing));

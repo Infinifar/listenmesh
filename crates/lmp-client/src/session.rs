@@ -14,7 +14,7 @@ use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_core::timeline::position_at;
 
 use crate::probe::ProbeScheduler;
-use crate::timeline::{PlaybackTimeline, state_from_rate};
+use crate::timeline::{PlaybackSchedule, PlaybackTimeline, state_from_rate};
 
 /// A server message could not be accepted.
 #[derive(Debug, PartialEq, Eq)]
@@ -261,6 +261,19 @@ impl Session {
         self.advance_playback(local_now_ns, &estimate);
         let timeline = self.playback.as_ref()?.current();
         Some(position_at(timeline, estimate.local_to_room(local_now_ns)))
+    }
+
+    /// Captures the known playback schedule for device presentation times.
+    /// Returns `None` until both the room clock and a track are known.
+    #[must_use]
+    pub fn playback_schedule(&self) -> Option<PlaybackSchedule> {
+        let estimate = self.probes.estimate()?;
+        if let Some(playback) = &self.playback {
+            return Some(playback.schedule_for_media(estimate));
+        }
+        let snapshot = self.snapshot.as_ref()?;
+        (!snapshot.queue.is_empty())
+            .then(|| PlaybackSchedule::starting(snapshot.timeline, snapshot.state, estimate))
     }
 
     /// Returns playback state at the current local clock reading.

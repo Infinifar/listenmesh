@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use crate::session::{GroupSeek, Session, SessionError};
+use crate::timeline::PlaybackSchedule;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_QUEUE_CAPACITY: usize = 8;
@@ -152,6 +153,18 @@ impl QuicSession {
     #[must_use]
     pub fn snapshot(&self) -> Option<&Snapshot> {
         self.session.snapshot()
+    }
+
+    /// Clones the local monotonic clock used by this session's schedules.
+    #[must_use]
+    pub fn clock(&self) -> MonotonicClock {
+        self.clock.clone()
+    }
+
+    /// Captures the known playback schedule for device presentation times.
+    #[must_use]
+    pub fn playback_schedule(&self) -> Option<PlaybackSchedule> {
+        self.session.playback_schedule()
     }
 
     /// Returns the active playhead once the room clock and track are known.
