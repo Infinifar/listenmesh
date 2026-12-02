@@ -30,6 +30,10 @@ fn message(from: ClientId, epoch: Epoch, rev: Rev, body: ClientMessage, now_ns: 
 }
 
 fn hello(from: ClientId, now_ns: u64) -> RoomInput {
+    hello_with_extensions(from, now_ns, &[])
+}
+
+fn hello_with_extensions(from: ClientId, now_ns: u64, extensions: &[&str]) -> RoomInput {
     message(
         from,
         Epoch(0),
@@ -43,7 +47,7 @@ fn hello(from: ClientId, now_ns: u64) -> RoomInput {
                 },
                 profiles: vec![Profile::ControlOnly],
                 host_modes: vec![HostMode::SingleHost],
-                extensions: Vec::new(),
+                extensions: extensions.iter().map(|name| (*name).into()).collect(),
             },
             clock_req: ClockRequest {
                 transport: ProbeTransport::Datagram,
@@ -114,6 +118,73 @@ fn established_pair(outbox_capacity: usize) -> (SyncSender<RoomInput>, Room, Rev
     assert!(matches!(host_update.body, ServerMessage::Resync(_)));
     assert_eq!(host_update.rev, guest_welcome.rev);
     (inbox, room, host_update.rev)
+}
+
+#[test]
+fn sends_a_member_join_update_only_to_established_clients_that_advertised_it() {
+    let (inbox, mut room) = Room::new(RoomId("test-room".into()), RoomConfig::default());
+    let name = "x.lmp.member-joined";
+    submit(&inbox, &mut room, hello_with_extensions(HOST, 0, &[name]));
+    assert!(matches!(
+        read(&take(&mut room, HOST)).body,
+        ServerMessage::Welcome(_)
+    ));
+
+    submit(&inbox, &mut room, hello(GUEST, 1));
+    let welcome = read(&take(&mut room, GUEST));
+    assert!(
+        matches!(welcome.body, ServerMessage::Welcome(ref welcome) if welcome.snapshot == room.snapshot())
+    );
+    let update = read(&take(&mut room, HOST));
+    assert!(
+        matches!(update.body, ServerMessage::Extension(update) if update.name == name && update.payload == GUEST.0)
+    );
+    assert_eq!((update.epoch, update.rev), (welcome.epoch, welcome.rev));
+
+    submit(
+        &inbox,
+        &mut room,
+        hello_with_extensions(NEWCOMER, 2, &[name]),
+    );
+    let welcome = read(&take(&mut room, NEWCOMER));
+    let legacy = read(&take(&mut room, GUEST));
+    let update = read(&take(&mut room, HOST));
+    assert!(
+        matches!(welcome.body, ServerMessage::Welcome(ref welcome) if welcome.snapshot == room.snapshot())
+    );
+    assert!(
+        matches!(legacy.body, ServerMessage::Resync(ref resync) if resync.snapshot == room.snapshot())
+    );
+    assert!(
+        matches!(update.body, ServerMessage::Extension(update) if update.name == name && update.payload == NEWCOMER.0)
+    );
+    assert_eq!(update.rev, welcome.rev);
+    assert_eq!(legacy.rev, welcome.rev);
+}
+
+#[test]
+fn a_full_outbox_supersedes_a_pending_member_join_update_with_a_complete_snapshot() {
+    let (inbox, mut room) = Room::new(
+        RoomId("test-room".into()),
+        RoomConfig {
+            outbox_capacity: 1,
+            ..RoomConfig::default()
+        },
+    );
+    submit(
+        &inbox,
+        &mut room,
+        hello_with_extensions(HOST, 0, &["x.lmp.member-joined"]),
+    );
+    take(&mut room, HOST);
+    submit(&inbox, &mut room, hello(GUEST, 1));
+    submit(&inbox, &mut room, hello(NEWCOMER, 2));
+    let produced = read(&take(&mut room, HOST));
+    assert!(
+        matches!(produced.body, ServerMessage::Resync(ref resync) if resync.snapshot == room.snapshot())
+    );
+    assert_eq!(produced.rev, Rev(3));
+    assert!(room.pop_for(HOST).is_none());
 }
 
 #[test]

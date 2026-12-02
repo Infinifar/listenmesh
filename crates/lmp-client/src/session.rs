@@ -1,5 +1,6 @@
 //! Connection-local session state and playback timing for one room.
 
+use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
 
@@ -7,9 +8,9 @@ use lmp_core::clock::{Estimate, SampleError};
 use lmp_core::codec::{CodecError, decode};
 use lmp_core::message::{
     Caps, ClientEnvelope, ClientId, ClientMessage, ClockRequest, DRIFT_CANARY_EXTENSION, Envelope,
-    Extension, Hello, HostChangeReason, HostMode, PROTOCOL_VERSION, PlaybackState, ProbeReply,
-    ProbeTransport, Profile, RESYNC_REQUEST_EXTENSION, ReportDrift, RoomId, ServerEnvelope,
-    ServerMessage, SetReady, Snapshot, Timeline, VersionRange,
+    Extension, Hello, HostChangeReason, HostMode, MEMBER_JOINED_EXTENSION, Member,
+    PROTOCOL_VERSION, PlaybackState, ProbeReply, ProbeTransport, Profile, RESYNC_REQUEST_EXTENSION,
+    ReportDrift, RoomId, ServerEnvelope, ServerMessage, SetReady, Snapshot, Timeline, VersionRange,
 };
 use lmp_core::time::{Epoch, PosMs, Rate, Rev};
 use lmp_core::timeline::position_at;
@@ -150,7 +151,10 @@ impl Session {
     /// Builds the first envelope for a control-only, single-host connection.
     #[must_use]
     pub fn hello(&self) -> ClientEnvelope {
-        let mut extensions = vec![RESYNC_REQUEST_EXTENSION.into()];
+        let mut extensions = vec![
+            RESYNC_REQUEST_EXTENSION.into(),
+            MEMBER_JOINED_EXTENSION.into(),
+        ];
         if self.drift_canaries {
             extensions.push(DRIFT_CANARY_EXTENSION.into());
         }
@@ -340,6 +344,9 @@ impl Session {
                 Ok(())
             }
             ServerMessage::Extension(extension) => {
+                if extension.name == MEMBER_JOINED_EXTENSION {
+                    return self.apply_member_joined(epoch, rev, &extension);
+                }
                 if self.drift_canaries
                     && self.resync == ResyncState::Current
                     && self.version() == Some((epoch, rev))
@@ -364,6 +371,47 @@ impl Session {
                 Ok(())
             }
         }
+    }
+
+    fn apply_member_joined(
+        &mut self,
+        epoch: Epoch,
+        rev: Rev,
+        extension: &Extension,
+    ) -> Result<(), SessionError> {
+        if !self.accept_update(epoch, rev)
+            || self
+                .last_applied
+                .is_some_and(|(_, applied_rev)| rev == applied_rev)
+        {
+            return Ok(());
+        }
+        let Some(client_id) = extension.joined_client_id() else {
+            return self.invalid("member-joined payload must contain one client ID");
+        };
+        let Some(snapshot) = &mut self.snapshot else {
+            return self.invalid("member joined before Welcome");
+        };
+        let mut insert_at = snapshot.members.len();
+        for (index, member) in snapshot.members.iter().enumerate() {
+            match member.client_id.cmp(&client_id) {
+                Ordering::Equal => {
+                    return self.invalid("member-joined update repeated an existing member");
+                }
+                Ordering::Greater => insert_at = insert_at.min(index),
+                Ordering::Less => {}
+            }
+        }
+        snapshot.members.insert(
+            insert_at,
+            Member {
+                client_id,
+                ready: false,
+                buffered_until: None,
+            },
+        );
+        self.last_applied = Some((epoch, rev));
+        Ok(())
     }
 
     /// Takes the latest canary addressed to this device, if one was received.

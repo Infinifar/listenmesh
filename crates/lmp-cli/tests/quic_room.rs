@@ -81,6 +81,51 @@ async fn receive_control(recv: &mut quinn::RecvStream) -> TestResult<ServerEnvel
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_established_client_matches_the_newcomers_roster_and_applies_the_next_queue_update()
+-> TestResult {
+    let room = RoomId("roster".into());
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let server = server_endpoint(
+        loopback(),
+        tls.cert.der().clone(),
+        PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+    )?;
+    let target = server.local_addr()?;
+    let handling = tokio::spawn(serve(server.clone(), room.clone(), RoomConfig::default()));
+    let endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let mut host =
+        QuicSession::connect(&endpoint, target, NAME, room.clone(), ClientId([7; 16])).await?;
+    let mut guest = QuicSession::connect(&endpoint, target, NAME, room, ClientId([2; 16])).await?;
+    let joined = guest.version();
+    wait_for(&mut host, |client| client.version() == joined).await?;
+    assert_eq!(host.snapshot(), guest.snapshot());
+
+    host.send(ClientMessage::Suggest(Suggest {
+        track: Content {
+            provider: "local".into(),
+            id: "track".into(),
+            duration_hint: None,
+            fingerprint: None,
+        },
+        client_seq: 0,
+    }))
+    .await?;
+    for client in [&mut host, &mut guest] {
+        wait_for(client, |client| {
+            client
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.queue.len() == 1)
+        })
+        .await?;
+    }
+    assert_eq!(host.version(), guest.version());
+    assert_eq!(host.snapshot(), guest.snapshot());
+    server.close(0u32.into(), b"test ended");
+    timeout(BUDGET, handling).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resync_request_survives_reliable_control_pacing() -> TestResult {
     let room = RoomId("pacing".into());
     let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;

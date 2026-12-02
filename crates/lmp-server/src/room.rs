@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use lmp_core::codec::{CodecError, MAX_MESSAGE_SIZE, encode, encode_shared};
 use lmp_core::message::{
-    ClientEnvelope, ClientId, ClientMessage, Content, DRIFT_CANARY_EXTENSION, Envelope,
-    HOST_RECLAIM_EXTENSION, Hello, HostChangeReason, HostChanged, HostMode, Intent, Member,
-    PROTOCOL_VERSION, PlayAction, PlaybackState, Probe, ProbeReply, Profile, QueueChanged,
-    QueueEntry, RESYNC_REQUEST_EXTENSION, Resync, RoomId, ServerMessage, ServerRestarting,
-    SetReady, Snapshot, Timeline, Welcome,
+    ClientEnvelope, ClientId, ClientMessage, Content, DRIFT_CANARY_EXTENSION, Envelope, Extension,
+    HOST_RECLAIM_EXTENSION, Hello, HostChangeReason, HostChanged, HostMode, Intent,
+    MEMBER_JOINED_EXTENSION, Member, PROTOCOL_VERSION, PlayAction, PlaybackState, Probe,
+    ProbeReply, Profile, QueueChanged, QueueEntry, RESYNC_REQUEST_EXTENSION, Resync, RoomId,
+    ServerMessage, ServerRestarting, SetReady, Snapshot, Timeline, Welcome,
 };
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 use lmp_core::timeline::position_at;
@@ -165,6 +165,7 @@ struct Connection {
     probe_interval_ns: Option<u64>,
     last_probe_at: Option<HostTime>,
     drift_canary: bool,
+    supports_member_joined: bool,
     resume_secret: Option<MembershipSecret>,
     resumed_in: Option<Epoch>,
     rtt: Option<Duration>,
@@ -191,6 +192,7 @@ impl Connection {
             probe_interval_ns: None,
             last_probe_at: None,
             drift_canary: false,
+            supports_member_joined: false,
             resume_secret,
             resumed_in: None,
             rtt: None,
@@ -619,6 +621,11 @@ impl Room {
             .extensions
             .iter()
             .any(|name| name == DRIFT_CANARY_EXTENSION);
+        let supports_member_joined = hello
+            .caps
+            .extensions
+            .iter()
+            .any(|name| name == MEMBER_JOINED_EXTENSION);
         let proof = admission
             .as_ref()
             .map_or(MembershipProof::default(), |admission| admission.proof);
@@ -640,6 +647,7 @@ impl Room {
                 existing.probe_interval_ns = probe_interval_ns;
                 existing.last_probe_at = None;
                 existing.drift_canary = drift_canary;
+                existing.supports_member_joined = supports_member_joined;
                 existing.resumed_in = Some(self.epoch);
             }
             self.note_host_activity(from, self.now);
@@ -679,6 +687,7 @@ impl Room {
             Connection {
                 probe_interval_ns,
                 drift_canary,
+                supports_member_joined,
                 resumed_in: resume_secret.map(|_| self.epoch),
                 ..Connection::new(
                     from,
@@ -688,7 +697,11 @@ impl Room {
             },
         );
         self.rev = rev;
-        self.publish(None)
+        let joined = self.frame_at(
+            rev,
+            ServerMessage::Extension(Extension::member_joined(from)),
+        )?;
+        self.publish_with_fallback(Some(joined), |member| member.supports_member_joined)
     }
 
     pub(crate) fn transport_closed(
@@ -1225,6 +1238,14 @@ impl Room {
     }
 
     fn publish(&mut self, update: Option<Arc<[u8]>>) -> Result<(), RoomError> {
+        self.publish_with_fallback(update, |_| true)
+    }
+
+    fn publish_with_fallback(
+        &mut self,
+        update: Option<Arc<[u8]>>,
+        supports_update: impl Fn(&Connection) -> bool,
+    ) -> Result<(), RoomError> {
         let has_welcomes = self
             .members
             .values()
@@ -1232,7 +1253,9 @@ impl Room {
         let needs_resync = self.members.values().any(|member| {
             member.online
                 && !member.welcome_pending
-                && (update.is_none() || member.outbox.len() >= self.config.outbox_capacity)
+                && (update.is_none()
+                    || !supports_update(member)
+                    || member.outbox.len() >= self.config.outbox_capacity)
         });
         let welcome = has_welcomes
             .then(|| self.snapshot_frame(true))
@@ -1250,7 +1273,11 @@ impl Room {
             };
             if let Some(frame) = replacement {
                 connection.replace_outbox(frame, self.config.outbox_capacity);
-            } else if let Some(frame) = update.as_ref().or(resync.as_ref()) {
+            } else if let Some(frame) = update
+                .as_ref()
+                .filter(|_| supports_update(connection))
+                .or(resync.as_ref())
+            {
                 connection.outbox.push_back(Arc::clone(frame));
             }
         }

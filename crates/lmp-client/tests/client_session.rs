@@ -5,8 +5,8 @@ use std::error::Error;
 use lmp_client::session::{Session, SessionError};
 use lmp_core::codec::encode;
 use lmp_core::message::{
-    ClientId, ClientMessage, Content, Envelope, HostChangeReason, HostChanged, HostMode, Member,
-    PlaybackState, ProbeReply, Profile, QueueEntry, Resync, RoomId, ServerMessage,
+    ClientId, ClientMessage, Content, Envelope, Extension, HostChangeReason, HostChanged, HostMode,
+    Member, PlaybackState, ProbeReply, Profile, QueueEntry, Resync, RoomId, ServerMessage,
     ServerRestarting, Snapshot, Timeline, Welcome,
 };
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
@@ -78,6 +78,68 @@ fn clock_reply(session: &mut Session, epoch: Epoch) -> TestResult {
     });
     let wire = encode(&Envelope::new(epoch, Rev(99), body))?;
     session.receive(&wire, 3_520 * MS)?;
+    Ok(())
+}
+
+#[test]
+fn applies_member_join_at_the_next_revision_and_requests_resync_on_a_gap() -> TestResult {
+    let mut expected = snapshot();
+    let mut session = Session::new(expected.room.clone(), CLIENT);
+    welcome(&mut session, EPOCH, Rev(3), expected.clone(), 1_000)?;
+    let id = ClientId([6; 16]);
+    let join = |rev, client: ClientId| {
+        encode(&Envelope::new(
+            EPOCH,
+            Rev(rev),
+            ServerMessage::Extension(Extension {
+                name: "x.lmp.member-joined".into(),
+                payload: client.0.to_vec(),
+            }),
+        ))
+    };
+    let update = join(4, id)?;
+    session.receive(&update, 1_010 * MS)?;
+    session.receive(&update, 1_011 * MS)?;
+    expected.members.insert(
+        0,
+        Member {
+            client_id: id,
+            ready: false,
+            buffered_until: None,
+        },
+    );
+    assert_eq!(session.snapshot(), Some(&expected));
+    assert_eq!(session.version(), Some((EPOCH, Rev(4))));
+    assert!(session.take_resync_request().is_none());
+    session.receive(&join(6, ClientId([9; 16]))?, 1_012 * MS)?;
+    assert_eq!(session.snapshot(), Some(&expected));
+    assert_eq!(session.version(), Some((EPOCH, Rev(4))));
+    assert!(
+        matches!(session.take_resync_request().map(|envelope| envelope.body),
+        Some(ClientMessage::Extension(extension)) if extension.name == "x.lmp.resync")
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_join_payload_and_a_second_join_for_a_known_member() -> TestResult {
+    for payload in [vec![0; 15], CLIENT.0.to_vec()] {
+        let expected = snapshot();
+        let mut session = Session::new(expected.room.clone(), CLIENT);
+        welcome(&mut session, EPOCH, Rev(3), expected.clone(), 1_000)?;
+        let body = ServerMessage::Extension(Extension {
+            name: "x.lmp.member-joined".into(),
+            payload,
+        });
+        let invalid = encode(&Envelope::new(EPOCH, Rev(4), body))?;
+        assert!(matches!(
+            session.receive(&invalid, 1_010 * MS),
+            Err(SessionError::InvalidMessage(_))
+        ));
+        assert_eq!(session.snapshot(), Some(&expected));
+        assert_eq!(session.version(), Some((EPOCH, Rev(3))));
+        assert!(session.take_resync_request().is_some());
+    }
     Ok(())
 }
 

@@ -492,7 +492,7 @@ MUST NOT be clamped to it, and the media's real length wins.
    digits, `-` and `_`, at least a vendor and one name label, at most 128 bytes.
    Decoders MUST reject envelopes with invalid names.
 3. The `x.lmp.` namespace is reserved for this project. It includes
-   `x.lmp.host.reclaim` (§3.5), `x.lmp.resync` (§6.1) and
+   `x.lmp.host.reclaim` (§3.5), `x.lmp.resync` and `x.lmp.member-joined` (§6.1), and
    `x.lmp.membership` (§6.7).
 4. Receivers that do not understand an extension MUST ignore it (and MUST NOT close the
    connection). Therefore an extension MUST NOT be required for correct operation of
@@ -524,6 +524,16 @@ MUST NOT be clamped to it, and the media's real length wins.
    `Resync` at its current epoch and revision. The client should keep at most
    one such request outstanding. The reference implementation supports this
    extension on both sides.
+7. For an ordinary new admission, the server MAY send existing clients that
+   advertised `x.lmp.member-joined` an extension of that name in place of a
+   membership snapshot. Its payload is the new member's raw 16-byte `ClientId`.
+   The envelope carries the current epoch and the revision of the admission.
+   At the next consecutive revision, the recipient adds that ID with `ready`
+   false and no buffer horizon. A recipient ignores a replay at an already
+   applied revision and requests `Resync` on a gap, a malformed payload or an ID
+   already present at a new revision. Membership entries are keyed by ID.
+   The newcomer still receives a complete `Welcome`, and peers without the
+   capability or with an overflowed outbox receive a full snapshot.
 
 Implementation: [#6](https://github.com/Infinifar/listenmesh/issues/6).
 

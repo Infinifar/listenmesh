@@ -34,6 +34,9 @@ pub const PROTOCOL_VERSION: u16 = 0;
 /// Optional empty-payload request for a fresh room snapshot (§6.1).
 pub const RESYNC_REQUEST_EXTENSION: &str = "x.lmp.resync";
 
+/// Opt-in notification of a newly admitted member (§6.1).
+pub const MEMBER_JOINED_EXTENSION: &str = "x.lmp.member-joined";
+
 /// Empty-payload request to reclaim authority after an authenticated reconnect (§3.5).
 pub const HOST_RECLAIM_EXTENSION: &str = "x.lmp.host.reclaim";
 
@@ -475,6 +478,24 @@ pub struct Extension {
 impl Extension {
     /// Maximum length of an extension name in bytes.
     pub const MAX_NAME_LEN: usize = 128;
+
+    /// Announces a new unready member to clients that opted into roster updates.
+    #[must_use]
+    pub fn member_joined(client_id: ClientId) -> Self {
+        Self {
+            name: MEMBER_JOINED_EXTENSION.into(),
+            payload: client_id.0.to_vec(),
+        }
+    }
+
+    /// Returns the identity from a complete member-joined payload.
+    #[must_use]
+    pub fn joined_client_id(&self) -> Option<ClientId> {
+        if self.name != MEMBER_JOINED_EXTENSION {
+            return None;
+        }
+        Some(ClientId(self.payload.as_slice().try_into().ok()?))
+    }
 
     /// Requests a drift report with the given sequence, encoded as four little-endian bytes.
     #[must_use]
