@@ -10,30 +10,38 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use lmp_client::quic::QuicSession;
+use lmp_client::session::{DriftMeasurement, Session};
 use lmp_core::message::{
     ClientId, ClientMessage, Content, Intent, PlayAction, RoomId, SetReady, Suggest,
 };
 use lmp_core::time::PosMs;
+use lmp_server::drift::{ABS_DRIFT_METRIC, DRIFT_METRIC};
 use lmp_server::quic::serve;
 use lmp_server::room::RoomConfig;
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
 mod audio;
+mod media;
 
-use audio::{Audio, Measurement, Wav};
+use audio::Audio;
+use media::Pcm;
 
 type AppResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "Usage:
-  lmp serve <bind-addr> <room> <tls-name> <certificate.der>
+  lmp serve <bind-addr> <room> <tls-name> <certificate.der> [--metrics-addr <addr>]
   lmp join <server-addr> <room> <tls-name> <certificate.der>
-           [--wav <path>] [--track <local-id>] [--seek-after <seconds> <position-ms>]
+           [--audio <path>] [--output-offset-ms <signed-ms>]
+           [--track <local-id>] [--seek-after <seconds> <position-ms>]
            [--pause-after <seconds>] [--resume-after <seconds>] [--seconds <seconds>]
 
 The first client becomes host. --track adds a local content reference and starts
-its room timeline. --wav plays a local copy of the matching PCM WAV file.
+its room timeline. --audio plays a matching local PCM WAV, FLAC or MP3 file.
+--wav is an alias for --audio.
+--output-offset-ms adds a measured residual delay to the device prediction.
 Timing options are measured from the start of this client's room session.
 ";
 
@@ -46,7 +54,8 @@ struct ConnectionArgs {
 
 #[derive(Default)]
 struct JoinOptions {
-    wav: Option<PathBuf>,
+    audio: Option<PathBuf>,
+    output_offset_ms: Option<i32>,
     track: Option<String>,
     seek: Option<(Duration, PosMs)>,
     pause_after: Option<Duration>,
@@ -79,7 +88,10 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
     let mut options = JoinOptions::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--wav" => options.wav = Some(value(&mut args, "--wav")?.into()),
+            "--audio" | "--wav" => options.audio = Some(value(&mut args, &arg)?.into()),
+            "--output-offset-ms" => {
+                options.output_offset_ms = Some(value(&mut args, &arg)?.parse()?);
+            }
             "--track" => options.track = Some(value(&mut args, "--track")?),
             "--seek-after" => {
                 let after = seconds(&mut args, &arg)?;
@@ -99,14 +111,40 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
     {
         return Err("--pause-after, --resume-after and --seek-after require --track".into());
     }
+    if options.audio.is_none() && options.output_offset_ms.is_some() {
+        return Err("--output-offset-ms requires --audio".into());
+    }
     Ok(options)
 }
 
-async fn run_server(args: ConnectionArgs) -> AppResult {
+fn export_metrics(addr: SocketAddr) -> AppResult {
+    let absolute = [
+        0., 1., 2., 3., 4., 5., 8., 10., 12., 14., 15., 20., 30., 50., 100., 220., 500., 1000.,
+    ];
+    let signed = absolute
+        .iter()
+        .rev()
+        .copied()
+        .filter(|value| *value > 0.0)
+        .map(|value| -value)
+        .chain(absolute)
+        .collect::<Vec<_>>();
+    PrometheusBuilder::new()
+        .with_http_listener(addr)
+        .set_buckets_for_metric(Matcher::Full(DRIFT_METRIC.into()), &signed)?
+        .set_buckets_for_metric(Matcher::Full(ABS_DRIFT_METRIC.into()), &absolute)?
+        .install()?;
+    Ok(())
+}
+
+async fn run_server(args: ConnectionArgs, metrics_addr: Option<SocketAddr>) -> AppResult {
     let tls = rcgen::generate_simple_self_signed(vec![args.tls_name])?;
     let certificate = tls.cert.der().clone();
     let key = PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der());
     let endpoint = lmp_quic::server_endpoint(args.addr, certificate.clone(), key.into())?;
+    if let Some(addr) = metrics_addr {
+        export_metrics(addr)?;
+    }
     let mut output = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -145,7 +183,7 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
-fn print_position(client: &mut QuicSession, measurement: Option<Measurement>) -> AppResult {
+fn print_position(client: &mut QuicSession, measurement: Option<DriftMeasurement>) -> AppResult {
     let playhead = client.position();
     let snapshot = client.snapshot().ok_or("missing room state")?;
     let track = snapshot
@@ -179,10 +217,10 @@ fn print_position(client: &mut QuicSession, measurement: Option<Measurement>) ->
 }
 
 async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
-    let wav = options
-        .wav
+    let pcm = options
+        .audio
         .as_deref()
-        .map(|path| Wav::load(path).map_err(|error| format!("{}: {error}", path.display())))
+        .map(|path| Pcm::load(path).map_err(|error| format!("{}: {error}", path.display())))
         .transpose()?;
     let certificate = CertificateDer::from(tokio::fs::read(args.certificate).await?);
     let bind_ip = if args.addr.is_ipv4() {
@@ -194,15 +232,27 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
     let mut id = [0; 16];
     getrandom::fill(&mut id)?;
     let id = ClientId(id);
+    let session = Session::new(args.room, id);
+    let session = if pcm.is_some() {
+        session.with_drift_canary()
+    } else {
+        session
+    };
     let mut client =
-        QuicSession::connect(&endpoint, args.addr, &args.tls_name, args.room, id).await?;
+        QuicSession::connect_session(&endpoint, args.addr, &args.tls_name, session).await?;
     let snapshot = client.snapshot().ok_or("missing Welcome")?;
     let is_host = snapshot.host == Some(id);
     if options.track.is_some() && !is_host {
         return Err("--track requires joining an empty room as host".into());
     }
-    let mut audio = wav
-        .map(|wav| Audio::open(wav, client.clock()))
+    let mut audio = pcm
+        .map(|pcm| {
+            Audio::open(
+                pcm,
+                client.clock(),
+                options.output_offset_ms.unwrap_or_default(),
+            )
+        })
         .transpose()?;
     writeln!(
         io::stdout().lock(),
@@ -253,7 +303,14 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
                 .snapshot()
                 .is_some_and(|snapshot| !snapshot.queue.is_empty())
         {
-            return Err("local WAV does not match the room's current track fingerprint".into());
+            return Err(
+                "local audio file does not match the room's current track fingerprint".into(),
+            );
+        }
+        if let Some(request) = client.take_drift_canary()
+            && let Some(sample) = audio.as_mut().and_then(Audio::measurement)
+        {
+            client.reply_to_drift_canary(request, sample).await?;
         }
         if let Some(request) = client.active_group_seek()
             && reported_seek != Some(request)
@@ -325,10 +382,15 @@ async fn run() -> AppResult {
         }
         Some("serve") => {
             let settings = connection_args(&mut args)?;
+            let metrics_addr = match args.next().as_deref() {
+                Some("--metrics-addr") => Some(value(&mut args, "metrics address")?.parse()?),
+                Some(extra) => return Err(format!("unexpected serve argument {extra}").into()),
+                None => None,
+            };
             if let Some(extra) = args.next() {
                 return Err(format!("unexpected serve argument {extra}").into());
             }
-            run_server(settings).await
+            run_server(settings, metrics_addr).await
         }
         Some("join") => {
             let settings = connection_args(&mut args)?;

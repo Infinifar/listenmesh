@@ -17,7 +17,7 @@ use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-use crate::session::{GroupSeek, Session, SessionError};
+use crate::session::{DriftCanary, DriftMeasurement, GroupSeek, Session, SessionError};
 use crate::timeline::PlaybackSchedule;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,6 +60,9 @@ pub enum QuicClientError {
     /// The initial reliable frame did not establish a room session.
     #[error("the first control frame was not a valid Welcome")]
     ExpectedWelcome,
+    /// A furnished session must be ready to accept a Welcome.
+    #[error("prepare the joined room session for rejoin before connecting")]
+    SessionStillJoined,
     /// The peer used the reliable stream for a clock probe reply.
     #[error("received a clock probe reply on the control stream")]
     ProbeOnControlStream,
@@ -99,9 +102,26 @@ impl QuicSession {
         room: RoomId,
         client_id: ClientId,
     ) -> Result<Self, QuicClientError> {
+        Self::connect_session(endpoint, remote, server_name, Session::new(room, client_id)).await
+    }
+
+    /// Connects using the options of a session that is waiting for Welcome.
+    ///
+    /// # Errors
+    /// Returns an error if the session is already joined, joining takes too long,
+    /// or a Welcome cannot be accepted.
+    pub async fn connect_session(
+        endpoint: &Endpoint,
+        remote: SocketAddr,
+        server_name: &str,
+        session: Session,
+    ) -> Result<Self, QuicClientError> {
+        if session.snapshot().is_some() {
+            return Err(QuicClientError::SessionStillJoined);
+        }
         timeout(
             HANDSHAKE_TIMEOUT,
-            Self::join(endpoint, remote, server_name, room, client_id),
+            Self::join(endpoint, remote, server_name, session),
         )
         .await
         .map_err(|_| QuicClientError::HandshakeTimeout)?
@@ -111,8 +131,7 @@ impl QuicSession {
         endpoint: &Endpoint,
         remote: SocketAddr,
         server_name: &str,
-        room: RoomId,
-        client_id: ClientId,
+        mut session: Session,
     ) -> Result<Self, QuicClientError> {
         let connection = endpoint.connect(remote, server_name)?.await?;
         if !has_lmp_alpn(&connection) {
@@ -123,7 +142,6 @@ impl QuicSession {
         }
         let (mut send, mut recv) = connection.open_bi().await?;
         let clock = MonotonicClock::new();
-        let mut session = Session::new(room, client_id);
         write_frame(&mut send, &encode(&session.hello())?).await?;
         let welcome = read_frame(&mut recv)
             .await?
@@ -165,6 +183,30 @@ impl QuicSession {
     #[must_use]
     pub fn playback_schedule(&self) -> Option<PlaybackSchedule> {
         self.session.playback_schedule()
+    }
+
+    /// Takes the latest drift canary for the local media pipeline.
+    pub fn take_drift_canary(&mut self) -> Option<DriftCanary> {
+        self.session.take_drift_canary()
+    }
+
+    /// Queues a reply if the measurement still applies to the requested timeline.
+    ///
+    /// # Errors
+    /// Returns an error if the reply cannot be encoded or the writer is closed.
+    pub async fn reply_to_drift_canary(
+        &mut self,
+        request: DriftCanary,
+        measurement: DriftMeasurement,
+    ) -> Result<bool, QuicClientError> {
+        let Some(reply) =
+            self.session
+                .drift_canary_reply(request, measurement, self.clock.now_ns())
+        else {
+            return Ok(false);
+        };
+        self.send_envelope(reply).await?;
+        Ok(true)
     }
 
     /// Returns the active playhead once the room clock and track are known.

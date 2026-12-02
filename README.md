@@ -2,9 +2,10 @@
 
 **ListenMesh Protocol (LMP)** — an open, media-source-agnostic protocol for synchronized group listening.
 
-> **Status: M1 in progress.** The [LAN demo](crates/lmp-cli/README.md) runs one
-> QUIC room and plays matching local WAV files with scheduled transitions and
-> drift correction. The two-machine analog measurement is pending.
+> **Status: M1/M2 implementation.** The [LAN demo](crates/lmp-cli/README.md) runs one
+> QUIC room and plays matching local WAV, FLAC and MP3 files with scheduled
+> transitions, per-client latency offsets and room drift metrics. The two-machine
+> audio acceptance tests are pending.
 
 See the [protocol draft](docs/protocol.md) and [roadmap](docs/roadmap.md).
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate identifiable WAV markers and compare a two-channel M1 recording."""
+"""Generate identifiable WAV markers and compare a two-channel recording."""
 
 import argparse
 import array
@@ -11,6 +11,7 @@ from pathlib import Path
 
 SAMPLE_RATE = 48_000
 CODE_COUNT = 32
+MARKER_COUNT = CODE_COUNT**3
 BASE_HZ = 500
 STEP_HZ = 27
 SKEW_LIMIT_MS = 50
@@ -30,8 +31,8 @@ def tone(code):
 
 
 def make_fixture(path, seconds):
-    if not 1 <= seconds <= CODE_COUNT**2:
-        raise ValueError(f"fixture duration must be 1–{CODE_COUNT**2} seconds")
+    if not 1 <= seconds <= MARKER_COUNT:
+        raise ValueError(f"fixture duration must be 1–{MARKER_COUNT} seconds")
     tones = [tone(code) for code in range(CODE_COUNT)]
     prefix = bytes(2 * (SAMPLE_RATE // 4))
     gap = bytes(2 * (SAMPLE_RATE // 100))
@@ -39,8 +40,11 @@ def make_fixture(path, seconds):
     with path.open("xb") as output, wave.open(output, "wb") as wav:
         wav.setparams((1, 2, SAMPLE_RATE, seconds * SAMPLE_RATE, "NONE", ""))
         for marker in range(seconds):
-            high, low = divmod(marker, CODE_COUNT)
-            wav.writeframesraw(prefix + tones[low] + gap + tones[high] + suffix)
+            upper, low = divmod(marker, CODE_COUNT)
+            high, middle = divmod(upper, CODE_COUNT)
+            # Keep the original two-tone encoding for existing short fixtures.
+            extra = gap + tones[high] if high else b""
+            wav.writeframesraw(prefix + tones[low] + gap + tones[middle] + extra + suffix[len(extra):])
 
 
 def decode_tone(samples, rate):
@@ -61,19 +65,22 @@ def decode_tone(samples, rate):
 
 def detect_markers(samples, rate, threshold):
     starts = {}
-    # Use the steady portion of each of the two tones for identification.
-    low_start, low_end, high_start, high_end = (rate * ms // 1000 for ms in (10, 65, 100, 155))
+    # Use the steady portion of each tone for identification.
+    low_start, low_end, mid_start, mid_end, high_start, high_end = (
+        rate * ms // 1000 for ms in (10, 65, 100, 155, 190, 245)
+    )
     i = 0
-    while i + high_end < len(samples):
+    while i + mid_end < len(samples):
         if abs(samples[i]) < threshold:
             i += 1
             continue
         low = decode_tone(samples[i + low_start:i + low_end], rate)
-        high = decode_tone(samples[i + high_start:i + high_end], rate)
-        if low is None or high is None:
+        middle = decode_tone(samples[i + mid_start:i + mid_end], rate)
+        if low is None or middle is None:
             i += rate // 50
             continue
-        marker = low + CODE_COUNT * high
+        high = decode_tone(samples[i + high_start:i + high_end], rate) or 0
+        marker = low + CODE_COUNT * (middle + CODE_COUNT * high)
         if marker in starts:
             raise ValueError(f"marker {marker} occurs more than once in one channel")
         starts[marker] = i
@@ -84,11 +91,11 @@ def detect_markers(samples, rate, threshold):
 def marker_range(text):
     try:
         start, end = (int(value) for value in text.split(":"))
-        if 0 <= start <= end < CODE_COUNT**2:
+        if 0 <= start <= end < MARKER_COUNT:
             return range(start, end + 1)
     except ValueError:
         pass
-    raise argparse.ArgumentTypeError(f"expected an inclusive START:END range within 0–{CODE_COUNT**2 - 1}")
+    raise argparse.ArgumentTypeError(f"expected an inclusive START:END range within 0–{MARKER_COUNT - 1}")
 
 
 def read_stereo(path):
@@ -104,9 +111,11 @@ def read_stereo(path):
         return samples, rate
 
 
-def compare(path, ranges, threshold):
+def compare(path, ranges, threshold, p95_limit_ms):
     if not 1 <= threshold <= 32_767:
         raise ValueError("threshold must be between 1 and 32767")
+    if p95_limit_ms is not None and (not math.isfinite(p95_limit_ms) or p95_limit_ms <= 0):
+        raise ValueError("P95 limit must be finite and positive")
     expected = [marker for interval in ranges for marker in interval]
     if expected != sorted(set(expected)):
         raise ValueError("expected marker ranges must be disjoint and in playback order")
@@ -129,14 +138,21 @@ def compare(path, ranges, threshold):
 
     worst = max(expected, key=lambda marker: abs(skew_ms(marker)))
     skew = abs(skew_ms(worst))
-    print(f"paired_markers={len(expected)} max_abs_skew_ms={skew:.3f} worst_marker={worst}")
+    signed = [skew_ms(marker) for marker in expected]
+    absolute = sorted(map(abs, signed))
+    p95 = absolute[math.ceil(0.95 * len(absolute)) - 1]
+    print(
+        f"paired_markers={len(expected)} max_abs_skew_ms={skew:.3f} worst_marker={worst} "
+        f"p95_abs_skew_ms={p95:.3f} median_signed_skew_ms={statistics.median(signed):.3f}"
+    )
     for interval in ranges:
         first = interval.start
         print(
             f"marker={first} left_at_seconds={left[first] / rate:.6f} "
             f"right_at_seconds={right[first] / rate:.6f} signed_skew_ms={skew_ms(first):.3f}"
         )
-    return 0 if skew < SKEW_LIMIT_MS else 1
+    passed = skew < SKEW_LIMIT_MS if p95_limit_ms is None else p95 < p95_limit_ms
+    return 0 if passed else 1
 
 
 def main():
@@ -149,12 +165,13 @@ def main():
     check.add_argument("path", type=Path)
     check.add_argument("--expect", type=marker_range, action="append", required=True, metavar="START:END")
     check.add_argument("--threshold", type=int, default=1800, help="absolute sample amplitude for marker onset")
+    check.add_argument("--p95-limit-ms", type=float, help="apply a strict P95 limit to the absolute skew")
     args = parser.parse_args()
     try:
         if args.command == "make-fixture":
             make_fixture(args.path, args.seconds)
             return 0
-        return compare(args.path, args.expect, args.threshold)
+        return compare(args.path, args.expect, args.threshold, args.p95_limit_ms)
     except (OSError, ValueError, EOFError, wave.Error) as error:
         print(f"m1_audio: {error}", file=sys.stderr)
         return 2

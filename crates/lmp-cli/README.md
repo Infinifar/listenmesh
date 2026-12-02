@@ -2,10 +2,12 @@
 
 Part of the [ListenMesh Protocol (LMP)](https://github.com/Infinifar/listenmesh) workspace.
 
-The LAN demo prints the room playhead and can play a local WAV on the default
-audio device. It supports 16-bit mono or stereo PCM from 8 to 192 kHz and
-preloads files up to 256 MiB. The host publishes a SHA-256 fingerprint in the
-track reference. Each audio client checks its copy and keeps the audio local.
+The LAN demo prints the room playhead and plays a local file on the default
+audio device. Use `--audio` with a 16-bit PCM WAV, FLAC or MP3 file with one or
+two channels between 8 and 192 kHz. `--wav` is an alias. The source file may use
+up to 256 MiB and the decoded PCM may use up to 512 MiB. The host publishes a
+SHA-256 fingerprint in the track reference. Each audio client checks its copy
+and keeps the audio local.
 
 Build with `cargo build --locked -p lmp-cli`. On Linux, install the ALSA
 development headers (`libasound2-dev` on Debian and Ubuntu). Start the room on
@@ -23,7 +25,7 @@ seconds of audio for this example.
 
 ```sh
 ./target/debug/lmp join "$SERVER_IP:4433" demo listenmesh.test ./listenmesh.der \
-  --wav ./sample.wav --track sample --pause-after 8 --resume-after 11 \
+  --audio ./sample.wav --track sample --pause-after 8 --resume-after 11 \
   --seek-after 15 30000 --seconds 24
 ```
 
@@ -32,14 +34,19 @@ copy of the file.
 
 ```sh
 ./target/debug/lmp join "$SERVER_IP:4433" demo listenmesh.test ./listenmesh.der \
-  --wav ./sample.wav --seconds 20
+  --audio ./sample.wav --seconds 20
 ```
 
 The audio client reports buffer readiness when its preloaded file covers the seek
 target. While playing, `rendered_ms` and `expected_ms` refer to the same estimated
-device presentation time. Omit `--wav` for a playhead-only client with simulated
+device presentation time. Omit `--audio` for a playhead-only client with simulated
 seek readiness. Use `127.0.0.1` and separate terminals for a local test. For IPv6,
 enclose the address in brackets in the socket argument.
+
+For calibrated playback, pass `--output-offset-ms` with the signed, measured
+residual delay on each client. To export drift histograms, add
+`--metrics-addr 127.0.0.1:9000` to `serve`. The [media clock guide](../../docs/media-clock.md#7-desync-canary-and-acceptance)
+describes the metrics and the 30-minute test.
 
 ## Measure two machines on a LAN
 
@@ -54,7 +61,7 @@ python3 tools/m1_audio.py make-fixture marker.wav
 
 Start a single stereo recorder before the host joins. Wire the host and guest
 analog outputs to the left and right recorder inputs. Use the demo commands above
-with `target/release/lmp` and `--wav marker.wav`. On the host, use these times for
+with `target/release/lmp` and `--audio marker.wav`. On the host, use these times for
 the pause, resume, forward seek and stop.
 
 ```text

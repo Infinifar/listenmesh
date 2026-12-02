@@ -66,16 +66,16 @@ pub async fn serve(
     };
     let mut workers = JoinSet::new();
     loop {
-        let seek_wait = driver
+        let timer_wait = driver
             .room
-            .next_seek_check()
+            .next_tick_at()
             .map(|deadline| Duration::from_nanos(deadline.0.saturating_sub(driver.clock.now_ns())));
-        if seek_wait == Some(Duration::ZERO) {
+        if timer_wait == Some(Duration::ZERO) {
             driver.tick()?;
             continue;
         }
         tokio::select! {
-            () = wait_for_seek(seek_wait) => driver.tick()?,
+            () = wait_for_timer(timer_wait) => driver.tick()?,
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
                     break;
@@ -260,7 +260,7 @@ impl Driver {
     }
 }
 
-async fn wait_for_seek(delay: Option<Duration>) {
+async fn wait_for_timer(delay: Option<Duration>) {
     match delay {
         Some(delay) => sleep(delay).await,
         None => pending().await,

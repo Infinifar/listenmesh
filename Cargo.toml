@@ -49,6 +49,11 @@ ring = "0.17"
 rubato = { version = "5.1", default-features = false }
 triple_buffer = "9.0.1"
 
+# Media decoding and diagnostics (M2).
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["flac", "mp3", "id3v2"] }
+
 # Dev-only.
 proptest = "1.12"
 approx = "0.5"

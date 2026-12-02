@@ -90,6 +90,11 @@ Issues: [#2](https://github.com/Infinifar/listenmesh/issues/2),
 
 ## M2 — Media clock
 
+The demo plays local FLAC and MP3 files alongside PCM WAV, applies device latency
+offsets and exports canary-based drift histograms.
+The [measurement procedure](media-clock.md#7-desync-canary-and-acceptance)
+covers the recorder, marker fixture and P95 calculation.
+
 Acceptance criteria:
 
 - Refine the cpal media clock with output-latency compensation

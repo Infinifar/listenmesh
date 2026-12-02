@@ -633,8 +633,16 @@ The server SHOULD periodically (RECOMMENDED: every 30 s per room) ask a random m
 for a drift report (via an `x.lmp.canary` extension in v0), and SHOULD aggregate all
 `ReportDrift` values into a histogram metric of `local_pos_ms − expected_pos_ms`.
 Reports are diagnostic: they MUST NOT change the timeline, and implausible values MUST
-be discarded (§10). Implementation:
-[#11](https://github.com/Infinifar/listenmesh/issues/11).
+be discarded (§10).
+
+The reference server chooses an established client that advertised `x.lmp.canary`
+in `Hello`, while the active timeline is playing. The extension payload is one
+four-byte little-endian sequence number. The client echoes it as `ReportDrift.seq`
+using a recent device-clock sample from that timeline. The reference server
+accepts one reply from the selected member within three seconds. It checks the
+active timeline, the plausible position window and the error magnitude before
+recording the sample. See [the measurements](media-clock.md#7-desync-canary-and-acceptance)
+and [#11](https://github.com/Infinifar/listenmesh/issues/11).
 
 ---
 

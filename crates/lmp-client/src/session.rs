@@ -6,9 +6,10 @@ use std::fmt;
 use lmp_core::clock::{Estimate, SampleError};
 use lmp_core::codec::{CodecError, decode};
 use lmp_core::message::{
-    Caps, ClientEnvelope, ClientId, ClientMessage, ClockRequest, Envelope, Extension, Hello,
-    HostMode, PROTOCOL_VERSION, PlaybackState, ProbeTransport, Profile, RESYNC_REQUEST_EXTENSION,
-    RoomId, ServerEnvelope, ServerMessage, SetReady, Snapshot, Timeline, VersionRange,
+    Caps, ClientEnvelope, ClientId, ClientMessage, ClockRequest, DRIFT_CANARY_EXTENSION, Envelope,
+    Extension, Hello, HostMode, PROTOCOL_VERSION, PlaybackState, ProbeTransport, Profile,
+    RESYNC_REQUEST_EXTENSION, ReportDrift, RoomId, ServerEnvelope, ServerMessage, SetReady,
+    Snapshot, Timeline, VersionRange,
 };
 use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_core::timeline::position_at;
@@ -67,6 +68,27 @@ pub struct GroupSeek {
     rev: Rev,
 }
 
+/// A request for one device-clock measurement on the active timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriftCanary {
+    seq: u32,
+    epoch: Epoch,
+    timeline_rev: Rev,
+}
+
+/// Rendered and expected positions evaluated at the same device presentation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriftMeasurement {
+    /// Source position represented by the output frame.
+    pub rendered: PosMs,
+    /// Position predicted by the room timeline at presentation.
+    pub expected: PosMs,
+    /// Estimated presentation time in the session's local monotonic clock.
+    pub playback_at_ns: u64,
+    /// Revision of the timeline used to produce the sample.
+    pub timeline_rev: Rev,
+}
+
 /// Maintains the accepted state, clock mapping and playhead for one room.
 ///
 /// Send Hello at connection start and provide complete received envelopes and
@@ -81,6 +103,9 @@ pub struct Session {
     playback: Option<PlaybackTimeline>,
     probes: ProbeScheduler,
     resync: ResyncState,
+    drift_canaries: bool,
+    pending_canary: Option<DriftCanary>,
+    last_drift_reply_at: Option<u64>,
 }
 
 impl Session {
@@ -96,12 +121,26 @@ impl Session {
             playback: None,
             probes: ProbeScheduler::new(),
             resync: ResyncState::Current,
+            drift_canaries: false,
+            pending_canary: None,
+            last_drift_reply_at: None,
         }
+    }
+
+    /// Advertises support for canary replies from a device-clock media pipeline.
+    #[must_use]
+    pub fn with_drift_canary(mut self) -> Self {
+        self.drift_canaries = true;
+        self
     }
 
     /// Builds the first envelope for a control-only, single-host connection.
     #[must_use]
     pub fn hello(&self) -> ClientEnvelope {
+        let mut extensions = vec![RESYNC_REQUEST_EXTENSION.into()];
+        if self.drift_canaries {
+            extensions.push(DRIFT_CANARY_EXTENSION.into());
+        }
         self.envelope(ClientMessage::Hello(Hello {
             client_id: self.client_id,
             caps: Caps {
@@ -111,7 +150,7 @@ impl Session {
                 },
                 profiles: vec![Profile::ControlOnly],
                 host_modes: vec![HostMode::SingleHost],
-                extensions: vec![RESYNC_REQUEST_EXTENSION.into()],
+                extensions,
             },
             clock_req: ClockRequest {
                 transport: ProbeTransport::Datagram,
@@ -126,6 +165,8 @@ impl Session {
         self.playback = None;
         self.probes.reset();
         self.resync = ResyncState::Current;
+        self.pending_canary = None;
+        self.last_drift_reply_at = None;
     }
 
     /// Returns the last accepted room state, including any announced timeline.
@@ -236,8 +277,63 @@ impl Session {
                 }
                 Ok(())
             }
-            ServerMessage::Extension(_) | ServerMessage::ServerRestarting(_) => Ok(()),
+            ServerMessage::Extension(extension) => {
+                if self.drift_canaries
+                    && self.resync == ResyncState::Current
+                    && self.version() == Some((epoch, rev))
+                    && let Some(seq) = extension.drift_canary_seq()
+                    && let Some(point) = self
+                        .playback_schedule()
+                        .and_then(|schedule| schedule.at(local_now_ns))
+                    && point.state == PlaybackState::Playing
+                {
+                    self.pending_canary = Some(DriftCanary {
+                        seq,
+                        epoch,
+                        timeline_rev: point.timeline.rev,
+                    });
+                }
+                Ok(())
+            }
+            ServerMessage::ServerRestarting(_) => Ok(()),
         }
+    }
+
+    /// Takes the latest canary addressed to this device, if one was received.
+    pub fn take_drift_canary(&mut self) -> Option<DriftCanary> {
+        self.pending_canary.take()
+    }
+
+    /// Builds a reply from a recent measurement on the requested playing timeline.
+    ///
+    /// Reports are limited to one per ten seconds. A timeline change or a
+    /// required resync invalidates measurements taken under the old state.
+    pub fn drift_canary_reply(
+        &mut self,
+        request: DriftCanary,
+        measurement: DriftMeasurement,
+        local_now_ns: u64,
+    ) -> Option<ClientEnvelope> {
+        let (epoch, _) = self.version()?;
+        let point = self.playback_schedule()?.at(local_now_ns)?;
+        if self.resync != ResyncState::Current
+            || epoch != request.epoch
+            || point.state != PlaybackState::Playing
+            || point.timeline.rev != request.timeline_rev
+            || measurement.timeline_rev != request.timeline_rev
+            || measurement.playback_at_ns.abs_diff(local_now_ns) > 1_000_000_000
+            || self
+                .last_drift_reply_at
+                .is_some_and(|last| local_now_ns.saturating_sub(last) < 10_000_000_000)
+        {
+            return None;
+        }
+        self.last_drift_reply_at = Some(local_now_ns);
+        Some(self.envelope(ClientMessage::ReportDrift(ReportDrift {
+            seq: request.seq,
+            local_pos_ms: measurement.rendered,
+            expected_pos_ms: measurement.expected,
+        })))
     }
 
     /// Produces the next due clock probe, after Welcome.

@@ -7,5 +7,6 @@
 //! through bounded queues.
 #![forbid(unsafe_code)]
 
+pub mod drift;
 pub mod quic;
 pub mod room;

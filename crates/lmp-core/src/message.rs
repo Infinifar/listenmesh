@@ -34,6 +34,9 @@ pub const PROTOCOL_VERSION: u16 = 0;
 /// Optional empty-payload request for a fresh room snapshot (§6.1).
 pub const RESYNC_REQUEST_EXTENSION: &str = "x.lmp.resync";
 
+/// Opt-in server request for one device-clock drift report (§7.3).
+pub const DRIFT_CANARY_EXTENSION: &str = "x.lmp.canary";
+
 /// Every LMP message is wrapped in an envelope.
 ///
 /// `epoch` and `rev` are the sender's view of the session (ADR-0004). A
@@ -469,6 +472,24 @@ pub struct Extension {
 impl Extension {
     /// Maximum length of an extension name in bytes.
     pub const MAX_NAME_LEN: usize = 128;
+
+    /// Requests a drift report with the given sequence, encoded as four little-endian bytes.
+    #[must_use]
+    pub fn drift_canary(seq: u32) -> Self {
+        Self {
+            name: DRIFT_CANARY_EXTENSION.into(),
+            payload: seq.to_le_bytes().to_vec(),
+        }
+    }
+
+    /// Returns the sequence of a well-formed drift canary request.
+    #[must_use]
+    pub fn drift_canary_seq(&self) -> Option<u32> {
+        if self.name != DRIFT_CANARY_EXTENSION {
+            return None;
+        }
+        Some(u32::from_le_bytes(self.payload.as_slice().try_into().ok()?))
+    }
 
     /// Validates an extension name: `x.<vendor>(.<segment>)+`, where every
     /// label is non-empty and made of ASCII lowercase letters, digits, `-` or

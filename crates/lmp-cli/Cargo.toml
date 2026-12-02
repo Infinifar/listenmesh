@@ -22,10 +22,12 @@ lmp-client.workspace = true
 lmp-core.workspace = true
 lmp-quic.workspace = true
 lmp-server.workspace = true
+metrics-exporter-prometheus.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 rubato.workspace = true
+symphonia.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "signal"] }
 triple_buffer.workspace = true
 

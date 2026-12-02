@@ -4,7 +4,7 @@ use std::error::Error;
 use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
-use lmp_client::session::Session;
+use lmp_client::session::{DriftMeasurement, Session};
 use lmp_core::codec::{decode, encode};
 use lmp_core::message::{
     ClientEnvelope, ClientId, ClientMessage, Content, Envelope, Intent, PlayAction, PlaybackState,
@@ -138,6 +138,68 @@ fn intent(action: PlayAction, at_ms: u64) -> ClientMessage {
         action,
         at_host_time: Some(HostTime(at_ms * MS)),
     })
+}
+
+#[test]
+fn canary_uses_the_opted_in_clients_active_media_timeline() -> TestResult {
+    let id = RoomId("canary".into());
+    let mut driver = Driver::new(id.clone());
+    let mut host = Peer::new(&id, 1, 123);
+    let mut guest = Peer::new(&id, 2, 6_000);
+    guest.session = guest.session.with_drift_canary();
+    driver.join(&mut host, 1_000)?;
+    driver.join(&mut guest, 1_100)?;
+    driver.sync_clock(&mut guest, 1_200)?;
+    driver.send_body(&host, suggest("room.wav"), 1_500)?;
+    driver.send_body(&host, intent(PlayAction::Play, 2_000), 1_600)?;
+    driver.drain(&mut host, 1_700)?;
+    driver.drain(&mut guest, 1_700)?;
+    driver.tick(2_000)?;
+    driver.tick(31_999)?;
+    assert!(driver.room.pop_for(guest.id).is_none());
+    driver.tick(32_000)?;
+    assert!(driver.room.pop_for(host.id).is_none());
+    let challenge = driver.receive(&mut guest, 32_007)?;
+    let ServerMessage::Extension(extension) = challenge.body else {
+        return Err("expected a canary request".into());
+    };
+    let request = guest.session.take_drift_canary().ok_or("missing canary")?;
+    let local = guest.local_at(32_008);
+    let sample = DriftMeasurement {
+        rendered: PosMs(30_002),
+        expected: PosMs(30_008),
+        playback_at_ns: local,
+        timeline_rev: challenge.rev,
+    };
+    let stale = DriftMeasurement {
+        playback_at_ns: local - 1_001 * MS,
+        ..sample
+    };
+    assert!(
+        guest
+            .session
+            .drift_canary_reply(request, stale, local)
+            .is_none()
+    );
+    let reply = guest
+        .session
+        .drift_canary_reply(request, sample, local)
+        .ok_or("missing reply")?;
+    assert!(matches!(reply.body, ClientMessage::ReportDrift(report)
+        if Some(report.seq) == extension.drift_canary_seq()
+            && report.local_pos_ms == sample.rendered
+            && report.expected_pos_ms == sample.expected));
+    assert!(
+        guest
+            .session
+            .drift_canary_reply(request, sample, local)
+            .is_none()
+    );
+    let previous = driver.room.snapshot();
+    driver.send(guest.id, &reply, 32_015)?;
+    assert_eq!(driver.room.snapshot(), previous);
+    assert!(driver.room.pop_for(guest.id).is_none());
+    Ok(())
 }
 
 #[test]

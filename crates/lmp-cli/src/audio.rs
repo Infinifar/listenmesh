@@ -1,23 +1,21 @@
 //! Local PCM playback for the control-only LAN demo.
 
-use std::fs::File;
-use std::io::{Cursor, Read as _};
-use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 use audioadapter_buffers::direct::InterleavedSlice;
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use lmp_client::quic::QuicSession;
+use lmp_client::session::DriftMeasurement;
 use lmp_client::timeline::{PlaybackPoint, PlaybackSchedule};
 use lmp_core::clock::MonotonicClock;
 use lmp_core::drift::{Correction, DriftController, DriftThresholds};
 use lmp_core::message::{Content, Fingerprint, PlaybackState, SetReady};
 use lmp_core::time::{PosMs, Rate, Rev};
-use ring::digest::{SHA256, digest};
 use rubato::{
     Adjustable as _, Async, FixedAsync, Resampler as _, SincInterpolationParameters,
     SincInterpolationType, WindowFunction,
@@ -25,81 +23,23 @@ use rubato::{
 use triple_buffer::{Input, Output, triple_buffer};
 
 use crate::AppResult;
+use crate::media::Pcm;
 
-const MAX_WAV_BYTES: u64 = 256 * 1024 * 1024;
 const BLOCK_FRAMES: usize = 256;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const DRIFT_INTERVAL_NS: u64 = 100_000_000;
 
-pub(super) struct Wav {
-    samples: Vec<i16>,
-    channels: usize,
-    rate: u32,
-    frames: u32,
-    fingerprint: Fingerprint,
-}
-
-impl Wav {
-    pub(super) fn load(path: &Path) -> AppResult<Self> {
-        let file = File::open(path)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_WAV_BYTES + 1).read_to_end(&mut bytes)?;
-        if u64::try_from(bytes.len())? > MAX_WAV_BYTES {
-            return Err("WAV exceeds the 256 MiB preload limit".into());
-        }
-        let mut wav = hound::WavReader::new(Cursor::new(&bytes))?;
-        let spec = wav.spec();
-        if !matches!(spec.channels, 1 | 2)
-            || spec.bits_per_sample != 16
-            || spec.sample_format != hound::SampleFormat::Int
-            || !(8_000..=192_000).contains(&spec.sample_rate)
-        {
-            return Err("expected 16-bit mono or stereo PCM WAV at 8–192 kHz".into());
-        }
-        let frames = wav.duration();
-        if frames == 0 || u64::from(wav.len()) * 2 > u64::try_from(bytes.len())? {
-            return Err("WAV has an empty or truncated sample chunk".into());
-        }
-        Ok(Self {
-            samples: wav.samples().collect::<Result<_, _>>()?,
-            channels: usize::from(spec.channels),
-            rate: spec.sample_rate,
-            frames,
-            fingerprint: Fingerprint {
-                algorithm: "sha256".into(),
-                value: digest(&SHA256, &bytes).as_ref().to_vec(),
-            },
-        })
-    }
-
-    fn duration(&self) -> PosMs {
-        PosMs(u64::from(self.frames) * 1000 / u64::from(self.rate))
-    }
-
-    fn frame_at(&self, position: PosMs) -> u32 {
-        let frame = position.0.saturating_mul(u64::from(self.rate)) / 1000;
-        u32::try_from(frame).unwrap_or(u32::MAX).min(self.frames)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Measurement {
-    pub(super) rendered: PosMs,
-    pub(super) expected: PosMs,
-    pub(super) playback_at_ns: u64,
-}
-
 pub(super) struct Audio {
     _stream: Stream,
     schedule: Input<Option<PlaybackSchedule>>,
-    measurements: Output<Option<Measurement>>,
+    measurements: Output<Option<DriftMeasurement>>,
     failed: Arc<AtomicBool>,
     fingerprint: Fingerprint,
     duration: PosMs,
 }
 
 impl Audio {
-    pub(super) fn open(wav: Wav, clock: MonotonicClock) -> AppResult<Self> {
+    pub(super) fn open(pcm: Pcm, clock: MonotonicClock, output_offset_ms: i32) -> AppResult<Self> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or("no default audio output device")?;
@@ -112,11 +52,12 @@ impl Audio {
         let (schedule, updates) = triple_buffer(&None);
         let (reports, measurements) = triple_buffer(&None);
         let failed = Arc::new(AtomicBool::new(false));
-        let fingerprint = wav.fingerprint.clone();
-        let duration = wav.duration();
-        let renderer = Renderer::new(wav, config.sample_rate)?;
+        let fingerprint = pcm.fingerprint.clone();
+        let duration = pcm.duration();
+        let renderer = Renderer::new(pcm, config.sample_rate)?;
         let callback = Callback {
             clock,
+            output_offset_ns: i64::from(output_offset_ms) * 1_000_000,
             updates,
             reports,
             failed: Arc::clone(&failed),
@@ -178,15 +119,16 @@ impl Audio {
         }
     }
 
-    pub(super) fn measurement(&mut self) -> Option<Measurement> {
+    pub(super) fn measurement(&mut self) -> Option<DriftMeasurement> {
         *self.measurements.read()
     }
 }
 
 struct Callback {
     clock: MonotonicClock,
+    output_offset_ns: i64,
     updates: Output<Option<PlaybackSchedule>>,
-    reports: Input<Option<Measurement>>,
+    reports: Input<Option<DriftMeasurement>>,
     failed: Arc<AtomicBool>,
     renderer: Renderer,
 }
@@ -206,8 +148,7 @@ impl Callback {
                 let latency = timestamp
                     .playback
                     .saturating_duration_since(timestamp.callback);
-                let playback_at =
-                    now.saturating_add(u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX));
+                let playback_at = presentation_time(now, latency, self.output_offset_ns);
                 let output = self
                     .renderer
                     .render(out, channels, playback_at, *self.updates.read());
@@ -229,8 +170,14 @@ impl Callback {
     }
 }
 
+fn presentation_time(now: u64, reported_delay: Duration, offset_ns: i64) -> u64 {
+    let delay = u64::try_from(reported_delay.as_nanos()).unwrap_or(u64::MAX);
+    // Presentation cannot precede the callback supplying the frame.
+    now.saturating_add(delay.saturating_add_signed(offset_ns))
+}
+
 struct Renderer {
-    wav: Wav,
+    pcm: Pcm,
     output_rate: u32,
     active: Option<Rev>,
     drift: DriftController,
@@ -248,9 +195,9 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn new(wav: Wav, output_rate: u32) -> AppResult<Self> {
+    fn new(pcm: Pcm, output_rate: u32) -> AppResult<Self> {
         let resampler = Async::new_sinc(
-            f64::from(output_rate) / f64::from(wav.rate),
+            f64::from(output_rate) / f64::from(pcm.rate),
             1.006,
             &SincInterpolationParameters {
                 sinc_len: 64,
@@ -260,13 +207,13 @@ impl Renderer {
                 window: WindowFunction::BlackmanHarris2,
             },
             BLOCK_FRAMES,
-            wav.channels,
+            pcm.channels,
             FixedAsync::Output,
         )?;
-        let input = vec![0.0; resampler.input_frames_max() * wav.channels];
-        let output = vec![0.0; resampler.output_frames_max() * wav.channels];
+        let input = vec![0.0; resampler.input_frames_max() * pcm.channels];
+        let output = vec![0.0; resampler.output_frames_max() * pcm.channels];
         Ok(Self {
-            wav,
+            pcm,
             output_rate,
             active: None,
             drift: DriftController::new(DriftThresholds::AUDIO),
@@ -285,7 +232,7 @@ impl Renderer {
     }
 
     fn restart(&mut self, at: PosMs) {
-        let frame = self.wav.frame_at(at);
+        let frame = self.pcm.frame_at(at);
         self.resampler.reset();
         self.next_input_frame = frame as usize;
         self.output_offset = BLOCK_FRAMES;
@@ -301,7 +248,7 @@ impl Renderer {
         channels: usize,
         playback_at: u64,
         schedule: Option<PlaybackSchedule>,
-    ) -> Result<Option<Measurement>, ()> {
+    ) -> Result<Option<DriftMeasurement>, ()> {
         out.fill(T::EQUILIBRIUM);
         let Some(schedule) = schedule else {
             self.active = None;
@@ -337,7 +284,7 @@ impl Renderer {
         channels: usize,
         playback_at_ns: u64,
         point: Option<PlaybackPoint>,
-    ) -> Result<Option<Measurement>, ()> {
+    ) -> Result<Option<DriftMeasurement>, ()> {
         let Some(point) = point.filter(|point| point.state == PlaybackState::Playing) else {
             self.active = None;
             return Ok(None);
@@ -351,7 +298,7 @@ impl Renderer {
             self.drift = DriftController::new(DriftThresholds::AUDIO);
             self.next_drift_at = playback_at_ns.saturating_add(DRIFT_INTERVAL_NS);
         }
-        if self.source_frame >= f64::from(self.wav.frames) {
+        if self.source_frame >= f64::from(self.pcm.frames) {
             return Ok(None);
         }
         if playback_at_ns >= self.next_drift_at {
@@ -370,10 +317,11 @@ impl Renderer {
                 }
             }
         }
-        let measurement = Measurement {
+        let measurement = DriftMeasurement {
             rendered: self.rendered_position(),
             expected: point.position,
             playback_at_ns,
+            timeline_rev: point.timeline.rev,
         };
         self.write_audio(out, channels)?;
         Ok(Some(measurement))
@@ -381,8 +329,8 @@ impl Renderer {
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn rendered_position(&self) -> PosMs {
-        // The cursor is nonnegative and derives from the bounded WAV frame count.
-        PosMs((self.source_frame * 1000.0 / f64::from(self.wav.rate)) as u64)
+        // The cursor is nonnegative and derives from the bounded PCM frame count.
+        PosMs((self.source_frame * 1000.0 / f64::from(self.pcm.rate)) as u64)
     }
 
     fn write_audio<T: SizedSample + FromSample<f32>>(
@@ -391,15 +339,15 @@ impl Renderer {
         channels: usize,
     ) -> Result<(), ()> {
         for frame in out.chunks_exact_mut(channels) {
-            if self.source_frame >= f64::from(self.wav.frames) {
+            if self.source_frame >= f64::from(self.pcm.frames) {
                 break;
             }
             while self.output_offset == BLOCK_FRAMES {
                 self.refill()?;
             }
-            let offset = self.output_offset * self.wav.channels;
+            let offset = self.output_offset * self.pcm.channels;
             let left = self.output[offset];
-            let right = self.output[offset + self.wav.channels - 1];
+            let right = self.output[offset + self.pcm.channels - 1];
             if let [mono] = frame {
                 *mono = T::from_sample(((left + right) * 0.5).clamp(-1.0, 1.0));
             } else {
@@ -422,27 +370,25 @@ impl Renderer {
             .set_resample_ratio_relative(self.speed.recip(), true)
             .map_err(|_| ())?;
         let frames = self.resampler.input_frames_next();
-        let first = self.next_input_frame * self.wav.channels;
+        let first = self.next_input_frame * self.pcm.channels;
         let last = first
-            .saturating_add(frames * self.wav.channels)
-            .min(self.wav.samples.len());
-        let samples = &self.wav.samples[first..last];
-        for (out, sample) in self.input.iter_mut().zip(samples) {
-            *out = f32::from(*sample) / 32768.0;
-        }
-        self.input[samples.len()..frames * self.wav.channels].fill(0.0);
-        self.next_input_frame = last / self.wav.channels;
+            .saturating_add(frames * self.pcm.channels)
+            .min(self.pcm.samples.len());
+        let samples = &self.pcm.samples[first..last];
+        self.input[..samples.len()].copy_from_slice(samples);
+        self.input[samples.len()..frames * self.pcm.channels].fill(0.0);
+        self.next_input_frame = last / self.pcm.channels;
         let input =
-            InterleavedSlice::new(&self.input, self.wav.channels, frames).map_err(|_| ())?;
+            InterleavedSlice::new(&self.input, self.pcm.channels, frames).map_err(|_| ())?;
         let mut output =
-            InterleavedSlice::new_mut(&mut self.output, self.wav.channels, BLOCK_FRAMES)
+            InterleavedSlice::new_mut(&mut self.output, self.pcm.channels, BLOCK_FRAMES)
                 .map_err(|_| ())?;
         self.resampler
             .process_into_buffer(&input, &mut output, None)
             .map_err(|_| ())?;
         self.output_offset = self.discard_frames.min(BLOCK_FRAMES);
         self.discard_frames -= self.output_offset;
-        self.source_step = (from_speed + self.speed) * 0.5 * f64::from(self.wav.rate)
+        self.source_step = (from_speed + self.speed) * 0.5 * f64::from(self.pcm.rate)
             / f64::from(self.output_rate);
         Ok(())
     }
@@ -454,10 +400,20 @@ mod tests {
     use lmp_core::message::Timeline;
     use lmp_core::time::HostTime;
 
-    fn fixture() -> Wav {
-        let mut samples = vec![-8192; 22_050];
-        samples.resize(44_100, 8192);
-        Wav {
+    #[test]
+    fn calibrated_presentation_time_uses_the_device_prediction_and_signed_offset() {
+        let callback = 100_000_000;
+        let delay = Duration::from_millis(30);
+        assert_eq!(presentation_time(callback, delay, 11_000_000), 141_000_000);
+        assert_eq!(presentation_time(callback, delay, -11_000_000), 119_000_000);
+        assert_eq!(presentation_time(callback, delay, -33_000_000), callback);
+        assert_eq!(presentation_time(u64::MAX, delay, 11_000_000), u64::MAX);
+    }
+
+    fn fixture() -> Pcm {
+        let mut samples = vec![-0.25; 22_050];
+        samples.resize(44_100, 0.25);
+        Pcm {
             samples,
             channels: 1,
             rate: 44_100,
@@ -536,6 +492,40 @@ mod tests {
             .map_err(|()| "hard seek resampling failed")?;
         assert_eq!(result.map(|sample| sample.rendered), Some(PosMs(750)));
         assert!(out[100..].iter().all(|value| *value > 0.2));
+        Ok(())
+    }
+
+    #[test]
+    fn resampling_reverses_full_slew_gradually_with_continuous_output() -> AppResult {
+        let mut renderer = Renderer::new(fixture(), 48_000)?;
+        let mut out = [0.0_f32; BLOCK_FRAMES];
+        renderer.restart(PosMs(600));
+        renderer.target_speed = 0.995;
+        for _ in 0..10 {
+            renderer
+                .write_audio(&mut out, 1)
+                .map_err(|()| "initial slew failed")?;
+        }
+        assert!((renderer.speed - 0.995).abs() < f64::EPSILON);
+
+        renderer.target_speed = 1.005;
+        let nominal_source_frames = 256.0 * 44_100.0 / 48_000.0;
+        for block in 0..21 {
+            let before = renderer.source_frame;
+            renderer
+                .write_audio(&mut out, 1)
+                .map_err(|()| "slew reversal failed")?;
+            let delta = renderer.source_frame - before;
+            assert!(
+                (nominal_source_frames * 0.995 - 1e-6..=nominal_source_frames * 1.005 + 1e-6)
+                    .contains(&delta)
+            );
+            assert!(out.iter().all(|value| (0.24..0.26).contains(value)));
+            if block < 18 {
+                assert!(renderer.speed < 1.005);
+            }
+        }
+        assert!((renderer.speed - 1.005).abs() < f64::EPSILON);
         Ok(())
     }
 }

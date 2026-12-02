@@ -1,10 +1,9 @@
 # Media clock and drift correction
 
 Companion to [`protocol.md` §7](protocol.md#7-media-alignment-algorithms). Status:
-**M1 implementation and M2 design**. The M1 demo uses callback frame progress,
-device-reported timing and rate correction with a local PCM WAV file. M2 adds
-latency calibration and validates the media clock and resampling at the tighter
-sync target. See the [roadmap](roadmap.md)
+**M2 implementation in progress**. The demo uses callback frame progress,
+device-reported timing, per-client latency correction and bounded rate changes.
+The 30-minute two-machine acceptance test is pending. See the [roadmap](roadmap.md)
 and issues [#3](https://github.com/Infinifar/listenmesh/issues/3) and
 [#10](https://github.com/Infinifar/listenmesh/issues/10).
 
@@ -26,22 +25,28 @@ the sample domain.
 
 ## 2. Measuring the rendered position
 
-The M1 audio callback tracks the source frame represented by the first output
+The audio callback tracks the source frame represented by the first output
 frame and uses CPAL's predicted playback timestamp for that frame. It projects
 the room timeline to that same instant, including a pending transition if it is
 due within the buffer.
 
 ```
 callback_local = monotonic_now()               // MonotonicClock, ADR-0005
-playback_at    = callback_local + (cpal.playback_time − cpal.callback_time)
+reported_delay = cpal.playback_time − cpal.callback_time
+playback_at    = callback_local + max(0, reported_delay + measured_offset)
 rendered_ms    = source position represented by the first output frame
 expected_ms    = position_at(timeline, room(playback_at))
 ```
 
-The M1 callback applies drift correction locally and publishes the three values
+The callback applies drift correction locally and publishes the three values
 through a nonblocking single-writer buffer for reporting. Callback progress
-follows the output stream, so the estimate captures device clock drift. M2 uses
-loopback measurements to calibrate the timestamp for the hardware output path.
+follows the output stream, so the estimate captures device clock drift. Set a
+measured residual with `--output-offset-ms` on the client. A positive residual
+means the output path presents sound later than CPAL predicts. For relative
+calibration, measure both outputs on one recorder with a common test fixture,
+keep the reference client's offset fixed, and add the median signed guest-minus-
+reference marker skew to the guest's offset. Repeat the capture to confirm the
+correction for that output path.
 
 ## 3. Correcting with asynchronous resampling
 
@@ -103,3 +108,35 @@ Targets from `protocol.md` §8; contributions are design estimates, not measurem
 | Output latency uncertainty | ≤ 5 ms (requires per-device calibration for Bluetooth) |
 | Drift controller steady-state band | ≤ 5 ms |
 | **Total (P95)** | **< 15 ms** |
+
+## 7. Desync canary and acceptance
+
+Pass `--metrics-addr 127.0.0.1:9000` to the demo server and scrape `/metrics`.
+Canaries sample one randomly selected audio client per room every 30 seconds of
+stable playback. `listenmesh_drift_ms` reports signed errors and
+`listenmesh_abs_drift_ms` reports absolute errors. Both histograms use `room`
+and `profile` labels. Only a plausible response to the active request adds a
+sample. The reported expected position must match the room's active position
+over the request window, with one second of allowance for device timestamps on
+either side. The absolute error must be at most 1,000 ms.
+
+Use `histogram_quantile(0.95, sum by (le, room) (increase(listenmesh_abs_drift_ms_bucket[30m])))`
+for each room's estimated P95. Drop `room` from the grouping for a node-wide
+query. With integer millisecond samples, the `le="14"` bucket divided by the
+sample count gives the share strictly below 15 ms. Report the sample count
+alongside the estimate. These samples measure device-to-timeline error. The
+acoustic capture measures the inter-device result.
+
+Generate a longer marker fixture and run the [LAN recording procedure](../crates/lmp-cli/README.md#measure-two-machines-on-a-lan)
+with continuous playback. Begin the steady-state measurement after both clients
+have joined and converged. The following example covers 1,800 shared one-second
+markers. Start the guest early enough to render marker 20 and run the host past
+marker 1819.
+
+```sh
+python3 tools/m1_audio.py make-fixture marker-30m.wav --seconds 1840
+python3 tools/m1_audio.py compare capture.wav --expect 20:1819 --p95-limit-ms 15
+```
+
+Check both the diagnostic histogram and acoustic P95, and listen to the outputs
+for artifacts during slew. Record the output paths and applied calibration values.

@@ -51,15 +51,22 @@ Runtime and transport choices are recorded in
 
 The media path is recorded in [ADR-0008](adr/0008-local-wav-playback.md).
 
+## Local decoding and media-clock diagnostics (M2)
+
+| Crate | Version | Role |
+|---|---|---|
+| [metrics](https://docs.rs/metrics/0.24.6/metrics/) | 0.24 | Room-level signed and absolute drift histograms. |
+| [metrics-exporter-prometheus](https://docs.rs/metrics-exporter-prometheus/0.18.3/metrics_exporter_prometheus/) | 0.18 | Optional HTTP scrape endpoint for the demo server. |
+| [symphonia](https://docs.rs/symphonia/0.6.1/symphonia/) | 0.6 | Local FLAC and MP3 decoding into interleaved PCM. |
+
 ## Planned (later milestones; not yet dependencies)
 
 | Crate | Version at study | Milestone | Role |
 |---|---|---|---|
 | [iroh](https://crates.io/crates/iroh) | 1.4.1 (2026-10) | M1+ | QUIC with hole punching, relays and content addressing — the foundation for P2P rooms without building a STUN/TURN ecosystem. |
 | [rkyv](https://crates.io/crates/rkyv) | — | later | Zero-copy decoding on hot paths (relay profile) if profiling justifies it; postcard stays the canonical encoding. |
-| [symphonia](https://crates.io/crates/symphonia) | — | M2 | Pure-Rust decoding for additional demo formats. |
 | [opus](https://crates.io/crates/opus) | — | M2+ | Encoded chunks for the `control+relay` profile. |
-| [metrics](https://crates.io/crates/metrics) + [tracing](https://crates.io/crates/tracing) | — | M1+ | Observability: drift histograms (desync canary), structured logs. |
+| [tracing](https://crates.io/crates/tracing) | — | M3+ | Structured logs for operations such as reconnect and authority changes. |
 | [uniffi](https://crates.io/crates/uniffi) | — | M4 | Swift/Kotlin bindings for `lmp-core`. |
 | embedded KV store (redb-style) | — | M4 | Write-behind room persistence; selection via ADR (#13). |
 

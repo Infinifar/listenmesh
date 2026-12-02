@@ -8,13 +8,15 @@ use std::time::Duration;
 use lmp_core::clock::MonotonicClock;
 use lmp_core::codec::{CodecError, MAX_MESSAGE_SIZE, encode, encode_shared};
 use lmp_core::message::{
-    ClientEnvelope, ClientId, ClientMessage, Content, Envelope, Hello, HostMode, Intent, Member,
-    PROTOCOL_VERSION, PlayAction, PlaybackState, Probe, ProbeReply, Profile, QueueChanged,
-    QueueEntry, RESYNC_REQUEST_EXTENSION, Resync, RoomId, ServerMessage, SetReady, Snapshot,
-    Timeline, Welcome,
+    ClientEnvelope, ClientId, ClientMessage, Content, DRIFT_CANARY_EXTENSION, Envelope, Hello,
+    HostMode, Intent, Member, PROTOCOL_VERSION, PlayAction, PlaybackState, Probe, ProbeReply,
+    Profile, QueueChanged, QueueEntry, RESYNC_REQUEST_EXTENSION, Resync, RoomId, ServerMessage,
+    SetReady, Snapshot, Timeline, Welcome,
 };
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 use lmp_core::timeline::position_at;
+
+use crate::drift::DriftCanary;
 
 const MAX_QUEUE_ENTRIES: usize = 128;
 const BEST_EFFORT_LEAD_NS: u64 = 50_000_000;
@@ -106,6 +108,7 @@ struct Connection {
     welcome_pending: bool,
     probe_interval_ns: Option<u64>,
     last_probe_at: Option<HostTime>,
+    drift_canary: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -136,6 +139,7 @@ pub struct Room {
     active: Timeline,
     pending: Option<Timeline>,
     seek: Option<SeekPhase>,
+    drift: DriftCanary,
 }
 
 impl Room {
@@ -147,6 +151,7 @@ impl Room {
         let (sender, inbox) = mpsc::sync_channel(config.inbox_capacity);
         let queue_frame_budget = queue_frame_budget(&id, config.max_members);
         let room = Self {
+            drift: DriftCanary::new(&id),
             id,
             config,
             inbox,
@@ -240,7 +245,16 @@ impl Room {
         self.pending.unwrap_or(self.active)
     }
 
-    pub(crate) fn next_seek_check(&self) -> Option<HostTime> {
+    pub(crate) fn next_tick_at(&self) -> Option<HostTime> {
+        self.pending
+            .map(|timeline| timeline.base_host_time)
+            .into_iter()
+            .chain(self.next_seek_check())
+            .chain(self.drift.next_at())
+            .min()
+    }
+
+    fn next_seek_check(&self) -> Option<HostTime> {
         let Some(SeekPhase::Buffering { deadline, .. }) = self.seek else {
             return None;
         };
@@ -256,6 +270,11 @@ impl Room {
     }
 
     fn advance_time(&mut self, now: HostTime) -> Result<(), RoomError> {
+        self.advance_playback(now)?;
+        self.poll_drift_canary(now)
+    }
+
+    fn advance_playback(&mut self, now: HostTime) -> Result<(), RoomError> {
         if let Some(timeline) = self
             .pending
             .take_if(|timeline| timeline.base_host_time <= now)
@@ -283,6 +302,35 @@ impl Room {
         self.schedule(resume, now);
         self.seek = self.pending.map(|_| SeekPhase::Resuming);
         self.publish(Some(frame))
+    }
+
+    fn poll_drift_canary(&mut self, now: HostTime) -> Result<(), RoomError> {
+        let playing =
+            !self.active.rate.is_stopped() && self.pending.is_none() && self.seek.is_none();
+        if !self.drift.poll(playing && !self.members.is_empty(), now) {
+            return Ok(());
+        }
+        let mut peers = self.members.iter().filter(|(_, member)| {
+            member.drift_canary
+                && !member.welcome_pending
+                && member.outbox.len() < self.config.outbox_capacity
+        });
+        let count = peers.clone().count();
+        if count == 0 {
+            return Ok(());
+        }
+        let Ok(random) = getrandom::u32() else {
+            return Ok(());
+        };
+        let Some((&client, _)) = peers.nth(random as usize % count) else {
+            return Ok(());
+        };
+        let request = self.drift.request(client, self.active.rev, now);
+        let frame = self.frame_at(self.rev, ServerMessage::Extension(request))?;
+        if let Some(member) = self.members.get_mut(&client) {
+            member.outbox.push_back(frame);
+        }
+        Ok(())
     }
 
     fn message(
@@ -317,6 +365,12 @@ impl Room {
             ClientMessage::SetReady(ready) => self.set_ready(from, ready, envelope.rev, now),
             ClientMessage::Suggest(suggestion) => self.suggest(from, suggestion.track),
             ClientMessage::Intent(intent) => self.intent(from, intent, now),
+            ClientMessage::ReportDrift(report)
+                if (self.active.rev..=self.rev).contains(&envelope.rev) =>
+            {
+                self.drift.receive(from, &self.active, now, report);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -357,6 +411,11 @@ impl Room {
                 welcome_pending: true,
                 probe_interval_ns: (hz > 0).then(|| NANOS_PER_SECOND.div_ceil(u64::from(hz))),
                 last_probe_at: None,
+                drift_canary: hello
+                    .caps
+                    .extensions
+                    .iter()
+                    .any(|name| name == DRIFT_CANARY_EXTENSION),
             },
         );
         self.rev = rev;
@@ -368,7 +427,8 @@ impl Room {
             return Ok(());
         }
         let rev = self.next_rev()?;
-        if self.host == Some(client_id) {
+        let host_left = self.host == Some(client_id);
+        if host_left {
             let epoch = self
                 .epoch
                 .0
@@ -378,6 +438,7 @@ impl Room {
             self.epoch = Epoch(epoch);
         }
         self.members.remove(&client_id);
+        self.drift.member_left(client_id, host_left);
         self.rev = rev;
         self.publish(None)
     }
