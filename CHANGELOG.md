@@ -31,6 +31,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   fixed-point rate scaling and saturation.
 - `lmp-client`: adaptive clock probing and local activation of scheduled
   timelines, exercised together in a two-client play and pause simulation.
+- `lmp-core`: playback drift controller with bounded rate correction,
+  consecutive-strike seek decisions and an explicit post-seek settling gate.
 
 ### Fixed
 

@@ -55,9 +55,8 @@ clock drift. Latency uncertainty still affects the estimated position.
 Seeking corrects position but produces an audible discontinuity. Small, continuous
 errors are instead corrected by playing slightly faster or slower: resample the decoded
 stream by ratio `r = 1 + ρ`, |ρ| ≤ 0.5 % (5 000 ppm), using a high-quality asynchronous
-resampler (rubato). At 0.5 %, pitch deviates by ~8.6 cents — below typical
-just-noticeable differences for music when applied smoothly — and a 12 ms error is
-removed in 2.4 s.
+resampler (rubato). At a constant 0.5 % correction, the playhead gains or loses 5 ms
+per second. Proportional correction tapers as the error shrinks.
 
 Requirements:
 
@@ -76,16 +75,21 @@ Requirements:
 
 - Strikes reset on any in-band measurement. An isolated middle-band outlier
   (e.g. a delayed callback) does not trigger a seek.
-- A hard seek targets `expected_pos + seek_latency_estimate` and is followed by a
-  settling period during which strikes are not counted.
-- During group suspension (`protocol.md` §6.5) the controller does not seek; the group
-  transition owns positioning.
+- A hard seek returns the expected position at the measurement time. The media
+  pipeline can use the timeline to project that position to the estimated seek
+  completion time. It calls `finish_seek` after the seek has settled or is cancelled.
+  Until then the controller issues no corrections and counts no strikes.
+- The controller clears strikes and suspends local corrections while the room is
+  paused or in group suspension (`protocol.md` §6.5).
 - Audio thresholds are tighter because humans detect inter-device audio offsets
   (echo/flanging between nearby speakers) at a few tens of ms, while lip-sync tolerance
   for video is wider.
 
-The planned controller is a pure state machine fed with error measurements. It
-can be tested with simulated playback progress before wiring it to audio output.
+The [reference controller](../crates/lmp-core/src/drift.rs) takes the rendered and
+expected positions measured at the same instant. Its proportional rate change
+reaches ±5,000 millionths at the slew threshold. The 12/220 ms audio and 40/300 ms
+video thresholds are defaults. The media pipeline applies the rate changes and
+seeks that the controller recommends.
 
 ## 5. Control-only vs relay profile
 

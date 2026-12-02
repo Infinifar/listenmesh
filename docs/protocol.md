@@ -582,7 +582,11 @@ Default thresholds (profile-dependent; implementations MAY tune them):
 | Video | 40 ms | 300 ms |
 
 Strikes reset on any in-band measurement. A single outlier MUST NOT cause a seek in
-the middle band. See [`media-clock.md`](media-clock.md) §4. Implementation:
+the middle band. During group suspension, clients MUST leave seeking to the group
+transition (§6.5). While a local correction seek is settling, the reference
+controller suppresses further corrections until the media pipeline reports a
+settled position or cancels the seek. See [`media-clock.md`](media-clock.md) §4.
+Implementation:
 [#3](https://github.com/Infinifar/listenmesh/issues/3).
 
 ### 7.2 Media clock

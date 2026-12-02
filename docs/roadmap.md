@@ -41,6 +41,7 @@ The reference client has a probe scheduler and a local timeline scheduler.
 A deterministic test feeds both clients clock replies and scheduled play and
 pause updates, then checks that each transition is within 1 ms of its target
 and that the two clients transition within 1 ms of each other in simulated time.
+The core drift controller also passes a simulated playback correction test.
 
 Acceptance criteria:
 
