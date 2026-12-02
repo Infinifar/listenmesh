@@ -158,6 +158,13 @@ two rooms are dirty, verify recovery, and move one room to a new owner. The
 CLI rereads the routing table on reconnect. See
 [ADR-0012](adr/0012-native-room-shards.md) for coordinated offline rebalancing.
 
+The [browser demo](../web/README.md) joins the same persistent room over
+WebTransport or WebSocket. Chromium loopback tests cover fallback with only
+TCP reachable, WebSocket reconnect after link loss, and restart notice plus
+close 1012 on both transports. Two WebSocket browser processes have passed
+the 50 ms skew threshold in a shared PipeWire capture. The same-region
+test with two machines and a shared analog recorder remains pending.
+
 Acceptance criteria:
 
 - Room sharding with consistent hashing; write-behind persistence with bounded

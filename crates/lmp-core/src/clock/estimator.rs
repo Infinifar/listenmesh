@@ -3,10 +3,11 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::message::ProbeReply;
+use crate::message::{ProbeReply, ProbeTransport};
 use crate::time::HostTime;
 
 const MAX_CLOCK_SLOPE: f64 = 500.0e-6;
+const STREAM_RTT_PENALTY_NS: u64 = 4_000_000;
 
 /// One NTP-style four-timestamp exchange, reduced to the quantities the
 /// estimator needs.
@@ -180,10 +181,38 @@ impl Estimate {
 #[derive(Clone, Debug)]
 pub struct ClockEstimator {
     config: EstimatorConfig,
-    window: VecDeque<ClockSample>,
-    scratch: Vec<ClockSample>,
+    window: VecDeque<Observation>,
+    scratch: Vec<Observation>,
     estimate: Option<Estimate>,
     skew_limited: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Observation {
+    sample: ClockSample,
+    transport: ProbeTransport,
+}
+
+impl Observation {
+    fn rank(self) -> (u64, u64) {
+        let penalty = match self.transport {
+            ProbeTransport::Datagram => 0,
+            ProbeTransport::Stream => STREAM_RTT_PENALTY_NS,
+        };
+        (
+            self.sample.rtt_ns.saturating_add(penalty),
+            self.sample.local_mid,
+        )
+    }
+
+    fn weight(self) -> f64 {
+        match self.transport {
+            ProbeTransport::Datagram => 1.0,
+            ProbeTransport::Stream => {
+                0.25 / (1.0 + self.sample.rtt_ns as f64 / STREAM_RTT_PENALTY_NS as f64)
+            }
+        }
+    }
 }
 
 impl ClockEstimator {
@@ -217,8 +246,20 @@ impl ClockEstimator {
     /// above [`EstimatorConfig::max_rtt_ns`]. Rejected samples leave the
     /// estimator unchanged.
     pub fn add_reply(&mut self, reply: &ProbeReply, t3: u64) -> Result<Estimate, SampleError> {
+        self.add_reply_from(reply, t3, ProbeTransport::Datagram)
+    }
+
+    /// Adds a reply with its negotiated probe quality.
+    /// # Errors
+    /// Rejects invalid timestamps and delays above the configured limit.
+    pub fn add_reply_from(
+        &mut self,
+        reply: &ProbeReply,
+        t3: u64,
+        transport: ProbeTransport,
+    ) -> Result<Estimate, SampleError> {
         let sample = ClockSample::from_timestamps(reply.t0, reply.t1, reply.t2, t3)?;
-        self.add_sample(sample)
+        self.add_sample_from(sample, transport)
     }
 
     /// Adds a sample, evicting the oldest one if the window is full, and
@@ -228,6 +269,18 @@ impl ClockEstimator {
     ///
     /// Rejects round trips above [`EstimatorConfig::max_rtt_ns`].
     pub fn add_sample(&mut self, sample: ClockSample) -> Result<Estimate, SampleError> {
+        self.add_sample_from(sample, ProbeTransport::Datagram)
+    }
+
+    /// Adds a sample from the indicated channel. Stream samples carry less
+    /// weight in the regression and sort behind similarly timed datagrams.
+    /// # Errors
+    /// Rejects round trips above the configured limit without changing the fit.
+    pub fn add_sample_from(
+        &mut self,
+        sample: ClockSample,
+        transport: ProbeTransport,
+    ) -> Result<Estimate, SampleError> {
         if sample.rtt_ns > self.config.max_rtt_ns {
             return Err(SampleError::RttTooLarge {
                 rtt_ns: sample.rtt_ns,
@@ -237,7 +290,7 @@ impl ClockEstimator {
         if self.window.len() == self.config.capacity {
             self.window.pop_front();
         }
-        self.window.push_back(sample);
+        self.window.push_back(Observation { sample, transport });
         let (estimate, skew_limited) = self.recompute();
         self.estimate = Some(estimate);
         self.skew_limited = skew_limited;
@@ -285,9 +338,8 @@ impl ClockEstimator {
     fn recompute(&mut self) -> (Estimate, bool) {
         self.scratch.clear();
         self.scratch.extend(self.window.iter().copied());
-        // Deterministic order: by RTT, ties broken by time.
         self.scratch
-            .sort_unstable_by_key(|s| (s.rtt_ns, s.local_mid));
+            .sort_unstable_by_key(|observation| observation.rank());
         let k = self.kept(self.scratch.len());
         let kept = &self.scratch[..k];
         fit(kept, &self.config)
@@ -295,13 +347,14 @@ impl ClockEstimator {
 }
 
 /// Least-squares fit of `offset = a + b·(t − t_ref)` over `kept` (non-empty).
-fn fit(kept: &[ClockSample], config: &EstimatorConfig) -> (Estimate, bool) {
+fn fit(kept: &[Observation], config: &EstimatorConfig) -> (Estimate, bool) {
     let n = kept.len();
     let mut min_t = u64::MAX;
     let mut max_t = 0u64;
     let mut sum_t: u128 = 0;
     let mut min_rtt = u64::MAX;
-    for s in kept {
+    for observation in kept {
+        let s = observation.sample;
         min_t = min_t.min(s.local_mid);
         max_t = max_t.max(s.local_mid);
         sum_t += u128::from(s.local_mid);
@@ -310,22 +363,26 @@ fn fit(kept: &[ClockSample], config: &EstimatorConfig) -> (Estimate, bool) {
     // Centering on the (integer) mean keeps the regression well conditioned
     // even though raw timestamps are ~1e13 ns.
     let reference_local = u64::try_from(sum_t / n.max(1) as u128).unwrap_or(u64::MAX);
-    let nf = n as f64;
-
+    let mut total_weight = 0.0;
     let (mut mean_x, mut mean_y) = (0.0f64, 0.0f64);
-    for s in kept {
-        mean_x += diff_f64(s.local_mid, reference_local);
-        mean_y += s.offset_ns as f64;
+    for observation in kept {
+        let s = observation.sample;
+        let weight = observation.weight();
+        total_weight += weight;
+        mean_x += weight * diff_f64(s.local_mid, reference_local);
+        mean_y += weight * s.offset_ns as f64;
     }
-    mean_x /= nf;
-    mean_y /= nf;
+    mean_x /= total_weight;
+    mean_y /= total_weight;
 
     let (mut sxx, mut sxy) = (0.0f64, 0.0f64);
-    for s in kept {
+    for observation in kept {
+        let s = observation.sample;
+        let weight = observation.weight();
         let dx = diff_f64(s.local_mid, reference_local) - mean_x;
         let dy = s.offset_ns as f64 - mean_y;
-        sxx += dx * dx;
-        sxy += dx * dy;
+        sxx += weight * dx * dx;
+        sxy += weight * dx * dy;
     }
 
     let span = max_t.saturating_sub(min_t);
@@ -336,10 +393,11 @@ fn fit(kept: &[ClockSample], config: &EstimatorConfig) -> (Estimate, bool) {
     let offset_ns = mean_y - slope * mean_x;
 
     let mut sse = 0.0f64;
-    for s in kept {
+    for observation in kept {
+        let s = observation.sample;
         let pred = offset_ns + slope * diff_f64(s.local_mid, reference_local);
         let r = s.offset_ns as f64 - pred;
-        sse += r * r;
+        sse += observation.weight() * r * r;
     }
 
     let estimate = Estimate {
@@ -349,7 +407,7 @@ fn fit(kept: &[ClockSample], config: &EstimatorConfig) -> (Estimate, bool) {
         skew_estimated,
         samples_used: n,
         min_rtt_ns: min_rtt,
-        residual_rms_ns: (sse / nf).sqrt(),
+        residual_rms_ns: (sse / total_weight).sqrt(),
     };
     (estimate, observed_slope.abs() > MAX_CLOCK_SLOPE)
 }

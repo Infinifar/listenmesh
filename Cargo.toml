@@ -42,6 +42,12 @@ rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
 getrandom = { version = "0.4.3", features = ["std"] }
 subtle = "2.6"
 
+# Browser transport bindings (ADR-0013).
+web-transport-quinn = { version = "0.11.12", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
 # Planned-restart checkpoints (ADR-0010).
 fs4 = "1.1"
 rustix = "1.1"

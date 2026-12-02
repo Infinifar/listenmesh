@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::Duration;
 
-use lmp_core::clock::MonotonicClock;
 use lmp_core::codec::{CodecError, MAX_MESSAGE_SIZE, encode, encode_shared};
 use lmp_core::message::{
     ClientEnvelope, ClientId, ClientMessage, Content, DRIFT_CANARY_EXTENSION, Envelope,
@@ -29,6 +28,31 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const MAX_PROBE_HZ: u8 = 10;
 const HOST_SILENCE_NS: u64 = 30 * NANOS_PER_SECOND;
 const HOST_RECLAIM_NS: u64 = 10 * 60 * NANOS_PER_SECOND;
+
+pub(crate) struct ProbeResponse {
+    epoch: Epoch,
+    rev: Rev,
+    probe: Probe,
+    received_at: HostTime,
+    byte_limit: usize,
+}
+
+impl ProbeResponse {
+    pub(crate) fn encode(self, sent_at: HostTime) -> Result<Option<Vec<u8>>, CodecError> {
+        let reply = Envelope::new(
+            self.epoch,
+            self.rev,
+            ServerMessage::ProbeReply(ProbeReply {
+                seq: self.probe.seq,
+                t0: self.probe.t0,
+                t1: self.received_at,
+                t2: sent_at,
+            }),
+        );
+        let frame = encode(&reply)?;
+        Ok((frame.len() <= self.byte_limit).then_some(frame))
+    }
+}
 
 /// Limits for the room mailbox, output queues and membership.
 #[derive(Clone, Copy, Debug)]
@@ -1075,7 +1099,8 @@ impl Room {
         }
         let request = Envelope::new(self.epoch, rev, ClientMessage::Probe(probe));
         let request_len = encode(&request)?.len();
-        if let Some(frame) = self.build_probe_reply(from, probe, request_len + 16, now, || now)?
+        if let Some(reply) = self.prepare_probe(from, probe, request_len + 16, now)
+            && let Some(frame) = reply.encode(now)?
             && let Some(connection) = self.members.get_mut(&from)
         {
             connection.outbox.push_back(Arc::from(frame));
@@ -1083,59 +1108,48 @@ impl Room {
         Ok(())
     }
 
-    pub(crate) fn datagram_probe_reply(
+    pub(crate) fn receive_probe(
         &mut self,
         from: ClientId,
         envelope: ClientEnvelope,
         request_len: usize,
         received_at: HostTime,
-        clock: &MonotonicClock,
-    ) -> Result<Option<Vec<u8>>, RoomError> {
+    ) -> Option<ProbeResponse> {
         self.observe_host_activity(from, &envelope, received_at);
         let ClientMessage::Probe(probe) = envelope.body else {
-            return Ok(None);
+            return None;
         };
         if envelope.ver != PROTOCOL_VERSION || envelope.epoch != self.epoch {
-            return Ok(None);
+            return None;
         }
-        self.build_probe_reply(from, probe, request_len, received_at, || {
-            HostTime(clock.now_ns())
-        })
+        self.prepare_probe(from, probe, request_len, received_at)
     }
 
-    fn build_probe_reply(
+    fn prepare_probe(
         &mut self,
         from: ClientId,
         probe: Probe,
-        reply_budget: usize,
+        byte_limit: usize,
         received_at: HostTime,
-        send_time: impl FnOnce() -> HostTime,
-    ) -> Result<Option<Vec<u8>>, RoomError> {
-        let connection = self.members.get_mut(&from).ok_or(RoomError::NotJoined)?;
-        let Some(interval) = connection.probe_interval_ns else {
-            return Ok(None);
-        };
+    ) -> Option<ProbeResponse> {
+        let connection = self.members.get_mut(&from)?;
+        let interval = connection.probe_interval_ns?;
         if !connection.online
             || connection.welcome_pending
             || connection
                 .last_probe_at
                 .is_some_and(|last| received_at.0.saturating_sub(last.0) < interval)
         {
-            return Ok(None);
+            return None;
         }
         connection.last_probe_at = Some(received_at);
-        let reply = Envelope::new(
-            self.epoch,
-            self.rev,
-            ServerMessage::ProbeReply(ProbeReply {
-                seq: probe.seq,
-                t0: probe.t0,
-                t1: received_at,
-                t2: send_time(),
-            }),
-        );
-        let frame = encode(&reply)?;
-        Ok((frame.len() <= reply_budget).then_some(frame))
+        Some(ProbeResponse {
+            epoch: self.epoch,
+            rev: self.rev,
+            probe,
+            received_at,
+            byte_limit,
+        })
     }
 
     fn next_rev(&self) -> Result<Rev, RoomError> {
@@ -1686,7 +1700,6 @@ mod tests {
         let (_, mut room) = Room::new(RoomId("probe-budget".into()), RoomConfig::default());
         admit(&mut room, HOST, None, HostTime(0))?;
         let now = HostTime(2 * NANOS_PER_SECOND);
-        let clock = MonotonicClock::starting_at(now.0);
         let envelope = Envelope::new(
             Epoch(0),
             room.rev,
@@ -1694,17 +1707,27 @@ mod tests {
         );
         let compact_len = encode(&envelope)?.len();
         let padded_len = lmp_quic::PROBE_DATAGRAM_SIZE;
+        let Some(too_small) = room.receive_probe(HOST, envelope.clone(), compact_len, now) else {
+            panic!("first probe should be admitted");
+        };
+        assert!(too_small.encode(now)?.is_none());
         assert!(
-            room.datagram_probe_reply(HOST, envelope.clone(), compact_len, now, &clock)?
-                .is_none()
-        );
-        assert!(
-            room.datagram_probe_reply(HOST, envelope.clone(), padded_len, now, &clock)?
+            room.receive_probe(HOST, envelope.clone(), padded_len, now)
                 .is_none()
         );
         let next = HostTime(now.0 + NANOS_PER_SECOND);
-        let reply = room.datagram_probe_reply(HOST, envelope, padded_len, next, &clock)?;
-        assert!(reply.is_some_and(|bytes| bytes.len() <= padded_len));
+        let Some(reply) = room.receive_probe(HOST, envelope, padded_len, next) else {
+            panic!("probe should be admitted after the interval");
+        };
+        let sent_at = HostTime(next.0 + 400_000);
+        let Some(encoded) = reply.encode(sent_at)? else {
+            panic!("reply should fit within padded request");
+        };
+        assert!(encoded.len() <= padded_len);
+        assert!(matches!(
+            lmp_core::codec::decode::<ServerMessage>(&encoded)?.body,
+            ServerMessage::ProbeReply(ProbeReply { t1, t2, .. }) if (t1, t2) == (next, sent_at)
+        ));
         Ok(())
     }
 

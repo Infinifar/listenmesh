@@ -28,19 +28,23 @@ use tokio::time::{sleep, timeout};
 use crate::limits::{
     AdmissionLimits, Budget, CONTROL_TRAFFIC, PROBE_TRAFFIC, SOURCE_ADMISSION, SOURCE_RESUME,
 };
-use crate::room::{Admission, Room, RoomConfig, RoomError, RoomInput};
+use crate::room::{Admission, ProbeResponse, Room, RoomConfig, RoomError, RoomInput};
 use crate::storage::{RoomStore, StorageError, WriteBehindConfig};
 
 mod durability;
+mod link;
 mod node;
+pub mod web;
 
 use durability::Durability;
+use link::Link;
 pub use node::{NodeConfig, serve_node};
 
 const MAX_PENDING_HANDSHAKES: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const RESTART_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const EMPTY_ROOM_IDLE_NS: u64 = 2_000_000_000;
 const PROBE_YIELD_INTERVAL: u8 = 32;
 
@@ -69,6 +73,9 @@ pub enum QuicServerError {
     /// A shard's room actor stopped unexpectedly.
     #[error("room actor failed: {0}")]
     RoomTask(#[source] tokio::task::JoinError),
+    /// Creating or accepting a browser listener failed.
+    #[error("browser listener failed: {0}")]
+    WebIo(#[source] io::Error),
 }
 
 /// Serves one room on an already configured LMP QUIC endpoint.
@@ -165,6 +172,7 @@ fn actor_config(config: RoomConfig) -> RoomConfig {
 
 enum RoomIngress {
     Socket(Endpoint),
+    Browser(Box<web::Listener>),
     Routed {
         first: Option<Box<Handshake>>,
         recv: mpsc::Receiver<Handshake>,
@@ -174,16 +182,22 @@ enum RoomIngress {
 enum JoiningPeer {
     Incoming(Incoming),
     Routed(Handshake),
+    Browser(web::Incoming),
 }
 
 impl RoomIngress {
-    async fn accept(&mut self) -> Option<JoiningPeer> {
+    async fn accept(&mut self) -> Result<Option<JoiningPeer>, QuicServerError> {
         match self {
-            Self::Socket(endpoint) => endpoint.accept().await.map(JoiningPeer::Incoming),
-            Self::Routed { first, recv } => match first.take() {
+            Self::Socket(endpoint) => Ok(endpoint.accept().await.map(JoiningPeer::Incoming)),
+            Self::Browser(listener) => listener
+                .accept()
+                .await
+                .map(|peer| peer.map(JoiningPeer::Browser))
+                .map_err(QuicServerError::WebIo),
+            Self::Routed { first, recv } => Ok(match first.take() {
                 Some(peer) => Some(JoiningPeer::Routed(*peer)),
                 None => recv.recv().await.map(JoiningPeer::Routed),
-            },
+            }),
         }
     }
 }
@@ -244,7 +258,7 @@ async fn serve_room(
                 driver.advance(&mut events, None, HostTime(driver.clock.now_ns())).await?;
             }
             incoming = ingress.accept() => {
-                let Some(incoming) = incoming else {
+                let Some(incoming) = incoming? else {
                     break false;
                 };
                 if workers.len() < max_tasks {
@@ -257,6 +271,7 @@ async fn serve_room(
                         JoiningPeer::Routed(peer) => peer.connection.close(
                             VarInt::from_u32(ADMISSION_RATE_LIMITED_CLOSE_CODE), b"room is busy",
                         ),
+                        JoiningPeer::Browser(peer) => peer.refuse(),
                     }
                 }
             }
@@ -288,15 +303,25 @@ async fn serve_room(
         let code = VarInt::from_u32(RESTART_CLOSE_CODE);
         match &ingress {
             RoomIngress::Socket(endpoint) => endpoint.close(code, b"service restart"),
-            RoomIngress::Routed { .. } => {
+            RoomIngress::Routed { .. } | RoomIngress::Browser(_) => {
                 for peer in driver.members.values() {
-                    peer.connection.close(code, b"service restart");
+                    peer.connection
+                        .close(RESTART_CLOSE_CODE, b"service restart");
                 }
             }
+        }
+        // WSS application closes are written by the connection worker.
+        if matches!(ingress, RoomIngress::Browser(_)) {
+            let _ = timeout(RESTART_CLOSE_TIMEOUT, async {
+                while workers.join_next().await.is_some() {}
+            })
+            .await;
         }
         workers.shutdown().await;
         if let RoomIngress::Socket(endpoint) = ingress {
             endpoint.wait_idle().await;
+        } else if let RoomIngress::Browser(listener) = ingress {
+            listener.finish().await;
         }
     } else {
         workers.shutdown().await;
@@ -311,7 +336,7 @@ enum Event {
         task: Id,
         client_id: ClientId,
         source: IpAddr,
-        connection: Connection,
+        connection: Link,
         envelope: ClientEnvelope,
         admission: Option<Admission>,
         accepted: oneshot::Sender<Result<Budget, RoomError>>,
@@ -330,14 +355,20 @@ enum Event {
     },
     NextFrame {
         task: Id,
-        destination: oneshot::Sender<Arc<[u8]>>,
+        destination: oneshot::Sender<Outbound>,
     },
+}
+
+enum Outbound {
+    Control(Arc<[u8]>),
+    Probe(ProbeResponse),
 }
 
 struct Peer {
     client_id: ClientId,
-    connection: Connection,
-    writer: Option<oneshot::Sender<Arc<[u8]>>>,
+    connection: Link,
+    writer: Option<oneshot::Sender<Outbound>>,
+    stream_probe: Option<ProbeResponse>,
     restart: Option<oneshot::Sender<RestartFrames>>,
 }
 
@@ -366,7 +397,7 @@ impl Driver {
         // Apply observed departures before taking the snapshot. No queued
         // client intent is processed once the shutdown signal has won.
         let leaving_host = self.members.iter().find_map(|(&task, peer)| {
-            (self.room.is_host(peer.client_id) && explicitly_left(&peer.connection)).then_some(task)
+            (self.room.is_host(peer.client_id) && peer.connection.explicitly_left()).then_some(task)
         });
         if let Some(task) = leaving_host {
             self.disconnect(task, now).await?;
@@ -374,7 +405,7 @@ impl Driver {
         let departed: Vec<_> = self
             .members
             .iter()
-            .filter_map(|(&task, peer)| peer.connection.close_reason().is_some().then_some(task))
+            .filter_map(|(&task, peer)| peer.connection.ended().then_some(task))
             .collect();
         for task in departed {
             self.disconnect(task, now).await?;
@@ -463,7 +494,7 @@ impl Driver {
                 continue;
             }
             let explicit_host = self.members.iter().find_map(|(&task, peer)| {
-                (self.room.is_host(peer.client_id) && explicitly_left(&peer.connection))
+                (self.room.is_host(peer.client_id) && peer.connection.explicitly_left())
                     .then_some(task)
             });
             if let Some(task) = explicit_host {
@@ -487,10 +518,10 @@ impl Driver {
 
     fn sample_deputies(&mut self) {
         for peer in self.members.values() {
-            if peer.connection.close_reason().is_some() {
+            if peer.connection.ended() {
                 self.room.mark_offline(peer.client_id);
-            } else {
-                self.room.update_rtt(peer.client_id, peer.connection.rtt());
+            } else if let Some(rtt) = peer.connection.rtt() {
+                self.room.update_rtt(peer.client_id, rtt);
             }
         }
     }
@@ -507,7 +538,7 @@ impl Driver {
                 accepted,
                 restart,
             } => {
-                if accepted.is_closed() || connection.close_reason().is_some() {
+                if accepted.is_closed() || connection.ended() {
                     return Ok(());
                 }
                 // The connection completed its QUIC handshake before Join,
@@ -541,10 +572,8 @@ impl Driver {
                 if let Some(prior) = prior
                     && let Some(old) = self.members.remove(&prior)
                 {
-                    old.connection.close(
-                        VarInt::from_u32(SUPERSEDED_CLOSE_CODE),
-                        b"room connection replaced",
-                    );
+                    old.connection
+                        .close(SUPERSEDED_CLOSE_CODE, b"room connection replaced");
                 }
                 self.members.insert(
                     task,
@@ -552,6 +581,7 @@ impl Driver {
                         client_id,
                         connection,
                         writer: None,
+                        stream_probe: None,
                         restart: Some(restart),
                     },
                 );
@@ -568,7 +598,7 @@ impl Driver {
                 let Some(peer) = self.members.get(&task) else {
                     return Ok(());
                 };
-                if peer.connection.close_reason().is_some() {
+                if peer.connection.ended() {
                     return self.disconnect(task, now).await;
                 }
                 if let Err(error) = self
@@ -577,11 +607,11 @@ impl Driver {
                 {
                     if matches!(error, RoomError::ControlRateLimited) {
                         peer.connection.close(
-                            VarInt::from_u32(CONTROL_RATE_LIMITED_CLOSE_CODE),
+                            CONTROL_RATE_LIMITED_CLOSE_CODE,
                             b"room control rate limited",
                         );
                     } else {
-                        close_protocol(&peer.connection);
+                        peer.connection.close(1, b"invalid LMP connection");
                     }
                     return self.disconnect(task, now).await;
                 }
@@ -593,16 +623,18 @@ impl Driver {
                 received_at,
                 request_len,
             } => {
-                if let Some(peer) = self.members.get(&task)
-                    && let Ok(Some(response)) = self.room.datagram_probe_reply(
-                        peer.client_id,
-                        envelope,
-                        request_len,
-                        received_at,
-                        &self.clock,
-                    )
+                if let Some(peer) = self.members.get_mut(&task)
+                    && let Some(response) =
+                        self.room
+                            .receive_probe(peer.client_id, envelope, request_len, received_at)
                 {
-                    let _ = peer.connection.send_datagram(response.into());
+                    if matches!(peer.connection, Link::Socket(_)) {
+                        // An old pending probe can be dropped behind reliable controls.
+                        peer.stream_probe = Some(response);
+                        Self::flush_peer(&mut self.room, peer);
+                    } else if let Ok(Some(frame)) = response.encode(HostTime(self.clock.now_ns())) {
+                        peer.connection.send_datagram(frame);
+                    }
                 }
             }
             Event::NextFrame { task, destination } => {
@@ -618,7 +650,7 @@ impl Driver {
 
     async fn disconnect(&mut self, task: Id, now: HostTime) -> Result<(), QuicServerError> {
         if let Some(peer) = self.members.remove(&task) {
-            let explicit = explicitly_left(&peer.connection);
+            let explicit = peer.connection.explicitly_left();
             if explicit && self.room.is_host(peer.client_id) {
                 self.sample_deputies();
             }
@@ -652,19 +684,16 @@ impl Driver {
         if writer.is_closed() {
             return;
         }
-        if let Some(frame) = room.pop_for(peer.client_id) {
+        let next = room
+            .pop_for(peer.client_id)
+            .map(Outbound::Control)
+            .or_else(|| peer.stream_probe.take().map(Outbound::Probe));
+        if let Some(frame) = next {
             let _ = writer.send(frame);
         } else {
             peer.writer = Some(writer);
         }
     }
-}
-
-fn explicitly_left(connection: &Connection) -> bool {
-    matches!(
-        connection.close_reason(),
-        Some(quinn::ConnectionError::ApplicationClosed(close)) if close.error_code.into_inner() == 0
-    )
 }
 
 async fn wait_for_timer(delay: Option<Duration>) {
@@ -687,6 +716,10 @@ async fn run_connection(
             .ok()
             .flatten(),
         JoiningPeer::Routed(peer) => Some(peer),
+        JoiningPeer::Browser(peer) => {
+            web::run_connection(peer, sender, clock, restarting).await;
+            return;
+        }
     };
     let Some(Handshake {
         connection,
@@ -701,47 +734,15 @@ async fn run_connection(
     else {
         return;
     };
-    let (accepted, result) = oneshot::channel();
-    let (restart, draining) = oneshot::channel();
-    if sender
-        .send(Event::Join {
-            task,
-            client_id,
-            source,
-            connection: connection.clone(),
-            envelope,
-            admission,
-            accepted,
-            restart,
-        })
-        .await
-        .is_err()
-    {
+    let hello = PeerHello {
+        link: Link::Native(connection.clone()),
+        client_id,
+        source,
+        envelope,
+        admission,
+    };
+    let Some((control_budget, draining)) = admit_peer(hello, &sender, task).await else {
         return;
-    }
-    // Once the admission request is queued, wait for the actor's decision.
-    // Cancelling this wait can abandon a replacement already installed by it.
-    let control_budget = match result.await {
-        Ok(Ok(budget)) => budget,
-        Ok(Err(RoomError::ResumeExpired)) => {
-            connection.close(
-                VarInt::from_u32(RESUME_EXPIRED_CLOSE_CODE),
-                b"room membership expired",
-            );
-            return;
-        }
-        Ok(Err(RoomError::AdmissionRateLimited)) => {
-            connection.close(
-                VarInt::from_u32(ADMISSION_RATE_LIMITED_CLOSE_CODE),
-                b"room admission rate limited",
-            );
-            return;
-        }
-        Ok(Err(_)) => {
-            close_protocol(&connection);
-            return;
-        }
-        Err(_) => return,
     };
     // The read and write futures are created once. A partly consumed frame
     // is abandoned only when the connection itself is being closed.
@@ -756,6 +757,49 @@ async fn run_connection(
     if connection.close_reason().is_none() && !restarting.load(Ordering::Acquire) {
         connection.close(VarInt::from_u32(0), b"room connection ended");
     }
+}
+
+struct PeerHello {
+    link: Link,
+    client_id: ClientId,
+    source: IpAddr,
+    envelope: ClientEnvelope,
+    admission: Option<Admission>,
+}
+
+async fn admit_peer(
+    hello: PeerHello,
+    sender: &mpsc::Sender<Event>,
+    task: Id,
+) -> Option<(Budget, oneshot::Receiver<RestartFrames>)> {
+    let (accepted, result) = oneshot::channel();
+    let (restart, draining) = oneshot::channel();
+    sender
+        .send(Event::Join {
+            task,
+            client_id: hello.client_id,
+            source: hello.source,
+            connection: hello.link.clone(),
+            envelope: hello.envelope,
+            admission: hello.admission,
+            accepted,
+            restart,
+        })
+        .await
+        .ok()?;
+    // Cancelling here could abandon an already installed replacement.
+    match result.await.ok()? {
+        Ok(budget) => return Some((budget, draining)),
+        Err(RoomError::ResumeExpired) => hello
+            .link
+            .close(RESUME_EXPIRED_CLOSE_CODE, b"room membership expired"),
+        Err(RoomError::AdmissionRateLimited) => hello.link.close(
+            ADMISSION_RATE_LIMITED_CLOSE_CODE,
+            b"room admission rate limited",
+        ),
+        Err(_) => hello.link.close(1, b"invalid LMP connection"),
+    }
+    None
 }
 
 struct Handshake {
@@ -965,7 +1009,7 @@ async fn write_control(
                 return;
             }
         };
-        let Some(frame) = frame else {
+        let Some(Outbound::Control(frame)) = frame else {
             return;
         };
         if !matches!(

@@ -15,6 +15,7 @@ publish = false
 
 [dependencies]
 fs4.workspace = true
+futures-util.workspace = true
 getrandom.workspace = true
 lmp-core.workspace = true
 lmp-quic.workspace = true
@@ -26,7 +27,10 @@ ring.workspace = true
 serde.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+web-transport-quinn.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["time"] }

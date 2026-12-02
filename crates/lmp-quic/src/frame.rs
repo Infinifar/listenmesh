@@ -1,5 +1,6 @@
 use lmp_core::codec::MAX_MESSAGE_SIZE;
 use quinn::{ReadExactError, RecvStream, SendStream, WriteError};
+use tokio::io::{self, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// An encoded control frame could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -42,13 +43,41 @@ pub async fn read_frame(stream: &mut RecvStream) -> Result<Option<Vec<u8>>, Fram
 
     let width = 1 << (prefix[0] >> 6);
     stream.read_exact(&mut prefix[1..width]).await?;
-    prefix[0] &= 0x3f;
-    let length = prefix[..width]
-        .iter()
-        .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte));
-    let mut payload = vec![0; checked_length(length)?];
+    let mut payload = vec![0; decode_length(&mut prefix[..width])?];
     stream.read_exact(&mut payload).await?;
     Ok(Some(payload))
+}
+
+/// Reads the same QUIC control framing over an asynchronous byte stream.
+/// # Errors
+/// Returns invalid data for out-of-bounds lengths and propagates stream errors.
+pub async fn read_stream_frame(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Option<Vec<u8>>> {
+    let mut prefix = [0; 8];
+    if stream.read(&mut prefix[..1]).await? == 0 {
+        return Ok(None);
+    }
+    let width = 1 << (prefix[0] >> 6);
+    stream.read_exact(&mut prefix[1..width]).await?;
+    let length = decode_length(&mut prefix[..width])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut payload = vec![0; length];
+    stream.read_exact(&mut payload).await?;
+    Ok(Some(payload))
+}
+
+/// Writes QUIC control framing over an asynchronous byte stream.
+/// # Errors
+/// Returns invalid data for out-of-bounds lengths and propagates stream errors.
+pub async fn write_stream_frame(
+    stream: &mut (impl AsyncWrite + Unpin),
+    payload: &[u8],
+) -> io::Result<()> {
+    let (prefix, width) = checked_prefix(payload.len())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    stream.write_all(&prefix[4 - width..]).await?;
+    stream.write_all(payload).await
 }
 
 /// Writes one LMP control frame with the shortest QUIC varint length prefix.
@@ -60,13 +89,25 @@ pub async fn read_frame(stream: &mut RecvStream) -> Result<Option<Vec<u8>>, Fram
 /// Rejects zero or oversized payloads. Also fails if the prefix or payload
 /// cannot be written completely.
 pub async fn write_frame(stream: &mut SendStream, payload: &[u8]) -> Result<(), FrameError> {
-    let length = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-    checked_length(length)?;
-    let capped_length = u32::try_from(length).map_err(|_| FrameError::TooLarge { length })?;
-    let (prefix, width) = encode_length(capped_length);
+    let (prefix, width) = checked_prefix(payload.len())?;
     stream.write_all(&prefix[4 - width..]).await?;
     stream.write_all(payload).await?;
     Ok(())
+}
+
+fn checked_prefix(bytes: usize) -> Result<([u8; 4], usize), FrameError> {
+    let length = u64::try_from(bytes).unwrap_or(u64::MAX);
+    checked_length(length)?;
+    let capped_length = u32::try_from(length).map_err(|_| FrameError::TooLarge { length })?;
+    Ok(encode_length(capped_length))
+}
+
+fn decode_length(prefix: &mut [u8]) -> Result<usize, FrameError> {
+    prefix[0] &= 0x3f;
+    let length = prefix
+        .iter()
+        .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte));
+    checked_length(length)
 }
 
 fn checked_length(length: u64) -> Result<usize, FrameError> {

@@ -54,6 +54,18 @@ Native sharding uses the existing `ring` SHA-256 implementation for stable
 placement and `fs4` for shared node leases and exclusive catalog updates.
 [ADR-0012](adr/0012-native-room-shards.md)
 
+## Browser transports (M4)
+
+| Crate | Version | Role |
+|---|---|---|
+| [web-transport-quinn](https://docs.rs/web-transport-quinn/0.11.12/web_transport_quinn/) | 0.11 | HTTP/3 WebTransport sessions above Quinn, with streams, datagrams and session close capsules at the workspace MSRV. |
+| [tokio-tungstenite](https://docs.rs/tokio-tungstenite/0.29.0/tokio_tungstenite/) | 0.29 | Binary WebSocket messages and negotiated subprotocol. |
+| [tokio-rustls](https://docs.rs/tokio-rustls/0.26.6/tokio_rustls/) | 0.26 | TLS on the TCP listener with the same certificate and ring provider as WebTransport. |
+| [futures-util](https://docs.rs/futures-util/) | 0.3 | Separate WebSocket read and write halves. |
+
+The browser example uses standard transport and Web Audio APIs. The transport
+decision is recorded in [ADR-0013](adr/0013-browser-transport.md).
+
 ## Local WAV playback (M1)
 
 | Crate | Version | Role |

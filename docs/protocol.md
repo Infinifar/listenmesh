@@ -140,6 +140,51 @@ the requested room. See [ADR-0012](adr/0012-native-room-shards.md)
 and the [route frame vector](../crates/lmp-quic/tests/golden/room-route-v0.1.hex)
 for room `β/room` at epoch 3, revision 5.
 
+#### Browser bindings
+
+Use a trusted TLS endpoint and the canonical path `/rooms/<room-hex>` on both
+bindings. `<room-hex>` is the lowercase hexadecimal encoding of the room ID's
+1–512 UTF-8 bytes. For example, `β/room` maps to `/rooms/ceb22f726f6f6d`.
+The server rejects query strings and checks that the browser's `Origin` matches
+the configured page origin exactly.
+
+Clients try **WebTransport over HTTP/3** first, with unreliable datagrams
+required. The browser opens one bidirectional stream and prefixes each control
+envelope with its QUIC varint length. It sends padded 64-byte probe requests as
+WebTransport datagrams and receives compact replies. It sends `Probe` messages
+only on the negotiated probe channel. A client that cannot open the transport
+tries **WebSocket over TLS** on the same authority and path. Negotiation finishes
+before the client sends `Hello`. WebSocket uses subprotocol `lmp.v0`, with one
+envelope per binary message and a 256 KiB cap per envelope on either binding.
+
+Advertise `x.lmp.clock.datagram` with `Hello.clock_req.transport = Datagram`
+on WebTransport, or `x.lmp.clock.stream` with `Stream` on WebSocket. On both
+bindings advertise `x.lmp.membership` and `x.lmp.web-membership`. The first
+reliable envelope is `Hello`, followed by the §6.7 membership extension at the
+same epoch and revision. The proof payload starts with a flag byte. Bit 0
+signals a 32-byte resume secret and bit 1 signals a 32-byte admission token.
+Those byte strings follow in that order when present. A zero byte is a fresh,
+uncredentialed join. After admission the server sends `Welcome`, then a
+`x.lmp.web-membership` extension carrying the 32-byte resume secret at the
+`Welcome` epoch and revision. The browser uses that secret when reconnecting
+over either binding. It must keep the secret private.
+
+| Meaning | WebTransport session close code | WebSocket close code |
+|---|---:|---:|
+| Explicit departure | 0 | 1000 |
+| LMP protocol or admission error | 1 | 1002 |
+| Superseded membership | 10 | 4010 |
+| Resume expired | 11 | 4011 |
+| Admission rate limit | 12 | 4012 |
+| Control rate limit | 13 | 4013 |
+| Planned restart (§6.8) | 1012 | 1012 |
+
+WebTransport sends the application code in the HTTP/3 session close capsule.
+When a resume expires, the browser can retry with the same client ID and its
+admission token, omitting the expired secret.
+The browser listener serves a single room and uses UDP and TCP on the same
+port. See [ADR-0013](adr/0013-browser-transport.md).
+
 ---
 
 ## 3. Roles and authority
@@ -238,10 +283,11 @@ client  t0 ──Probe{seq, t0}──────────────▶ t1 
   unchanged.
 - `t1`, `t2`: room clock at receive and transmit. The server SHOULD take `t1` as early
   and `t2` as late as possible in its processing path.
-- On the native QUIC binding a `ProbeReply` MUST fit in the bytes of the
-  request datagram, including padding. On other bindings it MUST fit in the
-  encoded request size plus 16 bytes. The server MUST rate-limit probes per
-  connection (§10).
+- For datagram probes a `ProbeReply` MUST fit in the bytes of the request,
+  including padding. For reliable probes it MUST fit in the encoded request size
+  plus 16 bytes. On WebSocket the server takes `t1` after reading the message
+  and `t2` when the writer is ready to send the reply. The server MUST rate-limit
+  probes per connection (§10).
 - Probes MAY be lost. Clients MUST NOT retransmit probes; they send new ones.
 
 Per exchange:
@@ -259,10 +305,11 @@ algorithm, implemented by `lmp_core::clock::ClockEstimator` and specified in
 [`clock-sync.md`](clock-sync.md):
 
 1. Keep a sliding window of samples (RECOMMENDED: 256).
-2. Keep the **lowest-RTT third** of the window (at least 3 samples). Low RTT means
-   little queuing delay, hence little offset error.
-3. Fit `θ(t) = a + b·(t − t̄)` by least squares over the kept samples. `b·10⁶` is the
-   skew in ppm. Skew MUST NOT be applied until the kept samples span at least 2 s.
+2. Keep the **lowest-ranked third** of the window (at least 3 samples). Rank by
+   RTT and add a penalty for stream timestamps.
+3. Fit `θ(t) = a + b·(t − t̄)` by weighted least squares over the kept samples.
+   Use a smaller weight for stream timestamps. `b·10⁶` is the skew in ppm. Skew
+   MUST NOT be applied until the kept samples span at least 2 s.
 4. Extrapolate: `room(t) = t + a + b·(t − t̄)`.
 
 Any other algorithm MAY be used if it meets the targets in §8.

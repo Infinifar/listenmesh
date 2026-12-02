@@ -17,6 +17,7 @@ lmp-core.workspace = true
 quinn.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
 rcgen.workspace = true

@@ -49,6 +49,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   bound and restart recovery that preserves the client's revision floor.
 - Native multi-room nodes, consistent-hash placement, offline shard migration,
   and automatic CLI reconnection through an updated routing table.
+- `serve-web` with WebTransport and WebSocket on a persistent browser room,
+  transport-aware clock weighting, and a browser demo for matching local audio.
 
 ### Changed
 

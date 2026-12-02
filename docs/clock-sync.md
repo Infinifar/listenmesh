@@ -61,7 +61,9 @@ The estimator keeps a sliding window of the last `N` samples (default 256 ≈ 4 
 - The lowest third keeps enough samples for regression while discarding nearly all
   queuing-affected ones. This is the same idea as NTP's clock filter (minimum delay
   among recent samples) and ntpd-rs's filtering, extended to a regression.
-- Sorting is by `(δ, t)` so the selection is deterministic.
+- Sorting is by `(δ + p, t)` so the selection is deterministic. The penalty `p`
+  is zero for datagrams and 4 ms for stream-timestamped samples. `Hello` selects
+  the quality for a connection. The penalty does not alter the reported RTT.
 
 ## 4. Least-squares regression
 
@@ -69,7 +71,12 @@ The estimator keeps a sliding window of the last `N` samples (default 256 ≈ 4 
 
 Over the kept samples `(x_i, y_i)` with `x_i = L_i − L̄` and `y_i = θ_i`:
 
-$$b = \frac{\sum (x_i - \bar x)(y_i - \bar y)}{\sum (x_i - \bar x)^2}, \qquad a = \bar y - b\,\bar x$$
+$$b = \frac{\sum w_i (x_i - \bar x)(y_i - \bar y)}{\sum w_i (x_i - \bar x)^2}, \qquad a = \bar y - b\,\bar x$$
+
+Use weighted means. Datagrams have weight `1`. Stream samples have weight
+`0.25 / (1 + δ / 4 ms)`, so an exchange delayed behind reliable traffic has
+less influence on the fit. The browser and Rust estimators use the same filter
+and weights.
 
 The estimate exposes `a`, `b` (ppm), the number of samples used, the minimum RTT and
 the residual RMS (a jitter indicator used by the scheduler, §5).

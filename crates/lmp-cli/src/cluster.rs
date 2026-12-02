@@ -65,6 +65,9 @@ pub(crate) async fn node_command(mut args: impl Iterator<Item = String>) -> AppR
     let tls_name = value(&mut args, "TLS name")?;
     let certificate = PathBuf::from(value(&mut args, "certificate path")?);
     let options = server_options(args)?;
+    if options.ws_only {
+        return Err("--ws-only requires serve-web".into());
+    }
     if options.state_dir.is_some() {
         return Err("serve-node uses its catalog directory for state".into());
     }

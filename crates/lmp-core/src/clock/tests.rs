@@ -34,6 +34,31 @@ fn keeps_applied_clock_skew_within_the_sanity_limit() -> Result<(), SampleError>
     Ok(())
 }
 
+#[test]
+fn head_of_line_samples_have_less_influence_than_datagrams() -> Result<(), SampleError> {
+    use crate::message::ProbeTransport;
+
+    let mut clock = ClockEstimator::new(EstimatorConfig {
+        keep_denominator: 1,
+        ..EstimatorConfig::default()
+    });
+    let clean = ClockSample {
+        local_mid: 1_000_000,
+        offset_ns: 1_000_000,
+        rtt_ns: 2_000_000,
+    };
+    clock.add_sample(clean)?;
+    let biased = ClockSample {
+        offset_ns: 21_000_000,
+        ..clean
+    };
+    let estimate = clock.add_sample_from(biased, ProbeTransport::Stream)?;
+    assert!((1_000_000.0..5_000_000.0).contains(&estimate.offset_ns));
+    assert_eq!(estimate.samples_used, 2);
+    assert!(!estimate.skew_estimated);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Simulation harness
 // ---------------------------------------------------------------------------

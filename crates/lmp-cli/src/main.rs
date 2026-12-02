@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
 mod audio;
+mod browser;
 mod cluster;
 mod media;
 
@@ -44,6 +45,9 @@ const USAGE: &str = "Usage:
                  [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
   lmp rebalance <catalog-dir> <nodes-file>
   lmp route <routing-file> <room>
+  lmp serve-web <bind-addr> <room> <origin> <certificate.pem> <key.pem>
+                --state-dir <directory> [--ws-only] [--join-token-file <path>]
+                [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
   lmp join <server-addr> <room> <tls-name> <certificate.der>
            [--join-token-file <path>] [--reclaim-host]
            [--audio <path>] [--output-offset-ms <signed-ms>]
@@ -121,6 +125,7 @@ struct ServerOptions {
     max_rooms: Option<usize>,
     policy: WriteBehindConfig,
     checkpoint_options: bool,
+    ws_only: bool,
 }
 
 fn server_options(mut args: impl Iterator<Item = String>) -> AppResult<ServerOptions> {
@@ -131,6 +136,7 @@ fn server_options(mut args: impl Iterator<Item = String>) -> AppResult<ServerOpt
             "--join-token-file" => options.join_token_file = Some(value(&mut args, &arg)?.into()),
             "--state-dir" => options.state_dir = Some(value(&mut args, &arg)?.into()),
             "--max-rooms" => options.max_rooms = Some(value(&mut args, &arg)?.parse()?),
+            "--ws-only" => options.ws_only = true,
             "--checkpoint-revs" => {
                 options.checkpoint_options = true;
                 options.policy.max_revisions = value(&mut args, &arg)?.parse()?;
@@ -719,6 +725,9 @@ async fn run() -> AppResult {
             if options.max_rooms.is_some() {
                 return Err("--max-rooms requires serve-node".into());
             }
+            if options.ws_only {
+                return Err("--ws-only requires serve-web".into());
+            }
             if options.checkpoint_options && options.state_dir.is_none() {
                 return Err("checkpoint options require --state-dir".into());
             }
@@ -733,6 +742,7 @@ async fn run() -> AppResult {
             .await
         }
         Some("serve-node") => cluster::node_command(args).await,
+        Some("serve-web") => browser::serve_command(args).await,
         Some("rebalance") => cluster::rebalance_command(args).await,
         Some("route") => cluster::route_command(args).await,
         Some("join") => {

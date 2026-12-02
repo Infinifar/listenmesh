@@ -1,0 +1,286 @@
+import { RoomClock, localNow } from "./clock.mjs";
+import { clientFrame, credential, hex, membershipFrame, name, serverFrame } from "./protocol.mjs";
+import { abortable, connectTransport } from "./transport.mjs";
+
+const RESTART = 1012;
+const PROBE_LIFETIME = 2_000_000_000n;
+const SILENCE_TIMEOUT_MS = 5_000;
+
+const superseded = code => code === 10 || code === 4010;
+const resumeExpired = code => code === 11 || code === 4011;
+
+function delay(ms, signal) {
+    let timer;
+    const elapsed = new Promise(resolve => { timer = setTimeout(resolve, ms); });
+    return abortable(elapsed, signal).finally(() => clearTimeout(timer));
+}
+
+function closedTransport(info) {
+    const error = new Error(info.reason || "room connection closed");
+    error.code = info.code;
+    return error;
+}
+
+async function closeInfo(transport) {
+    return Promise.race([transport.closed, delay(500, new AbortController().signal).then(() => ({ code: null }))]);
+}
+
+export class RoomClient extends EventTarget {
+    #stop = new AbortController();
+    #identity = crypto.getRandomValues(new Uint8Array(16));
+    #transport = null;
+    #resume = null;
+    #resync = false;
+    #highestEpoch = 0n;
+    #epoch = 0n;
+    #rev = 0n;
+    #snapshot = null;
+    #clock = new RoomClock();
+    #retry = 0;
+    #started = false;
+
+    constructor(origin, room, { joinToken, serverCertificateHashes } = {}) {
+        super();
+        this.origin = origin;
+        this.room = room;
+        this.joinToken = joinToken == null ? null : credential(joinToken).slice();
+        this.serverCertificateHashes = serverCertificateHashes;
+    }
+
+    get id() { return hex(this.#identity); }
+    get version() { return { epoch: this.#epoch, rev: this.#rev }; }
+    get snapshot() { return this.#snapshot; }
+    get clock() { return this.#clock; }
+    get transport() { return this.#transport?.kind ?? null; }
+    get canControl() { return this.#transport !== null && !this.#resync && this.#snapshot.host === this.id; }
+
+    async join() {
+        if (this.#started) throw new Error("client has already joined");
+        this.#started = true;
+        await this.#open();
+        this.#maintain().catch(error => {
+            if (!this.#stop.signal.aborted) this.dispatchEvent(new CustomEvent("error", { detail: error }));
+        });
+    }
+
+    close() {
+        this.#stop.abort();
+        this.#transport?.close({ leave: true });
+        this.#transport = null;
+        this.#update();
+    }
+
+    suggest(content) { return this.#send(4, { ...content, seq: 0 }); }
+    ready(buffered) { return this.#send(3, { ready: buffered !== null, buffered }); }
+
+    intent(action, position) {
+        if (!this.canControl || !this.#clock.estimate) throw new Error("room clock or host authority unavailable");
+        const at = this.#clock.roomAt(performance.now() + 450);
+        return this.#send(5, { action, at, position });
+    }
+
+    async #send(tag, body) {
+        if (!this.#transport || this.#resync) throw new Error("room state is not current");
+        const frame = clientFrame(tag, this.#epoch, this.#rev, body);
+        await abortable(this.#transport.send(frame), AbortSignal.timeout(2_000));
+    }
+
+    #update() { this.dispatchEvent(new Event("update")); }
+
+    #adopt({ epoch, rev }, snapshot) {
+        if (snapshot.room !== this.room || snapshot.profile !== 0 || snapshot.hostMode !== 0 ||
+            !snapshot.members.some(member => member.id === this.id) ||
+            snapshot.timeline.rev > rev || snapshot.queueRev > rev) {
+            throw new Error("snapshot does not match the room, version or membership");
+        }
+        this.#epoch = this.#highestEpoch = epoch;
+        this.#rev = rev;
+        this.#snapshot = snapshot;
+        this.#resync = false;
+    }
+
+    async #open() {
+        try {
+            await this.#joinOnce();
+        } catch (error) {
+            if (!this.#resume || !resumeExpired(error.code)) throw error;
+            this.#resume = null;
+            await this.#joinOnce();
+        }
+    }
+
+    async #joinOnce() {
+        const signal = this.#stop.signal;
+        const transport = await connectTransport(this.origin, this.room, { signal, serverCertificateHashes: this.serverCertificateHashes });
+        const handshake = AbortSignal.any([signal, AbortSignal.timeout(4_000)]);
+        try {
+            const { epoch, rev } = this.version;
+            const hello = clientFrame(1, epoch, rev, { id: this.#identity, probe: transport.probe });
+            await abortable(transport.send(hello), handshake);
+            await abortable(transport.send(membershipFrame(epoch, rev, this.#resume, this.joinToken)), handshake);
+            const first = await abortable(transport.read(), handshake);
+            if (!first) throw closedTransport(await closeInfo(transport));
+            const welcome = serverFrame(first);
+            if (welcome.tag !== 1 || welcome.body.epoch !== welcome.epoch ||
+                welcome.epoch < this.#highestEpoch || welcome.rev < rev) throw new Error("invalid Welcome");
+            const second = await abortable(transport.read(), handshake);
+            if (!second) throw closedTransport(await closeInfo(transport));
+            const membership = serverFrame(second);
+            if (membership.tag !== 0 || membership.body.name !== name.webMembership ||
+                membership.epoch !== welcome.epoch || membership.rev !== welcome.rev) {
+                throw new Error("missing browser membership credential");
+            }
+            const secret = credential(membership.body.payload);
+            signal.throwIfAborted();
+            this.#adopt(welcome, welcome.body.snapshot);
+            this.#resume = secret;
+            this.#clock = new RoomClock();
+            this.#transport = transport;
+            this.#retry = 0;
+            this.#update();
+        } catch (error) {
+            if (error.code === undefined && !handshake.aborted) {
+                const info = await closeInfo(transport);
+                if (info.code !== null) error = closedTransport(info);
+            }
+            transport.close();
+            throw error;
+        }
+    }
+
+    async #maintain() {
+        const signal = this.#stop.signal;
+        while (!signal.aborted) {
+            const transport = this.#transport;
+            try {
+                await this.#receive(transport);
+            } catch (error) {
+                if (!signal.aborted) this.dispatchEvent(new CustomEvent("connectionerror", { detail: error }));
+            }
+            if (signal.aborted) return;
+            const info = await closeInfo(transport);
+            transport.close();
+            this.#transport = null;
+            this.#update();
+            this.dispatchEvent(new CustomEvent("disconnect", { detail: info }));
+            if (superseded(info.code)) throw closedTransport(info);
+            let backoff = info.code === RESTART ? (this.#retry || 1_000) : Math.max(this.#retry, 500);
+            for (;;) {
+                await delay(backoff + Math.floor(Math.random() * 250), signal);
+                try {
+                    await this.#open();
+                    break;
+                } catch (error) {
+                    if (superseded(error.code) || signal.aborted) throw error;
+                }
+                backoff = Math.min(backoff * 2, 4_000);
+            }
+        }
+    }
+
+    async #receive(transport) {
+        const lifetime = new AbortController();
+        const signal = AbortSignal.any([lifetime.signal, this.#stop.signal]);
+        const pending = new Map();
+        let watchdog;
+        let timeOut;
+        const silence = new Promise((_, reject) => { timeOut = reject; });
+        const alive = () => {
+            clearTimeout(watchdog);
+            watchdog = setTimeout(() => timeOut(new Error("room clock and control channel timed out")), SILENCE_TIMEOUT_MS);
+        };
+        alive();
+        const sync = async (frame, t3) => {
+            const { seq, t0 } = frame.body;
+            if (frame.tag !== 2 || frame.epoch < this.#highestEpoch || pending.get(seq) !== t0) return;
+            pending.delete(seq);
+            if (t3 - t0 > PROBE_LIFETIME || !this.#clock.observe(frame.body, t3, transport.probe)) return;
+            alive();
+            if (frame.epoch > this.#epoch) await this.#requestSnapshot(frame.epoch);
+            this.#update();
+        };
+        const probes = this.#probe(transport, pending, signal);
+        const replies = transport.readProbe && (async () => {
+            for (;;) {
+                const bytes = await abortable(transport.readProbe(), signal);
+                const t3 = localNow();
+                if (!bytes) return;
+                let frame;
+                try { frame = serverFrame(bytes); } catch { continue; }
+                await sync(frame, t3);
+            }
+        })();
+        const control = (async () => {
+            for (;;) {
+                const bytes = await abortable(transport.read(), signal);
+                const t3 = localNow();
+                if (!bytes) return;
+                const frame = serverFrame(bytes);
+                if (frame.tag === 2 && transport.probe === "stream") await sync(frame, t3);
+                else {
+                    if (frame.epoch >= this.#highestEpoch) alive();
+                    await this.#control(frame);
+                }
+            }
+        })();
+        // A clean datagram EOF can precede the restart notice on the control stream.
+        const fault = new Promise((_, reject) => {
+            probes.catch(reject);
+            replies?.catch(reject);
+        });
+        try {
+            await Promise.race([control, fault, silence]);
+        } finally {
+            lifetime.abort();
+            await Promise.allSettled([control, probes, replies]);
+            clearTimeout(watchdog);
+        }
+    }
+
+    async #probe(transport, pending, signal) {
+        for (let seq = 0; ; seq++) {
+            signal.throwIfAborted();
+            const t0 = localNow();
+            for (const [key, sent] of pending) if (t0 - sent >= PROBE_LIFETIME) pending.delete(key);
+            const key = seq >>> 0;
+            pending.set(key, t0);
+            await abortable(transport.sendProbe(clientFrame(2, this.#highestEpoch, this.#rev, { seq: key, t0 })), signal);
+            await delay(seq < 9 ? 105 : 1_000, signal);
+        }
+    }
+
+    async #requestSnapshot(epoch) {
+        this.#highestEpoch = epoch;
+        if (!this.#resync) {
+            this.#resync = true;
+            const frame = clientFrame(0, epoch, this.#rev, { name: name.resync, payload: [] });
+            await abortable(this.#transport.send(frame), AbortSignal.timeout(2_000));
+        }
+    }
+
+    async #control(frame) {
+        const { epoch, rev, tag, body } = frame;
+        if (epoch < this.#highestEpoch) return;
+        if (tag === 7 && epoch === this.#highestEpoch) {
+            this.#retry = Math.min(body.retryMs, 60_000);
+            this.dispatchEvent(new CustomEvent("restart", { detail: this.#retry }));
+            return;
+        }
+        if (rev < this.#rev) return;
+        if (tag === 6) {
+            this.#adopt(frame, body.snapshot);
+        } else if (tag >= 3 && tag <= 5) {
+            if (epoch > this.#epoch || rev > this.#rev + 1n) await this.#requestSnapshot(epoch);
+            if (!this.#resync && rev > this.#rev && (tag === 3 || tag === 4)) {
+                if (body.rev !== rev) throw new Error("state revision differs from envelope");
+                this.#snapshot = tag === 3
+                    ? { ...this.#snapshot, timeline: body, state: Number(body.rate !== 0) }
+                    : { ...this.#snapshot, queue: body.queue, queueRev: rev };
+                this.#rev = rev;
+            }
+        } else if (tag === 1 || tag === 2) {
+            throw new Error("message on unexpected control channel");
+        }
+        this.#update();
+    }
+}
