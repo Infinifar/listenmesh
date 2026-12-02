@@ -3,8 +3,8 @@
 //! Core building blocks of the ListenMesh Protocol (LMP): the wire message set,
 //! its canonical encoding, clock estimation, timeline position and drift control.
 //!
-//! **Status: M0 (scaffolding).** See `docs/protocol.md` for the specification
-//! this crate implements and `docs/roadmap.md` for what is implemented.
+//! Implements wire version 0 of the
+//! [LMP draft specification](https://github.com/Infinifar/listenmesh/blob/main/docs/protocol.md).
 //!
 //! - [`message`]: the core message set and [`message::Envelope`].
 //! - [`codec`]: canonical postcard encoding with strict decoding.

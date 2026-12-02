@@ -23,7 +23,7 @@ categories = ["network-programming", "multimedia::audio"]
 
 [workspace.dependencies]
 # Internal crates.
-lmp-core = { path = "crates/lmp-core", version = "0.0.0" }
+lmp-core = { path = "crates/lmp-core", version = "0.1.0" }
 lmp-quic = { path = "crates/lmp-quic", version = "0.0.0" }
 lmp-server = { path = "crates/lmp-server", version = "0.0.0" }
 lmp-client = { path = "crates/lmp-client", version = "0.0.0" }

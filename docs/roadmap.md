@@ -174,6 +174,9 @@ The [Swift and Kotlin SDK](../sdk/README.md) exposes the core message, clock,
 timeline and drift APIs through UniFFI. Both host consumers pass the wire
 vectors, and Android libraries build for arm64-v8a and x86_64.
 
+[`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
+package. Publication to crates.io is pending.
+
 Acceptance criteria:
 
 - Room sharding with consistent hashing; write-behind persistence with bounded
