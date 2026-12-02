@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/lmp-core",
+    "crates/lmp-quic",
     "crates/lmp-server",
     "crates/lmp-client",
     "crates/lmp-conformance",
@@ -22,6 +23,7 @@ categories = ["network-programming", "multimedia::audio"]
 [workspace.dependencies]
 # Internal crates.
 lmp-core = { path = "crates/lmp-core", version = "0.0.0" }
+lmp-quic = { path = "crates/lmp-quic", version = "0.0.0" }
 lmp-server = { path = "crates/lmp-server", version = "0.0.0" }
 lmp-client = { path = "crates/lmp-client", version = "0.0.0" }
 lmp-conformance = { path = "crates/lmp-conformance", version = "0.0.0" }
@@ -32,6 +34,12 @@ serde = { version = "1.0", default-features = false, features = ["derive", "allo
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 thiserror = { version = "2.0", default-features = false }
 quanta = "0.13"
+
+# Native transport and CLI demo (ADR-0007).
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
+getrandom = { version = "0.4.3", features = ["std"] }
 
 # Dev-only.
 proptest = "1.12"

@@ -119,6 +119,12 @@ Requirements:
 4. Bindings MUST deliver whole envelopes; LMP never splits a message across frames
    at the protocol level.
 
+The native v0 binding negotiates ALPN `lmp/0`. The client opens the control
+stream and sends `Hello` first. A QUIC datagram carries exactly one
+`Probe` or `ProbeReply` envelope with no stream length prefix. The reference
+binding selects a single room by UDP endpoint. See
+[ADR-0007](adr/0007-quinn-tokio-room-transport.md).
+
 ---
 
 ## 3. Roles and authority

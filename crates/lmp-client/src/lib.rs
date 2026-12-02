@@ -8,5 +8,6 @@
 #![forbid(unsafe_code)]
 
 pub mod probe;
+pub mod quic;
 pub mod session;
 pub mod timeline;

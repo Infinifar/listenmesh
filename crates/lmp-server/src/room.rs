@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 
-use lmp_core::codec::{CodecError, MAX_MESSAGE_SIZE, encode_shared};
+use lmp_core::clock::MonotonicClock;
+use lmp_core::codec::{CodecError, MAX_MESSAGE_SIZE, encode, encode_shared};
 use lmp_core::message::{
     ClientEnvelope, ClientId, ClientMessage, Content, Envelope, Hello, HostMode, Intent, Member,
     PROTOCOL_VERSION, PlayAction, PlaybackState, Probe, ProbeReply, Profile, QueueChanged,
@@ -158,15 +159,22 @@ impl Room {
     /// that has not joined, an exhausted counter or an encoding failure.
     pub fn process_next(&mut self) -> Result<bool, RoomError> {
         match self.inbox.try_recv() {
-            Ok(RoomInput::Message {
-                from,
-                envelope,
-                now,
-            }) => self.message(from, envelope, now)?,
-            Ok(RoomInput::Disconnected { client_id }) => self.remove(client_id)?,
+            Ok(input) => self.handle(input)?,
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => return Ok(false),
         }
         Ok(true)
+    }
+
+    // The QUIC driver already has its own bounded asynchronous inbox.
+    pub(crate) fn handle(&mut self, input: RoomInput) -> Result<(), RoomError> {
+        match input {
+            RoomInput::Message {
+                from,
+                envelope,
+                now,
+            } => self.message(from, envelope, now),
+            RoomInput::Disconnected { client_id } => self.remove(client_id),
+        }
     }
 
     /// Pops the next encoded message for this member.
@@ -404,36 +412,74 @@ impl Room {
         rev: Rev,
         now: HostTime,
     ) -> Result<(), RoomError> {
-        let connection = self.members.get_mut(&from).ok_or(RoomError::NotJoined)?;
-        let Some(interval) = connection.probe_interval_ns else {
-            return Ok(());
-        };
-        if connection.welcome_pending
-            || connection.outbox.len() >= self.config.outbox_capacity
-            || connection
-                .last_probe_at
-                .is_some_and(|last| now.0.saturating_sub(last.0) < interval)
-        {
+        let connection = self.members.get(&from).ok_or(RoomError::NotJoined)?;
+        if connection.outbox.len() >= self.config.outbox_capacity {
             return Ok(());
         }
         let request = Envelope::new(self.epoch, rev, ClientMessage::Probe(probe));
-        let request_len = lmp_core::codec::encode(&request)?.len();
+        let request_len = encode(&request)?.len();
+        if let Some(frame) = self.build_probe_reply(from, probe, request_len, now, || now)?
+            && let Some(connection) = self.members.get_mut(&from)
+        {
+            connection.outbox.push_back(Arc::from(frame));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn datagram_probe_reply(
+        &mut self,
+        from: ClientId,
+        envelope: ClientEnvelope,
+        request_len: usize,
+        received_at: HostTime,
+        clock: &MonotonicClock,
+    ) -> Result<Option<Vec<u8>>, RoomError> {
+        let ClientMessage::Probe(probe) = envelope.body else {
+            return Ok(None);
+        };
+        if envelope.ver != PROTOCOL_VERSION || envelope.epoch != self.epoch {
+            return Ok(None);
+        }
+        self.build_probe_reply(from, probe, request_len, received_at, || {
+            HostTime(clock.now_ns())
+        })
+    }
+
+    fn build_probe_reply(
+        &mut self,
+        from: ClientId,
+        probe: Probe,
+        request_len: usize,
+        received_at: HostTime,
+        send_time: impl FnOnce() -> HostTime,
+    ) -> Result<Option<Vec<u8>>, RoomError> {
+        let connection = self.members.get_mut(&from).ok_or(RoomError::NotJoined)?;
+        let Some(interval) = connection.probe_interval_ns else {
+            return Ok(None);
+        };
+        if connection.welcome_pending
+            || connection
+                .last_probe_at
+                .is_some_and(|last| received_at.0.saturating_sub(last.0) < interval)
+        {
+            return Ok(None);
+        }
         let reply = Envelope::new(
             self.epoch,
             self.rev,
             ServerMessage::ProbeReply(ProbeReply {
                 seq: probe.seq,
                 t0: probe.t0,
-                t1: now,
-                t2: now,
+                t1: received_at,
+                t2: send_time(),
             }),
         );
-        let frame = encode_shared(&reply)?;
+        let frame = encode(&reply)?;
         if frame.len() <= request_len + 16 {
-            connection.last_probe_at = Some(now);
-            connection.outbox.push_back(frame);
+            connection.last_probe_at = Some(received_at);
+            return Ok(Some(frame));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn next_rev(&self) -> Result<Rev, RoomError> {
@@ -544,7 +590,7 @@ fn queue_frame_budget(id: &RoomId, max_members: usize) -> Option<usize> {
             },
         }),
     );
-    let overhead = lmp_core::codec::encode(&frame).ok()?.len();
+    let overhead = encode(&frame).ok()?.len();
     // The whole QueueChanged frame is larger than its queue sequence alone,
     // including any growth in the sequence length prefix. Reserving both
     // frames together leaves room for future joins and timeline changes.

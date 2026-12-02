@@ -36,6 +36,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 - `lmp-server` and `lmp-client`: in-memory single-room sessions with bounded
   queues, full late-join snapshots, scheduled play and pause, and resync after
   missed or invalid state updates.
+- Native QUIC transport with a framed control stream and independent clock
+  datagrams, plus a `serve`/`join` CLI demo for inspecting a room playhead.
 
 ### Fixed
 

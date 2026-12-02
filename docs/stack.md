@@ -26,12 +26,22 @@ transport, storage) require an ADR ([CONTRIBUTING](../CONTRIBUTING.md#adr-proces
 
 No async runtime is used in M0.
 
+## Native QUIC binding (M1)
+
+| Crate | Version | Role |
+|---|---|---|
+| [quinn](https://docs.rs/quinn/0.11.12/quinn/) | 0.11 | QUIC streams and datagrams with rustls and ring. |
+| [tokio](https://docs.rs/tokio/1.54.1/tokio/) | 1.x | Transport tasks, timers and bounded channels. |
+| [rcgen](https://docs.rs/rcgen/0.13.2/rcgen/) | 0.13 | Ephemeral LAN demo certificates and test certificates. |
+| [getrandom](https://docs.rs/getrandom/0.4.3/getrandom/) | 0.4 | OS randomness for generated client IDs. |
+
+Runtime and transport choices are recorded in
+[ADR-0007](adr/0007-quinn-tokio-room-transport.md).
+
 ## Planned (later milestones; not yet dependencies)
 
 | Crate | Version at study | Milestone | Role |
 |---|---|---|---|
-| [quinn](https://crates.io/crates/quinn) | 0.11.19 (2026-09) | M1 | Native QUIC. **Unreliable datagrams** for clock probes, **reliable streams** for control. Chosen over a WebSocket-only design for stream multiplexing and to avoid head-of-line blocking of probes. |
-| [tokio](https://crates.io/crates/tokio) + [tokio-util](https://crates.io/crates/tokio-util) | 1.x | M1 | Runtime for the per-room actors (bounded `mpsc`, ADR-0006) and transports. |
 | [iroh](https://crates.io/crates/iroh) | 1.4.1 (2026-10) | M1+ | QUIC with hole punching, relays and content addressing — the foundation for P2P rooms without building a STUN/TURN ecosystem. |
 | [rkyv](https://crates.io/crates/rkyv) | — | later | Zero-copy decoding on hot paths (relay profile) if profiling justifies it; postcard stays the canonical encoding. |
 | [cpal](https://crates.io/crates/cpal) | — | M1 | PCM WAV playback with callback frame tracking; device latency compensation in M2. |

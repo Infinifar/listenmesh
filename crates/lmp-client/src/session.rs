@@ -8,7 +8,7 @@ use lmp_core::codec::{CodecError, decode};
 use lmp_core::message::{
     Caps, ClientEnvelope, ClientId, ClientMessage, ClockRequest, Envelope, Extension, Hello,
     HostMode, PROTOCOL_VERSION, PlaybackState, ProbeTransport, Profile, RESYNC_REQUEST_EXTENSION,
-    RoomId, ServerMessage, Snapshot, Timeline, VersionRange,
+    RoomId, ServerEnvelope, ServerMessage, Snapshot, Timeline, VersionRange,
 };
 use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_core::timeline::position_at;
@@ -138,12 +138,25 @@ impl Session {
     ///
     /// Fails if decoding, session validation, or probe timing validation fails.
     pub fn receive(&mut self, bytes: &[u8], local_now_ns: u64) -> Result<(), SessionError> {
-        let Envelope {
-            epoch, rev, body, ..
-        } = decode::<ServerMessage>(bytes).map_err(|error| {
+        let envelope = self.decode_control(bytes)?;
+        self.apply_envelope(envelope, local_now_ns)
+    }
+
+    pub(crate) fn decode_control(&mut self, bytes: &[u8]) -> Result<ServerEnvelope, SessionError> {
+        decode::<ServerMessage>(bytes).map_err(|error| {
             self.require_resync();
             SessionError::Decode(error)
-        })?;
+        })
+    }
+
+    pub(crate) fn apply_envelope(
+        &mut self,
+        envelope: ServerEnvelope,
+        local_now_ns: u64,
+    ) -> Result<(), SessionError> {
+        let Envelope {
+            epoch, rev, body, ..
+        } = envelope;
         if epoch < self.highest_epoch {
             return Ok(());
         }
@@ -220,6 +233,11 @@ impl Session {
         self.snapshot.as_ref()?;
         let probe = self.probes.poll_probe(local_now_ns)?;
         Some(self.envelope(ClientMessage::Probe(probe)))
+    }
+
+    pub(crate) fn next_probe_at(&self) -> Option<u64> {
+        self.snapshot.as_ref()?;
+        self.probes.next_probe_at()
     }
 
     /// Returns the playhead using the active timeline and current clock estimate.
