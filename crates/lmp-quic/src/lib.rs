@@ -4,6 +4,7 @@
 mod endpoint;
 mod frame;
 mod membership;
+mod probe;
 
 pub use endpoint::{ALPN, EndpointError, client_endpoint, has_lmp_alpn, server_endpoint};
 pub use frame::{FrameError, read_frame, write_frame};
@@ -11,8 +12,13 @@ pub use membership::{
     MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESUME_EXPIRED_CLOSE_CODE,
     SUPERSEDED_CLOSE_CODE,
 };
+pub use probe::{PROBE_DATAGRAM_SIZE, decode_probe_datagram, encode_probe_datagram};
 
 /// Application close code for a planned server restart (LMP §6.8).
 pub const RESTART_CLOSE_CODE: u32 = 1012;
 /// Default restart delay when the peer closes before its notice can be read.
 pub const DEFAULT_RESTART_RETRY_MS: u32 = 1_000;
+/// Application close code for a temporary admission rate limit.
+pub const ADMISSION_RATE_LIMITED_CLOSE_CODE: u32 = 12;
+/// Application close code for an exhausted member control budget.
+pub const CONTROL_RATE_LIMITED_CLOSE_CODE: u32 = 13;

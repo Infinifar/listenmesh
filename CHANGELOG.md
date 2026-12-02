@@ -41,8 +41,19 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 - Group seeks with a suspended snapshot, revision-aware buffering reports, a
   shared resume time, and a timeout for slow members. The CLI can exercise this
   flow with simulated buffering.
+- Admission budgets per validated source and member identity, reliable control
+  pacing, and a minimum deputy tenure preserved through reconnect and restart.
+- Per-room drift medians over recent distinct responders and a PipeWire
+  playback check for host loss, link interruption and planned restart.
+
+### Changed
+
+- Native QUIC now negotiates `lmp/0.1`. Padded probe requests cap reply size.
+  Upgrade the client and server together.
 
 ### Fixed
 
 - `lmp-core`: saturate both clock mappings when an extreme offset or a
   degenerate inverse would overflow the intermediate sum.
+- Clamp applied clock skew to ±500 ppm and reject timelines with invalid
+  playback rates.

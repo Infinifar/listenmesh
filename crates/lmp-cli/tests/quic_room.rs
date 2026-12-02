@@ -81,6 +81,53 @@ async fn receive_control(recv: &mut quinn::RecvStream) -> TestResult<ServerEnvel
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resync_request_survives_reliable_control_pacing() -> TestResult {
+    let room = RoomId("pacing".into());
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let server = server_endpoint(
+        loopback(),
+        tls.cert.der().clone(),
+        PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+    )?;
+    let target = server.local_addr()?;
+    let handling = tokio::spawn(serve(server.clone(), room.clone(), RoomConfig::default()));
+    let endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let session = Session::new(room, ClientId([41; 16]));
+    let (peer, mut send, mut recv) = open_control(&endpoint, target, session.hello(), None).await?;
+    let welcome = receive_control(&mut recv).await?;
+    let frame = |name: &str| {
+        encode(&Envelope::new(
+            welcome.epoch,
+            welcome.rev,
+            ClientMessage::Extension(Extension {
+                name: name.into(),
+                payload: Vec::new(),
+            }),
+        ))
+    };
+
+    let ignored = frame("x.test.noop")?;
+    timeout(BUDGET, async {
+        for _ in 0..32 {
+            write_frame(&mut send, &ignored).await?;
+        }
+        write_frame(
+            &mut send,
+            &frame(lmp_core::message::RESYNC_REQUEST_EXTENSION)?,
+        )
+        .await?;
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    let snapshot = receive_control(&mut recv).await?;
+    assert!(matches!(snapshot.body, ServerMessage::Resync(_)));
+    peer.close(0u32.into(), b"test ended");
+    server.close(0u32.into(), b"test ended");
+    timeout(BUDGET, handling).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_replacement_keeps_the_existing_room_slot() -> TestResult {
     let room = RoomId("replacement".into());
     let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
@@ -460,7 +507,15 @@ async fn explicit_host_leave_transfers_authority_and_the_former_host_can_reclaim
         PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
     )?;
     let target = server.local_addr()?;
-    let server_task = tokio::spawn(serve(server.clone(), room.clone(), RoomConfig::default()));
+    let deputy_min_tenure = Duration::from_millis(200);
+    let server_task = tokio::spawn(serve(
+        server.clone(),
+        room.clone(),
+        RoomConfig {
+            deputy_min_tenure,
+            ..RoomConfig::default()
+        },
+    ));
     let host_endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
     let guest_endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
     let host_id = ClientId([24; 16]);
@@ -487,6 +542,7 @@ async fn explicit_host_leave_transfers_authority_and_the_former_host_can_reclaim
     let initial_epoch = host.version().ok_or("missing initial version")?.0;
     let timeline = host.snapshot().ok_or("missing initial snapshot")?.timeline;
 
+    sleep(deputy_min_tenure).await;
     host_endpoint.close(0u32.into(), b"explicit host departure");
     wait_for(&mut guest, |guest| {
         guest

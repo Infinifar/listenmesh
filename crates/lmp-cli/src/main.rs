@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use lmp_client::quic::{QuicClientError, QuicSession};
-use lmp_client::session::{DriftMeasurement, Session};
+use lmp_client::session::{DriftMeasurement, Session, SessionDiagnostics};
 use lmp_core::message::{
     ClientId, ClientMessage, Content, Intent, PlayAction, PlaybackState, RoomId, SetReady, Suggest,
 };
@@ -289,6 +289,7 @@ fn transport_lost(error: &QuicClientError) -> bool {
         error,
         QuicClientError::Connection(_)
             | QuicClientError::ConnectionSilent
+            | QuicClientError::ControlRateLimited
             | QuicClientError::ServerRestarting
             | QuicClientError::ControlClosed
             | QuicClientError::Frame(FrameError::Read(_) | FrameError::Write(_))
@@ -456,12 +457,21 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
     let mut reported_seek = None;
     let mut reported_ready = None;
     let mut reclaim_after_rejoin = false;
+    let mut reported_diagnostics = SessionDiagnostics::default();
     let mut status = interval(Duration::from_secs(1));
     status.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
     loop {
         let step: AppResult<bool> = async {
+        let diagnostics = client.diagnostics();
+        if diagnostics.skew_limited && !reported_diagnostics.skew_limited {
+            writeln!(io::stderr().lock(), "Room clock skew was limited to ±500 ppm.")?;
+        }
+        if diagnostics.rate_rejected && !reported_diagnostics.rate_rejected {
+            writeln!(io::stderr().lock(), "Room playback rate was rejected. Expected a stopped timeline or 0.25× to 4×.")?;
+        }
+        reported_diagnostics = diagnostics;
         if reclaim_after_rejoin {
             client.request_host_reclaim().await?;
             reclaim_after_rejoin = false;
@@ -587,6 +597,7 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
                 }
                 reported_seek = None;
                 reported_ready = None;
+                reported_diagnostics = SessionDiagnostics::default();
                 reclaim_after_rejoin = options.reclaim_host;
                 let snapshot = client.snapshot().ok_or("missing reconnect snapshot")?;
                 writeln!(

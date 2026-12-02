@@ -119,11 +119,15 @@ Requirements:
 4. Bindings MUST deliver whole envelopes; LMP never splits a message across frames
    at the protocol level.
 
-The native v0 binding negotiates ALPN `lmp/0`. The client opens the control
-stream and sends `Hello` first. A QUIC datagram carries exactly one
-`Probe` or `ProbeReply` envelope with no stream length prefix. The reference
-binding selects a single room by UDP endpoint. See
-[ADR-0007](adr/0007-quinn-tokio-room-transport.md).
+The padded native v0 binding negotiates ALPN `lmp/0.1`. The client opens the control
+stream and sends `Hello` first. A QUIC datagram carries one `Probe` or
+`ProbeReply` envelope. Native clients send a padded 64-byte request with a
+one-byte envelope length, the encoded `Probe`, and zero padding. Replies are
+compact envelopes. The server also accepts compact requests and drops them
+when the reply would exceed their byte budget. The reference binding selects
+a single room by UDP endpoint. See [ADR-0007](adr/0007-quinn-tokio-room-transport.md)
+and the [padded request vector](../crates/lmp-quic/tests/golden/probe-v0.1.hex)
+for `Probe{seq: 1, t0: 1000000007}` at epoch 3, revision 5.
 
 ---
 
@@ -163,10 +167,15 @@ that they can be specified later without a version bump.
 1. The server tracks host liveness. Any message or probe from the host counts as
    activity.
 2. After **30 s** without host activity, the server MUST transfer authority to the
-   **deputy**: the member that is ready and buffered (`SetReady{ready: true}`) with the
-   lowest smoothed RTT; ties are broken by the byte-wise smallest `client_id`.
+   **deputy**. Rank eligible, ready and buffered members (`SetReady{ready: true}`)
+   by smoothed RTT and break ties by the byte-wise smallest `client_id`.
+   The reference server requires two seconds of membership before a deputy
+   can be elected. A connection replacement keeps that membership age.
+   Restored memberships keep their age when the checkpoint records it. If
+   tenure delays a ready deputy, the room retries when the deputy qualifies.
 3. On transfer the server MUST increment `epoch`, and MUST broadcast
-   `HostChanged{epoch, new_host, reason: HostSilent}` to all members.
+   `HostChanged{epoch, new_host, reason: HostSilent}` to all members. An
+   election deferred by tenure uses `ServerDecision` on completion.
 4. If no member is eligible, the room keeps no host (`host = None`); playback
    continues on the current timeline and the queue still advances.
 5. A host that leaves explicitly causes an immediate transfer with `reason: HostLeft`.
@@ -218,8 +227,10 @@ client  t0 ──Probe{seq, t0}──────────────▶ t1 
   unchanged.
 - `t1`, `t2`: room clock at receive and transmit. The server SHOULD take `t1` as early
   and `t2` as late as possible in its processing path.
-- A `ProbeReply` MUST NOT be larger than the `Probe` it answers plus 16 bytes, and the
-  server MUST rate-limit probes per connection (amplification; §10).
+- On the native QUIC binding a `ProbeReply` MUST fit in the bytes of the
+  request datagram, including padding. On other bindings it MUST fit in the
+  encoded request size plus 16 bytes. The server MUST rate-limit probes per
+  connection (§10).
 - Probes MAY be lost. Clients MUST NOT retransmit probes; they send new ones.
 
 Per exchange:
@@ -588,6 +599,11 @@ catches up through the drift ladder or a local seek after rebuffering.
    that has ended, QUIC application close code 11 asks for a fresh join. The
    client uses the configured admission token and derives a new credential on
    the subsequent accepted connection.
+8. Native QUIC application close code 12 signals a temporary admission rate
+   limit. Reconnecting clients use the normal backoff.
+9. Reliable controls are paced on the stream. If a replacement connection
+   exceeds the retained membership's control budget, the server closes it
+   with application code 13 and permits an authenticated rejoin.
 
 Implementation: [#7](https://github.com/Infinifar/listenmesh/issues/7).
 See [ADR-0009](adr/0009-quic-membership-credentials.md) for the QUIC credential
@@ -665,7 +681,9 @@ four-byte little-endian sequence number. The client echoes it as `ReportDrift.se
 using a recent device-clock sample from that timeline. The reference server
 accepts one reply from the selected member within three seconds. It checks the
 active timeline, the plausible position window and the error magnitude before
-recording the sample. See [the measurements](media-clock.md#7-desync-canary-and-acceptance)
+recording the sample. The room median uses the latest sample from each recent
+responder, with at least three distinct clients. See
+[the measurements](media-clock.md#7-desync-canary-and-acceptance)
 and [#11](https://github.com/Infinifar/listenmesh/issues/11).
 
 ---

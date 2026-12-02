@@ -8,11 +8,12 @@ use lmp_core::codec::MAX_MESSAGE_SIZE;
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::room::checkpoint::Checkpoint;
+use crate::room::checkpoint::{Checkpoint, ElectionCheckpoint};
 
 const CHECKPOINT: &str = "room.postcard";
 const IDENTITY: &str = "identity.postcard";
-const ROOM_FORMAT: &[u8] = b"LMP-room\x01";
+const ROOM_FORMAT_V1: &[u8] = b"LMP-room\x01";
+const ROOM_FORMAT: &[u8] = b"LMP-room\x02";
 const IDENTITY_FORMAT: &[u8] = b"LMP-tls\x01";
 const MAX_STATE_BYTES: usize = 8 * MAX_MESSAGE_SIZE;
 const MAX_IDENTITY_BYTES: usize = 64 * 1024;
@@ -149,11 +150,28 @@ impl RoomStore {
     }
 
     pub(crate) fn load_checkpoint(&self) -> Result<Option<Checkpoint>, StorageError> {
-        self.load(CHECKPOINT, ROOM_FORMAT, MAX_STATE_BYTES)
+        let path = self.directory.join(CHECKPOINT);
+        let Some(bytes) = read(&path, MAX_STATE_BYTES)? else {
+            return Ok(None);
+        };
+        if let Some(data) = bytes.strip_prefix(ROOM_FORMAT) {
+            let (mut checkpoint, election): (Checkpoint, ElectionCheckpoint) = decode(data, &path)?;
+            checkpoint.election = election;
+            return Ok(Some(checkpoint));
+        }
+        let data = bytes
+            .strip_prefix(ROOM_FORMAT_V1)
+            .ok_or_else(|| invalid(&path, "unsupported format"))?;
+        decode(data, &path).map(Some)
     }
 
     pub(crate) fn save_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), StorageError> {
-        self.save(CHECKPOINT, ROOM_FORMAT, MAX_STATE_BYTES, checkpoint)
+        self.save(
+            CHECKPOINT,
+            ROOM_FORMAT,
+            MAX_STATE_BYTES,
+            &(checkpoint, &checkpoint.election),
+        )
     }
 
     fn load<T: DeserializeOwned>(
@@ -163,22 +181,13 @@ impl RoomStore {
         limit: usize,
     ) -> Result<Option<T>, StorageError> {
         let path = self.directory.join(name);
-        let file = match File::open(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            result => io_at(result, &path)?,
+        let Some(bytes) = read(&path, limit)? else {
+            return Ok(None);
         };
-        let mut bytes = Vec::new();
-        io_at(file.take(limit as u64 + 1).read_to_end(&mut bytes), &path)?;
         let data = bytes
             .strip_prefix(format)
-            .filter(|_| bytes.len() <= limit)
-            .ok_or_else(|| invalid(&path, "unsupported format or file size"))?;
-        let (value, rest) =
-            postcard::take_from_bytes(data).map_err(|_| invalid(&path, "invalid encoding"))?;
-        if !rest.is_empty() {
-            return Err(invalid(&path, "trailing data"));
-        }
-        Ok(Some(value))
+            .ok_or_else(|| invalid(&path, "unsupported format"))?;
+        decode(data, &path).map(Some)
     }
 
     fn save<T: Serialize>(
@@ -208,6 +217,28 @@ impl RoomStore {
     }
 }
 
+fn read(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, StorageError> {
+    let file = match File::open(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => io_at(result, path)?,
+    };
+    let mut bytes = Vec::new();
+    io_at(file.take(limit as u64 + 1).read_to_end(&mut bytes), path)?;
+    if bytes.len() > limit {
+        return Err(invalid(path, "state exceeds its size limit"));
+    }
+    Ok(Some(bytes))
+}
+
+fn decode<T: DeserializeOwned>(data: &[u8], path: &Path) -> Result<T, StorageError> {
+    let (value, rest) =
+        postcard::take_from_bytes(data).map_err(|_| invalid(path, "invalid encoding"))?;
+    if !rest.is_empty() {
+        return Err(invalid(path, "trailing data"));
+    }
+    Ok(value)
+}
+
 fn io_at<T>(result: io::Result<T>, path: &Path) -> Result<T, StorageError> {
     result.map_err(|source| StorageError::Io {
         path: path.into(),
@@ -225,6 +256,32 @@ fn invalid(path: &Path, reason: &'static str) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_checkpoints_written_before_election_metadata() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::room::{Room, RoomConfig};
+        use lmp_core::message::RoomId;
+        use lmp_core::time::HostTime;
+
+        let id = RoomId("legacy-room".into());
+        let (_, room) = Room::new(id.clone(), RoomConfig::default());
+        let dir = tempfile::tempdir()?;
+        let store = RoomStore::open(dir.path())?;
+        store.save(
+            CHECKPOINT,
+            ROOM_FORMAT_V1,
+            MAX_STATE_BYTES,
+            &room.checkpoint(HostTime(0), None),
+        )?;
+        let saved = store
+            .load_checkpoint()?
+            .ok_or("missing old-format checkpoint")?;
+        let (_, mut restored) = Room::new(id, RoomConfig::default());
+        restored.restore_checkpoint(saved, HostTime(0), false)?;
+        assert_eq!(restored.snapshot(), room.snapshot());
+        Ok(())
+    }
 
     #[test]
     fn the_store_rejects_concurrent_owners_and_corrupt_state()

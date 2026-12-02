@@ -8,8 +8,8 @@ use quinn::crypto::rustls::{
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use quinn::{Connection, Endpoint, TransportConfig, rustls};
 
-/// ALPN identifier for the QUIC binding of LMP wire version 0.
-pub const ALPN: &[u8] = b"lmp/0";
+/// ALPN identifier for LMP wire version 0 with padded QUIC probes.
+pub const ALPN: &[u8] = b"lmp/0.1";
 
 const PROBE_DATAGRAM_BUFFER_BYTES: usize = 16 * 1024;
 

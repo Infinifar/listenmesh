@@ -11,11 +11,20 @@ use lmp_core::message::{
     ProbeTransport, Profile, RESYNC_REQUEST_EXTENSION, ReportDrift, RoomId, ServerEnvelope,
     ServerMessage, SetReady, Snapshot, Timeline, VersionRange,
 };
-use lmp_core::time::{Epoch, PosMs, Rev};
+use lmp_core::time::{Epoch, PosMs, Rate, Rev};
 use lmp_core::timeline::position_at;
 
 use crate::probe::ProbeScheduler;
 use crate::timeline::{PlaybackSchedule, PlaybackTimeline, state_from_rate};
+
+/// Clock and playback safeguards triggered on the current connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionDiagnostics {
+    /// The clock fit exceeded the allowed frequency skew and was limited.
+    pub skew_limited: bool,
+    /// A server timeline advertised an invalid playback rate.
+    pub rate_rejected: bool,
+}
 
 /// A server message could not be accepted.
 #[derive(Debug, PartialEq, Eq)]
@@ -104,6 +113,7 @@ pub struct Session {
     probes: ProbeScheduler,
     resync: ResyncState,
     restart_not_before_ns: Option<u64>,
+    diagnostics: SessionDiagnostics,
     drift_canaries: bool,
     pending_canary: Option<DriftCanary>,
     last_drift_reply_at: Option<u64>,
@@ -123,6 +133,7 @@ impl Session {
             probes: ProbeScheduler::new(),
             resync: ResyncState::Current,
             restart_not_before_ns: None,
+            diagnostics: SessionDiagnostics::default(),
             drift_canaries: false,
             pending_canary: None,
             last_drift_reply_at: None,
@@ -168,6 +179,7 @@ impl Session {
         self.probes.reset();
         self.resync = ResyncState::Current;
         self.restart_not_before_ns = None;
+        self.diagnostics = SessionDiagnostics::default();
         self.pending_canary = None;
         self.last_drift_reply_at = None;
     }
@@ -196,6 +208,12 @@ impl Session {
     pub fn version(&self) -> Option<(Epoch, Rev)> {
         self.snapshot.as_ref()?;
         self.last_applied
+    }
+
+    /// Returns the safeguards triggered since joining this connection.
+    #[must_use]
+    pub const fn diagnostics(&self) -> SessionDiagnostics {
+        self.diagnostics
     }
 
     /// Earliest reconnect time on the client clock after a restart notice.
@@ -265,6 +283,7 @@ impl Session {
                     return self.invalid("Timeline revision does not match its envelope");
                 }
                 if self.accept_update(epoch, rev) {
+                    self.validate_rate(timeline.rate)?;
                     self.apply_timeline(timeline, local_now_ns);
                     self.last_applied = Some((epoch, rev));
                 }
@@ -403,6 +422,7 @@ impl Session {
         {
             return Ok(false);
         }
+        self.diagnostics.skew_limited |= self.probes.skew_limited();
         self.observe_epoch(epoch);
         Ok(true)
     }
@@ -558,6 +578,7 @@ impl Session {
         if snapshot.timeline.rev > rev || snapshot.queue_rev > rev {
             return self.invalid("snapshot components exceed the envelope revision");
         }
+        self.validate_rate(snapshot.timeline.rate)?;
         if snapshot.state == PlaybackState::Suspending && !snapshot.timeline.rate.is_stopped() {
             return self.invalid("suspended snapshot has a running timeline");
         }
@@ -578,6 +599,14 @@ impl Session {
         self.highest_epoch = epoch;
         self.last_applied = Some((epoch, rev));
         self.resync = ResyncState::Current;
+        Ok(())
+    }
+
+    fn validate_rate(&mut self, rate: Rate) -> Result<(), SessionError> {
+        if !rate.is_valid_playback() {
+            self.diagnostics.rate_rejected = true;
+            return self.invalid("timeline rate is outside the supported playback range");
+        }
         Ok(())
     }
 

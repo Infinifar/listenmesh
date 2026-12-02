@@ -91,6 +91,10 @@ impl ProbeScheduler {
         self.estimator.estimate()
     }
 
+    pub(crate) fn skew_limited(&self) -> bool {
+        self.estimator.skew_limited()
+    }
+
     /// Returns the next send deadline in local nanoseconds.
     ///
     /// A deadline of zero means the first probe is ready immediately. A

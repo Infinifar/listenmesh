@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod drift;
+mod limits;
 pub mod quic;
 pub mod room;
 pub mod storage;

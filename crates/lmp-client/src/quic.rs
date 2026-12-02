@@ -12,16 +12,19 @@ use lmp_core::message::{
 };
 use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_quic::{
-    DEFAULT_RESTART_RETRY_MS, FrameError, MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret,
-    RESTART_CLOSE_CODE, RESUME_EXPIRED_CLOSE_CODE, SUPERSEDED_CLOSE_CODE, has_lmp_alpn, read_frame,
-    write_frame,
+    ADMISSION_RATE_LIMITED_CLOSE_CODE, CONTROL_RATE_LIMITED_CLOSE_CODE, DEFAULT_RESTART_RETRY_MS,
+    FrameError, MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESTART_CLOSE_CODE,
+    RESUME_EXPIRED_CLOSE_CODE, SUPERSEDED_CLOSE_CODE, encode_probe_datagram, has_lmp_alpn,
+    read_frame, write_frame,
 };
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-use crate::session::{DriftCanary, DriftMeasurement, GroupSeek, Session, SessionError};
+use crate::session::{
+    DriftCanary, DriftMeasurement, GroupSeek, Session, SessionDiagnostics, SessionError,
+};
 use crate::timeline::PlaybackSchedule;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -59,6 +62,12 @@ pub enum QuicClientError {
     /// The peer requested fresh admission because the previous membership ended.
     #[error("the previous room membership has expired")]
     ResumeExpired,
+    /// The server temporarily refused room admission due to a rate limit.
+    #[error("room admission rate limited")]
+    AdmissionRateLimited,
+    /// The server closed this connection after its member exceeded the control budget.
+    #[error("room control rate limited")]
+    ControlRateLimited,
     /// A probe could not be queued as a datagram.
     #[error("could not send clock probe: {0}")]
     Datagram(#[from] quinn::SendDatagramError),
@@ -214,6 +223,8 @@ impl QuicSession {
         .map_err(|error| {
             if proof.resume.is_some() && closed_with(&connection, RESUME_EXPIRED_CLOSE_CODE) {
                 QuicClientError::ResumeExpired
+            } else if closed_with(&connection, ADMISSION_RATE_LIMITED_CLOSE_CODE) {
+                QuicClientError::AdmissionRateLimited
             } else {
                 error
             }
@@ -373,6 +384,12 @@ impl QuicSession {
     #[must_use]
     pub fn snapshot(&self) -> Option<&Snapshot> {
         self.session.snapshot()
+    }
+
+    /// Returns clock and playback safeguards triggered on this connection.
+    #[must_use]
+    pub fn diagnostics(&self) -> SessionDiagnostics {
+        self.session.diagnostics()
     }
 
     /// Returns the epoch and revision of the last applied room state.
@@ -556,6 +573,9 @@ impl QuicSession {
                 return Err(QuicClientError::ServerRestarting);
             }
         }
+        if result.is_err() && closed_with(&self.connection, CONTROL_RATE_LIMITED_CLOSE_CODE) {
+            return Err(QuicClientError::ControlRateLimited);
+        }
         result
     }
 
@@ -646,10 +666,17 @@ impl QuicSession {
     }
 
     fn send_due_probe(&mut self) -> Result<bool, QuicClientError> {
-        let Some(probe) = self.session.poll_probe(self.clock.now_ns()) else {
+        let Some(Envelope {
+            epoch,
+            rev,
+            body: ClientMessage::Probe(probe),
+            ..
+        }) = self.session.poll_probe(self.clock.now_ns())
+        else {
             return Ok(false);
         };
-        self.connection.send_datagram(encode(&probe)?.into())?;
+        self.connection
+            .send_datagram(encode_probe_datagram(epoch, rev, probe)?.into())?;
         Ok(true)
     }
 

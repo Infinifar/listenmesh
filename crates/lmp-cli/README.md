@@ -9,6 +9,9 @@ up to 256 MiB and the decoded PCM may use up to 512 MiB. The host publishes a
 SHA-256 fingerprint in the track reference. Each audio client checks its copy
 and keeps the audio local.
 
+The current native binding uses the `lmp/0.1` ALPN for padded clock probes.
+Build both the server and joining clients from a compatible revision.
+
 Build with `cargo build --locked -p lmp-cli`. On Linux, install the ALSA
 development headers (`libasound2-dev` on Debian and Ubuntu). Start the room on
 a host with a reachable UDP port.

@@ -59,6 +59,15 @@ pub(crate) struct Checkpoint {
     active: Timeline,
     pending: Option<Timeline>,
     seek: Option<SeekPhase>,
+    // Format 2 stores this alongside the version 1 payload.
+    #[serde(skip)]
+    pub(crate) election: ElectionCheckpoint,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct ElectionCheckpoint {
+    pub(crate) waiting_for_deputy: Option<ClientId>,
+    pub(crate) joined_at: Vec<(ClientId, HostTime)>,
 }
 
 impl Checkpoint {
@@ -113,6 +122,16 @@ impl Room {
             active: self.active,
             pending: self.pending,
             seek: self.seek,
+            election: ElectionCheckpoint {
+                waiting_for_deputy: self.waiting_for_deputy,
+                joined_at: self
+                    .members
+                    .iter()
+                    .filter_map(|(&id, member)| {
+                        member.resume_secret.map(|_| (id, member.joined_at))
+                    })
+                    .collect(),
+            },
         }
     }
 
@@ -128,6 +147,7 @@ impl Room {
         if saved.members.len() > self.config.max_members
             || saved.grants.len() > self.config.max_members
             || saved.queue.len() > MAX_QUEUE_ENTRIES
+            || saved.election.joined_at.len() > saved.members.len()
         {
             return Err(RoomError::InvalidCheckpoint(
                 "membership or queue limit is smaller than saved state",
@@ -148,6 +168,11 @@ impl Room {
         {
             return Err(RoomError::InvalidCheckpoint(
                 "invalid room counters or time",
+            ));
+        }
+        if saved.host.is_some() && saved.election.waiting_for_deputy.is_some() {
+            return Err(RoomError::InvalidCheckpoint(
+                "hosted room has a deferred election",
             ));
         }
         let epoch = saved
@@ -172,15 +197,27 @@ impl Room {
                 return Err(RoomError::SnapshotTooLarge);
             }
         }
+        let mut ages = BTreeMap::new();
+        for (id, joined_at) in saved.election.joined_at {
+            if joined_at > saved.room_time || ages.insert(id, joined_at).is_some() {
+                return Err(RoomError::InvalidCheckpoint("invalid membership tenure"));
+            }
+        }
         let mut members = BTreeMap::new();
         for (id, secret) in saved.members {
+            let joined_at = ages.remove(&id).unwrap_or(now);
             let member = Connection {
                 online: false,
-                ..Connection::new(id, Some(MembershipSecret::new(secret)))
+                ..Connection::new(id, Some(MembershipSecret::new(secret)), joined_at)
             };
             if members.insert(id, member).is_some() {
                 return Err(RoomError::InvalidCheckpoint("duplicate member"));
             }
+        }
+        if !ages.is_empty() {
+            return Err(RoomError::InvalidCheckpoint(
+                "tenure record has no membership",
+            ));
         }
         if saved.host.is_some_and(|id| !members.contains_key(&id)) {
             return Err(RoomError::InvalidCheckpoint("missing host membership"));
@@ -208,6 +245,7 @@ impl Room {
         self.rev = rev;
         self.now = now;
         self.host = saved.host.map(|id| HostAuthority::new(id, now));
+        self.waiting_for_deputy = saved.election.waiting_for_deputy;
         self.restored_members_until =
             (!members.is_empty()).then_some(HostTime(now.0.saturating_add(HOST_SILENCE_NS)));
         self.members = members;

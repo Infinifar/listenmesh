@@ -11,6 +11,29 @@ use super::*;
 use crate::message::ProbeReply;
 use crate::time::HostTime;
 
+#[test]
+fn keeps_applied_clock_skew_within_the_sanity_limit() -> Result<(), SampleError> {
+    for sign in [-1_i64, 1] {
+        let mut estimator = ClockEstimator::new(EstimatorConfig::default());
+        for second in 0..=12_u32 {
+            estimator.add_sample(ClockSample {
+                local_mid: u64::from(second) * 1_000_000_000,
+                offset_ns: sign * i64::from(second) * 2_000_000,
+                rtt_ns: 1_000_000,
+            })?;
+        }
+        assert!(estimator.skew_limited());
+        let Some(result) = estimator.estimate() else {
+            panic!("synthetic clock was not estimated");
+        };
+        assert_abs_diff_eq!(result.skew_ppm.abs(), 500.0, epsilon = 1e-9);
+        assert!(result.skew_ppm * (sign as f64) > 0.0);
+        estimator.clear();
+        assert!(!estimator.skew_limited());
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Simulation harness
 // ---------------------------------------------------------------------------

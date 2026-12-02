@@ -89,6 +89,11 @@ they span ≥ 2 s. Before that, `b = 0` and `a` is the mean offset of the kept s
 This makes the cold-start burst (10 probes in 1 s) produce a usable offset without a
 wild skew estimate.
 
+The reference fit limits the applied skew to ±500 ppm and fits the offset at
+that constrained slope. The client library records when this safeguard or
+the playback rate check triggers. The CLI reports each warning once per
+connection.
+
 ### 4.4 Error analysis
 
 For `n` kept samples spread uniformly over a span `T`, with per-sample offset noise σ,

@@ -119,6 +119,42 @@ fn restart_hint_keeps_playback_and_ignores_the_previous_epoch() -> TestResult {
 }
 
 #[test]
+fn an_out_of_range_timeline_preserves_the_last_accepted_playback() -> TestResult {
+    let state = snapshot();
+    let mut session = Session::new(state.room.clone(), CLIENT);
+    welcome(&mut session, EPOCH, Rev(4), state.clone(), 3_450)?;
+    let unsafe_timeline = Timeline {
+        rate: Rate(4_000_001),
+        rev: Rev(5),
+        ..state.timeline
+    };
+    let frame = encode(&Envelope::new(
+        EPOCH,
+        Rev(5),
+        ServerMessage::Timeline(unsafe_timeline),
+    ))?;
+    assert!(session.receive(&frame, 3_550 * MS).is_err());
+    assert!(session.diagnostics().rate_rejected);
+    assert_eq!(session.version(), Some((EPOCH, Rev(4))));
+    assert_eq!(
+        session.snapshot().map(|snapshot| snapshot.timeline),
+        Some(state.timeline)
+    );
+    assert!(session.take_resync_request().is_some());
+    Ok(())
+}
+
+#[test]
+fn rejects_an_out_of_range_rate_in_welcome() {
+    let mut state = snapshot();
+    state.timeline.rate = Rate(249_999);
+    let mut session = Session::new(state.room.clone(), CLIENT);
+    assert!(welcome(&mut session, EPOCH, Rev(4), state, 3_450).is_err());
+    assert!(session.snapshot().is_none());
+    assert!(session.diagnostics().rate_rejected);
+}
+
+#[test]
 fn a_contiguous_host_change_updates_authority_and_rejects_the_previous_epoch() -> TestResult {
     let mut state = snapshot();
     let deputy = ClientId([8; 16]);

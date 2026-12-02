@@ -77,6 +77,12 @@ impl Rate {
     pub const fn is_stopped(self) -> bool {
         self.0 == 0
     }
+
+    /// Whether the rate is stopped or within the nominal range of 0.25× to 4×.
+    #[must_use]
+    pub const fn is_valid_playback(self) -> bool {
+        self.is_stopped() || (self.0 >= Self::SCALE / 4 && self.0 <= Self::SCALE * 4)
+    }
 }
 
 impl Default for Rate {

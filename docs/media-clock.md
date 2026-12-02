@@ -120,6 +120,13 @@ sample. The reported expected position must match the room's active position
 over the request window, with one second of allowance for device timestamps on
 either side. The absolute error must be at most 1,000 ms.
 
+The server also exports `listenmesh_median_drift_ms` and
+`listenmesh_median_abs_drift_ms`. Each client contributes its latest
+sample from the five-minute window. Read the medians together with
+`listenmesh_drift_sample_members`. The medians are unavailable (NaN) before
+three distinct clients have reported. The window resets when steady
+playback stops. The histograms retain the individual accepted reports.
+
 Use `histogram_quantile(0.95, sum by (le, room) (increase(listenmesh_abs_drift_ms_bucket[30m])))`
 for each room's estimated P95. Drop `room` from the grouping for a node-wide
 query. With integer millisecond samples, the `le="14"` bucket divided by the

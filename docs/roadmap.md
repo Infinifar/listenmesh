@@ -119,6 +119,9 @@ deputy after host silence or explicit departure, and a former host can reclaim
 authority after authenticating its reconnect within the reclaim window.
 With a configured state directory, the server checkpoints on planned restart.
 Clients retain playback and reconnect to the restored room at a new epoch.
+The reference binding limits admission and control traffic, caps probe
+replies at the request size, and publishes per-room drift medians. The client
+limits applied clock skew and rejects invalid playback rates.
 
 Acceptance criteria:
 
@@ -132,6 +135,15 @@ Acceptance criteria:
 without closing its socket; restart the server) during playback: audio never stops on
 surviving clients, every client re-converges to < 50 ms within 10 s of each event, and
 no client accepts a stale-epoch message.
+
+Run the local audio scenario on Linux with PipeWire, `pactl`, `parec`, and
+Python 3.10 or newer. The runner captures two virtual audio outputs. The
+session tests check rejection of stale epochs.
+
+```sh
+cargo build --locked -p lmp-cli
+python3 -B tools/m3_chaos.py
+```
 
 Issues: [#7](https://github.com/Infinifar/listenmesh/issues/7),
 [#8](https://github.com/Infinifar/listenmesh/issues/8),

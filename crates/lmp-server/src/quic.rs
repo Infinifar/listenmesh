@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::future::{Future, pending};
 use std::io;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -12,15 +13,19 @@ use lmp_core::codec::decode;
 use lmp_core::message::{ClientEnvelope, ClientId, ClientMessage, ProbeTransport, RoomId};
 use lmp_core::time::HostTime;
 use lmp_quic::{
-    DEFAULT_RESTART_RETRY_MS, MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret,
-    RESTART_CLOSE_CODE, RESUME_EXPIRED_CLOSE_CODE, SUPERSEDED_CLOSE_CODE, has_lmp_alpn, read_frame,
-    write_frame,
+    ADMISSION_RATE_LIMITED_CLOSE_CODE, CONTROL_RATE_LIMITED_CLOSE_CODE, DEFAULT_RESTART_RETRY_MS,
+    MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESTART_CLOSE_CODE,
+    RESUME_EXPIRED_CLOSE_CODE, SUPERSEDED_CLOSE_CODE, decode_probe_datagram, has_lmp_alpn,
+    read_frame, write_frame,
 };
 use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, VarInt};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{Id, JoinSet};
 use tokio::time::{sleep, timeout};
 
+use crate::limits::{
+    AdmissionLimits, Budget, CONTROL_TRAFFIC, PROBE_TRAFFIC, SOURCE_ADMISSION, SOURCE_RESUME,
+};
 use crate::room::checkpoint::BootTime;
 use crate::room::{Admission, Room, RoomConfig, RoomError, RoomInput};
 use crate::storage::{RoomStore, StorageError};
@@ -29,8 +34,6 @@ const MAX_PENDING_HANDSHAKES: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-// A v0 Probe and its envelope take under 64 bytes even at each field's maximum.
-const MAX_PROBE_DATAGRAM: usize = 64;
 const PROBE_YIELD_INTERVAL: u8 = 32;
 
 /// The room could not finish an internal state transition.
@@ -132,6 +135,8 @@ async fn serve_room(
         room,
         clock,
         members: HashMap::new(),
+        source_admissions: AdmissionLimits::new(SOURCE_ADMISSION),
+        source_resumes: AdmissionLimits::new(SOURCE_RESUME),
     };
     let mut workers = JoinSet::new();
     let restarting_peers = Arc::new(AtomicBool::new(false));
@@ -176,7 +181,7 @@ async fn serve_room(
                     Err(error) => error.id(),
                 };
                 let now = HostTime(driver.clock.now_ns());
-                if driver.room.host_silence_due(now) {
+                if driver.room.next_election_at().is_some_and(|deadline| deadline <= now) {
                     driver.advance(&mut events, None, now)?;
                 }
                 driver.disconnect(task, now)?;
@@ -215,10 +220,11 @@ enum Event {
     Join {
         task: Id,
         client_id: ClientId,
+        source: IpAddr,
         connection: Connection,
         envelope: ClientEnvelope,
         admission: Option<Admission>,
-        accepted: oneshot::Sender<Result<(), RoomError>>,
+        accepted: oneshot::Sender<Result<Budget, RoomError>>,
         restart: oneshot::Sender<RestartFrames>,
     },
     Control {
@@ -249,6 +255,8 @@ struct Driver {
     room: Room,
     clock: MonotonicClock,
     members: HashMap<Id, Peer>,
+    source_admissions: AdmissionLimits<IpAddr>,
+    source_resumes: AdmissionLimits<IpAddr>,
 }
 
 impl Driver {
@@ -302,16 +310,16 @@ impl Driver {
         event: Option<Event>,
         now: HostTime,
     ) -> Result<(), QuicServerError> {
-        let Some(deadline) = self
+        if self
             .room
-            .host_silence_at()
-            .filter(|deadline| *deadline <= now)
-        else {
+            .next_election_at()
+            .is_none_or(|deadline| deadline > now)
+        {
             return match event {
                 Some(event) => self.dispatch(event, now),
                 None => self.tick(now),
             };
-        };
+        }
         // Use the state received before the deadline, including readiness.
         // Bound the drain so continued traffic cannot delay expiry.
         let mut pending = Vec::with_capacity(events.len() + usize::from(event.is_some()));
@@ -322,31 +330,42 @@ impl Driver {
             };
             pending.push(event);
         }
-        let before_deadline = HostTime(deadline.0.saturating_sub(1));
-        let mut deferred = Vec::new();
-        for event in pending {
-            match &event {
-                Event::Control { received_at, .. } | Event::Probe { received_at, .. }
-                    if *received_at < deadline =>
-                {
-                    self.dispatch(event, before_deadline)?
+        let mut deferred = Vec::with_capacity(pending.len());
+        while let Some(deadline) = self
+            .room
+            .next_election_at()
+            .filter(|deadline| *deadline <= now)
+        {
+            let before_deadline = HostTime(deadline.0.saturating_sub(1));
+            for event in pending.drain(..) {
+                match &event {
+                    Event::Control { received_at, .. } | Event::Probe { received_at, .. }
+                        if *received_at < deadline =>
+                    {
+                        self.dispatch(event, before_deadline)?
+                    }
+                    _ => deferred.push(event),
                 }
-                _ => deferred.push(event),
             }
-        }
-        if self.room.host_silence_due(now) {
+            std::mem::swap(&mut pending, &mut deferred);
+            // Readiness can move maturity to another member's deadline.
+            // Process inputs before that deadline before electing anyone.
+            if self.room.next_election_at() != Some(deadline) {
+                continue;
+            }
             let explicit_host = self.members.iter().find_map(|(&task, peer)| {
                 (self.room.is_host(peer.client_id) && explicitly_left(&peer.connection))
                     .then_some(task)
             });
             if let Some(task) = explicit_host {
-                self.disconnect(task, now)?;
+                self.disconnect(task, deadline)?;
             } else {
                 self.sample_deputies();
+                self.tick(deadline)?;
             }
         }
         self.tick(now)?;
-        for event in deferred {
+        for event in pending {
             self.dispatch(event, now)?;
         }
         Ok(())
@@ -373,6 +392,7 @@ impl Driver {
             Event::Join {
                 task,
                 client_id,
+                source,
                 connection,
                 envelope,
                 admission,
@@ -382,13 +402,30 @@ impl Driver {
                 if accepted.is_closed() || connection.close_reason().is_some() {
                     return Ok(());
                 }
-                if let Err(error) = self
+                // The connection completed its QUIC handshake before Join,
+                // so an unvalidated source cannot spend an IP's allowance.
+                let resume = admission
+                    .as_ref()
+                    .and_then(|admission| admission.proof.resume);
+                let budget = if self.room.verified_resume(client_id, resume, now).is_some() {
+                    &mut self.source_resumes
+                } else {
+                    &mut self.source_admissions
+                };
+                if !budget.take(source, now) {
+                    let _ = accepted.send(Err(RoomError::AdmissionRateLimited));
+                    return Ok(());
+                }
+                let control_budget = match self
                     .room
                     .admit_connection(client_id, envelope, admission, now)
                 {
-                    let _ = accepted.send(Err(error));
-                    return Ok(());
-                }
+                    Ok(budget) => budget,
+                    Err(error) => {
+                        let _ = accepted.send(Err(error));
+                        return Ok(());
+                    }
+                };
                 let prior = self
                     .members
                     .iter()
@@ -410,7 +447,7 @@ impl Driver {
                         restart: Some(restart),
                     },
                 );
-                if accepted.send(Ok(())).is_err() {
+                if accepted.send(Ok(control_budget)).is_err() {
                     return self.disconnect(task, now);
                 }
                 self.flush();
@@ -426,12 +463,18 @@ impl Driver {
                 if peer.connection.close_reason().is_some() {
                     return self.disconnect(task, now);
                 }
-                if self
+                if let Err(error) = self
                     .room
                     .message(peer.client_id, envelope, received_at, now)
-                    .is_err()
                 {
-                    close_protocol(&peer.connection);
+                    if matches!(error, RoomError::ControlRateLimited) {
+                        peer.connection.close(
+                            VarInt::from_u32(CONTROL_RATE_LIMITED_CLOSE_CODE),
+                            b"room control rate limited",
+                        );
+                    } else {
+                        close_protocol(&peer.connection);
+                    }
                     return self.disconnect(task, now);
                 }
                 self.flush();
@@ -524,6 +567,7 @@ async fn run_connection(
         send,
         recv,
         client_id,
+        source,
         envelope,
         admission,
     })) = timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await
@@ -536,6 +580,7 @@ async fn run_connection(
         .send(Event::Join {
             task,
             client_id,
+            source,
             connection: connection.clone(),
             envelope,
             admission,
@@ -549,12 +594,19 @@ async fn run_connection(
     }
     // Once the admission request is queued, wait for the actor's decision.
     // Cancelling this wait can abandon a replacement already installed by it.
-    match result.await {
-        Ok(Ok(())) => {}
+    let control_budget = match result.await {
+        Ok(Ok(budget)) => budget,
         Ok(Err(RoomError::ResumeExpired)) => {
             connection.close(
                 VarInt::from_u32(RESUME_EXPIRED_CLOSE_CODE),
                 b"room membership expired",
+            );
+            return;
+        }
+        Ok(Err(RoomError::AdmissionRateLimited)) => {
+            connection.close(
+                VarInt::from_u32(ADMISSION_RATE_LIMITED_CLOSE_CODE),
+                b"room admission rate limited",
             );
             return;
         }
@@ -563,11 +615,11 @@ async fn run_connection(
             return;
         }
         Err(_) => return,
-    }
+    };
     // The read and write futures are created once. A partly consumed frame
     // is abandoned only when the connection itself is being closed.
     tokio::select! {
-        () = read_control(recv, &clock, &sender, task) => {}
+        () = read_control(recv, &clock, &sender, task, control_budget) => {}
         () = read_probes(&connection, &clock, &sender, task) => {}
         () = write_control(send, &connection, &sender, task, draining) => {}
     }
@@ -584,11 +636,13 @@ struct Handshake {
     send: SendStream,
     recv: RecvStream,
     client_id: ClientId,
+    source: IpAddr,
     envelope: ClientEnvelope,
     admission: Option<Admission>,
 }
 
 async fn handshake(incoming: Incoming) -> Option<Handshake> {
+    let source = incoming.remote_address().ip().to_canonical();
     let connection = incoming.await.ok()?;
     if !has_lmp_alpn(&connection) || connection.max_datagram_size().is_none() {
         close_protocol(&connection);
@@ -648,6 +702,7 @@ async fn handshake(incoming: Incoming) -> Option<Handshake> {
         send,
         recv,
         client_id: hello.client_id,
+        source,
         envelope,
         admission,
     })
@@ -658,8 +713,19 @@ async fn read_control(
     clock: &MonotonicClock,
     sender: &mpsc::Sender<Event>,
     task: Id,
+    mut budget: Budget,
 ) {
-    while let Ok(Some(bytes)) = read_frame(&mut recv).await {
+    loop {
+        let delay = budget.wait_ns(CONTROL_TRAFFIC, HostTime(clock.now_ns()));
+        if delay != 0 {
+            sleep(Duration::from_nanos(delay)).await;
+            continue;
+        }
+        let Ok(Some(bytes)) = read_frame(&mut recv).await else {
+            return;
+        };
+        let received_at = HostTime(clock.now_ns());
+        let _ = budget.take(CONTROL_TRAFFIC, received_at);
         let Ok(envelope) = decode::<ClientMessage>(&bytes) else {
             return;
         };
@@ -673,7 +739,7 @@ async fn read_control(
             .send(Event::Control {
                 task,
                 envelope,
-                received_at: HostTime(clock.now_ns()),
+                received_at,
             })
             .await
             .is_err()
@@ -690,11 +756,11 @@ async fn read_probes(
     task: Id,
 ) {
     let mut since_yield = 0;
+    let mut budget = Budget::default();
     while let Ok(bytes) = connection.read_datagram().await {
         let received_at = HostTime(clock.now_ns());
-        if bytes.len() <= MAX_PROBE_DATAGRAM
-            && let Ok(envelope) = decode::<ClientMessage>(&bytes)
-            && matches!(envelope.body, ClientMessage::Probe(_))
+        if budget.take(PROBE_TRAFFIC, received_at)
+            && let Some(envelope) = decode_probe_datagram(&bytes)
         {
             // Overloaded rooms drop probes; control readers apply backpressure.
             let event = Event::Probe {

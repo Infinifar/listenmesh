@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 use crate::message::ProbeReply;
 use crate::time::HostTime;
 
+const MAX_CLOCK_SLOPE: f64 = 500.0e-6;
+
 /// One NTP-style four-timestamp exchange, reduced to the quantities the
 /// estimator needs.
 ///
@@ -181,6 +183,7 @@ pub struct ClockEstimator {
     window: VecDeque<ClockSample>,
     scratch: Vec<ClockSample>,
     estimate: Option<Estimate>,
+    skew_limited: bool,
 }
 
 impl ClockEstimator {
@@ -196,6 +199,7 @@ impl ClockEstimator {
             window: VecDeque::with_capacity(config.capacity),
             scratch: Vec::with_capacity(config.capacity),
             estimate: None,
+            skew_limited: false,
         }
     }
 
@@ -234,8 +238,9 @@ impl ClockEstimator {
             self.window.pop_front();
         }
         self.window.push_back(sample);
-        let estimate = self.recompute();
+        let (estimate, skew_limited) = self.recompute();
         self.estimate = Some(estimate);
+        self.skew_limited = skew_limited;
         Ok(estimate)
     }
 
@@ -243,6 +248,12 @@ impl ClockEstimator {
     #[must_use]
     pub fn estimate(&self) -> Option<Estimate> {
         self.estimate
+    }
+
+    /// Whether the latest fit reached the frequency limit of ±500 ppm.
+    #[must_use]
+    pub const fn skew_limited(&self) -> bool {
+        self.skew_limited
     }
 
     /// Number of samples in the window.
@@ -261,6 +272,7 @@ impl ClockEstimator {
     pub fn clear(&mut self) {
         self.window.clear();
         self.estimate = None;
+        self.skew_limited = false;
     }
 
     /// Number of samples kept by the min-RTT filter for a window of `n`.
@@ -270,7 +282,7 @@ impl ClockEstimator {
             .min(n)
     }
 
-    fn recompute(&mut self) -> Estimate {
+    fn recompute(&mut self) -> (Estimate, bool) {
         self.scratch.clear();
         self.scratch.extend(self.window.iter().copied());
         // Deterministic order: by RTT, ties broken by time.
@@ -283,7 +295,7 @@ impl ClockEstimator {
 }
 
 /// Least-squares fit of `offset = a + b·(t − t_ref)` over `kept` (non-empty).
-fn fit(kept: &[ClockSample], config: &EstimatorConfig) -> Estimate {
+fn fit(kept: &[ClockSample], config: &EstimatorConfig) -> (Estimate, bool) {
     let n = kept.len();
     let mut min_t = u64::MAX;
     let mut max_t = 0u64;
@@ -319,7 +331,8 @@ fn fit(kept: &[ClockSample], config: &EstimatorConfig) -> Estimate {
     let span = max_t.saturating_sub(min_t);
     let skew_estimated =
         n >= config.min_skew_samples && span >= config.min_skew_span_ns && sxx > 0.0;
-    let slope = if skew_estimated { sxy / sxx } else { 0.0 };
+    let observed_slope = if skew_estimated { sxy / sxx } else { 0.0 };
+    let slope = observed_slope.clamp(-MAX_CLOCK_SLOPE, MAX_CLOCK_SLOPE);
     let offset_ns = mean_y - slope * mean_x;
 
     let mut sse = 0.0f64;
@@ -329,7 +342,7 @@ fn fit(kept: &[ClockSample], config: &EstimatorConfig) -> Estimate {
         sse += r * r;
     }
 
-    Estimate {
+    let estimate = Estimate {
         reference_local,
         offset_ns,
         skew_ppm: slope * 1e6,
@@ -337,7 +350,8 @@ fn fit(kept: &[ClockSample], config: &EstimatorConfig) -> Estimate {
         samples_used: n,
         min_rtt_ns: min_rtt,
         residual_rms_ns: (sse / nf).sqrt(),
-    }
+    };
+    (estimate, observed_slope.abs() > MAX_CLOCK_SLOPE)
 }
 
 /// `a − b` as `f64` without intermediate overflow.

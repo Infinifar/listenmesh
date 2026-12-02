@@ -1,19 +1,29 @@
 //! Diagnostic drift canaries and histogram names for metrics exporters.
 
+use std::collections::BTreeMap;
+
 use lmp_core::message::{ClientId, Extension, ReportDrift, RoomId, Timeline};
 use lmp_core::time::{HostTime, Rev};
 use lmp_core::timeline::position_at;
-use metrics::{Histogram, histogram};
+use metrics::{Gauge, Histogram, gauge, histogram};
 
 /// Signed device position minus the expected position, in milliseconds.
 pub const DRIFT_METRIC: &str = "listenmesh_drift_ms";
 /// Absolute device position error, in milliseconds.
 pub const ABS_DRIFT_METRIC: &str = "listenmesh_abs_drift_ms";
+/// Median signed error across distinct recent responders, in milliseconds.
+pub const MEDIAN_DRIFT_METRIC: &str = "listenmesh_median_drift_ms";
+/// Median absolute error across distinct recent responders, in milliseconds.
+pub const MEDIAN_ABS_DRIFT_METRIC: &str = "listenmesh_median_abs_drift_ms";
+/// Number of distinct recent responders used for the median.
+pub const DRIFT_SAMPLE_MEMBERS_METRIC: &str = "listenmesh_drift_sample_members";
 
 const INTERVAL_NS: u64 = 30_000_000_000;
 const RESPONSE_TIMEOUT_NS: u64 = 3_000_000_000;
 const PRESENTATION_MARGIN_NS: u64 = 1_000_000_000;
 const MAX_ERROR_MS: u64 = 1_000;
+const SAMPLE_LIFETIME_NS: u64 = 300_000_000_000;
+const MIN_MEDIAN_MEMBERS: usize = 3;
 
 #[derive(Debug)]
 struct Request {
@@ -24,23 +34,39 @@ struct Request {
 }
 
 #[derive(Debug)]
+struct Sample {
+    error_ms: i32,
+    expires_at: HostTime,
+}
+
+#[derive(Debug)]
 pub(crate) struct DriftCanary {
     next_at: Option<HostTime>,
     request: Option<Request>,
     next_seq: u32,
     signed: Histogram,
     absolute: Histogram,
+    recent: BTreeMap<ClientId, Sample>,
+    median_signed: Gauge,
+    median_abs: Gauge,
+    sample_members: Gauge,
 }
 
 impl DriftCanary {
     pub(crate) fn new(room: &RoomId) -> Self {
-        Self {
+        let canary = Self {
             next_at: None,
             request: None,
             next_seq: 0,
             signed: histogram!(DRIFT_METRIC, "room" => room.0.clone(), "profile" => "control-only"),
             absolute: histogram!(ABS_DRIFT_METRIC, "room" => room.0.clone(), "profile" => "control-only"),
-        }
+            recent: BTreeMap::new(),
+            median_signed: gauge!(MEDIAN_DRIFT_METRIC, "room" => room.0.clone(), "profile" => "control-only"),
+            median_abs: gauge!(MEDIAN_ABS_DRIFT_METRIC, "room" => room.0.clone(), "profile" => "control-only"),
+            sample_members: gauge!(DRIFT_SAMPLE_MEMBERS_METRIC, "room" => room.0.clone(), "profile" => "control-only"),
+        };
+        canary.publish_medians();
+        canary
     }
 
     pub(crate) fn next_at(&self) -> Option<HostTime> {
@@ -51,6 +77,10 @@ impl DriftCanary {
         if !playing {
             self.next_at = None;
             self.request = None;
+            if !self.recent.is_empty() {
+                self.recent.clear();
+                self.publish_medians();
+            }
             return false;
         }
         let later = now.0.checked_add(INTERVAL_NS).map(HostTime);
@@ -59,6 +89,9 @@ impl DriftCanary {
             return false;
         }
         self.next_at = later;
+        if self.expire_samples(now) {
+            self.publish_medians();
+        }
         true
     }
 
@@ -77,6 +110,9 @@ impl DriftCanary {
     pub(crate) fn member_left(&mut self, client: ClientId, host_left: bool) {
         self.request
             .take_if(|request| host_left || request.client == client);
+        if self.recent.remove(&client).is_some() {
+            self.publish_medians();
+        }
     }
 
     pub(crate) fn receive(
@@ -94,22 +130,63 @@ impl DriftCanary {
         let lower = HostTime(request.sent_at.0.saturating_sub(PRESENTATION_MARGIN_NS));
         let upper = HostTime(now.0.saturating_add(PRESENTATION_MARGIN_NS));
         let error = report.local_pos_ms.0.abs_diff(report.expected_pos_ms.0);
-        if now.0.saturating_sub(request.sent_at.0) > RESPONSE_TIMEOUT_NS
+        if now < request.sent_at
+            || now.0.saturating_sub(request.sent_at.0) > RESPONSE_TIMEOUT_NS
             || error > MAX_ERROR_MS
             || !(position_at(active, lower)..=position_at(active, upper))
                 .contains(&report.expected_pos_ms)
         {
             return;
         }
-        let error = f64::from(u32::try_from(error).unwrap_or_default());
-        self.absolute.record(error);
-        self.signed
-            .record(if report.local_pos_ms < report.expected_pos_ms {
-                -error
-            } else {
-                error
-            });
+        let magnitude = i32::try_from(error).unwrap_or_default();
+        let error_ms = if report.local_pos_ms < report.expected_pos_ms {
+            -magnitude
+        } else {
+            magnitude
+        };
+        self.absolute.record(f64::from(magnitude));
+        self.signed.record(f64::from(error_ms));
+        self.expire_samples(now);
+        // An identity contributes only its most recent measurement.
+        self.recent.insert(
+            client,
+            Sample {
+                error_ms,
+                expires_at: HostTime(now.0.saturating_add(SAMPLE_LIFETIME_NS)),
+            },
+        );
+        self.publish_medians();
     }
+
+    fn expire_samples(&mut self, now: HostTime) -> bool {
+        let before = self.recent.len();
+        self.recent.retain(|_, sample| sample.expires_at > now);
+        self.recent.len() != before
+    }
+
+    fn publish_medians(&self) {
+        self.sample_members.set(f64::from(
+            u32::try_from(self.recent.len()).unwrap_or(u32::MAX),
+        ));
+        if self.recent.len() < MIN_MEDIAN_MEMBERS {
+            self.median_signed.set(f64::NAN);
+            self.median_abs.set(f64::NAN);
+            return;
+        }
+        let mut errors: Vec<_> = self.recent.values().map(|sample| sample.error_ms).collect();
+        self.median_signed.set(median(&mut errors));
+        for error in &mut errors {
+            *error = error.abs();
+        }
+        self.median_abs.set(median(&mut errors));
+    }
+}
+
+fn median(values: &mut [i32]) -> f64 {
+    values.sort_unstable();
+    let upper = values.len() / 2;
+    let lower = (values.len() - 1) / 2;
+    f64::from(values[lower] + values[upper]) / 2.0
 }
 
 #[cfg(test)]
@@ -118,7 +195,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use lmp_core::time::{PosMs, Rate};
-    use metrics::HistogramFn;
+    use metrics::{GaugeFn, HistogramFn};
 
     #[derive(Default)]
     struct Samples(Mutex<Vec<f64>>);
@@ -129,6 +206,79 @@ mod tests {
                 samples.push(value);
             }
         }
+    }
+
+    #[derive(Default)]
+    struct Latest(Mutex<f64>);
+
+    impl GaugeFn for Latest {
+        fn increment(&self, value: f64) {
+            if let Ok(mut current) = self.0.lock() {
+                *current += value;
+            }
+        }
+
+        fn decrement(&self, value: f64) {
+            self.increment(-value);
+        }
+
+        fn set(&self, value: f64) {
+            if let Ok(mut current) = self.0.lock() {
+                *current = value;
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn room_medians_use_one_recent_sample_per_responder() -> Result<(), &'static str> {
+        let signed = Arc::new(Latest::default());
+        let absolute = Arc::new(Latest::default());
+        let count = Arc::new(Latest::default());
+        let mut canary = DriftCanary {
+            median_signed: Gauge::from_arc(signed.clone()),
+            median_abs: Gauge::from_arc(absolute.clone()),
+            sample_members: Gauge::from_arc(count.clone()),
+            ..DriftCanary::new(&RoomId("median-test".into()))
+        };
+        let timeline = Timeline {
+            base_host_time: HostTime(0),
+            base_pos_ms: PosMs(0),
+            rate: Rate::NORMAL,
+            rev: Rev(1),
+        };
+        assert!(!canary.poll(true, HostTime(0)));
+        for (round, (id, error_ms)) in [(1, -10), (2, 20), (3, 900), (3, 999)]
+            .into_iter()
+            .enumerate()
+        {
+            let now =
+                HostTime((u64::try_from(round).map_err(|_| "sample round")? + 1) * INTERVAL_NS);
+            let client = ClientId([id; 16]);
+            let seq = canary
+                .request(client, timeline.rev, now)
+                .drift_canary_seq()
+                .ok_or("canary sequence")?;
+            let position = position_at(&timeline, now);
+            canary.receive(
+                client,
+                &timeline,
+                now,
+                ReportDrift {
+                    seq,
+                    local_pos_ms: PosMs(position.0.saturating_add_signed(error_ms)),
+                    expected_pos_ms: position,
+                },
+            );
+        }
+        assert_eq!(*signed.0.lock().map_err(|_| "signed median")?, 20.0);
+        assert_eq!(*absolute.0.lock().map_err(|_| "absolute median")?, 20.0);
+        assert_eq!(*count.0.lock().map_err(|_| "responder count")?, 3.0);
+        assert!(canary.poll(true, HostTime(SAMPLE_LIFETIME_NS + 5 * INTERVAL_NS)));
+        assert!(signed.0.lock().map_err(|_| "signed median")?.is_nan());
+        assert!(absolute.0.lock().map_err(|_| "absolute median")?.is_nan());
+        assert_eq!(*count.0.lock().map_err(|_| "responder count")?, 0.0);
+        Ok(())
     }
 
     #[test]

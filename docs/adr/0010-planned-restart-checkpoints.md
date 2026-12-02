@@ -14,7 +14,9 @@ The single-room server can own a private state directory. An operating-system
 file lock excludes concurrent server processes and is released when the owner
 exits. Versioned postcard files hold the TLS identity and the authoritative
 room checkpoint. The room file includes both timeline anchors, any group seek,
-the queue, counters, resume credentials and unexpired reclaim grants.
+the queue, counters, resume credentials and unexpired reclaim grants. Format
+2 adds membership ages and a pending election so that the room remembers
+an unfinished deputy handoff. Format 1 checkpoints remain readable.
 
 On shutdown the room actor stops accepting control updates and saves the
 checkpoint. It synchronizes a temporary file, replaces the checkpoint atomically

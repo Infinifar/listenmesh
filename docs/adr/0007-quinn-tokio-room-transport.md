@@ -10,11 +10,12 @@ not depend on reliable stream retransmission.
 
 ## Decision
 
-Use Quinn with its Tokio runtime and rustls ring backend. Use ALPN `lmp/0`.
+Use Quinn with its Tokio runtime and rustls ring backend. Use ALPN `lmp/0.1`.
 Bind each reference server UDP endpoint to one room. The client opens one
 bidirectional control stream and writes its length-prefixed `Hello` first.
-Clock probes and replies use QUIC datagrams. Require TLS certificate and name
-validation against an explicitly configured trust root for the LAN demo.
+Clock probes and replies use QUIC datagrams. A padded request provides a
+byte budget for its reply. Require TLS certificate and name validation
+against an explicitly configured trust root for the LAN demo.
 
 Keep the room state under one owner with bounded queues. Keep control reads
 and writes outside the room owner so a blocked connection cannot stall the
