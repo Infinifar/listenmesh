@@ -2,22 +2,28 @@
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]
+mod capacity;
+#[cfg(unix)]
 mod scenario;
 
 #[cfg(unix)]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> scenario::Result<()> {
+fn main() -> scenario::Result<()> {
     use std::io::{self, Write as _};
     use std::path::Path;
 
-    const USAGE: &str = "Usage: lmp-conformance <server-executable> <client-executable>";
+    const USAGE: &str = "Usage: lmp-conformance <server-executable> <client-executable>\n\
+                        Run lmp-conformance capacity --help for the capacity test.";
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [option] if option == "--help" || option == "-h" => {
             writeln!(io::stdout().lock(), "{USAGE}")?;
             Ok(())
         }
-        [server, client] => scenario::run(Path::new(server), Path::new(client)).await,
+        [action, args @ ..] if action == "capacity" => capacity::run(args),
+        [server, client] => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(scenario::run(Path::new(server), Path::new(client))),
         _ => Err(USAGE.into()),
     }
 }

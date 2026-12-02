@@ -53,6 +53,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   transport-aware clock weighting, and a browser demo for matching local audio.
 - Language-neutral wire vectors with rejection cases, a standalone Python codec,
   and an interoperability runner for external QUIC server and client processes.
+- Single-node QUIC capacity runner with real client sessions, per-intent
+  measurements across the room, and a verifier for distributed samples.
 - Typed UniFFI SDK for Swift and Kotlin with the LMP envelope codec, clocks,
   timeline projection and drift correction.
 

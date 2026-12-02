@@ -1226,10 +1226,13 @@ name = "lmp-conformance"
 version = "0.0.0"
 dependencies = [
  "getrandom 0.4.3",
+ "lmp-client",
  "lmp-core",
  "lmp-quic",
+ "lmp-server",
  "quinn",
  "quote",
+ "rcgen",
  "ring",
  "serde_json",
  "syn 2.0.119",

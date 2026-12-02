@@ -1,0 +1,630 @@
+//! Measure live reference clients on a single authenticated QUIC node.
+
+use std::ffi::{OsStr, OsString};
+use std::io::{BufWriter, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use lmp_client::quic::{QuicClientError, QuicSession};
+use lmp_client::session::Session;
+use lmp_core::message::{
+    ClientId, ClientMessage, Content, Intent, PlayAction, RoomId, Suggest, Timeline,
+};
+use lmp_core::time::{Rate, Rev};
+use lmp_quic::{MembershipSecret, client_endpoint};
+use quinn::{ConnectionError, Endpoint, TransportErrorCode, rustls::pki_types::CertificateDer};
+use ring::digest::{SHA256, digest};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc};
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
+
+use crate::scenario::{Result, progress, require};
+
+const USAGE: &str = "Usage: lmp-conformance capacity ADDRESS TLS_NAME CERT_DER TOKEN ROOMS MEMBERS
+    [--first-room N] [--parallel-joins N] [--loopback-sources N]
+    [--rounds N] [--round-ms N] [--start-at UNIX_SECONDS] [--samples CSV]";
+const TARGET: Duration = Duration::from_millis(50);
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
+const LIVENESS_TAIL: Duration = Duration::from_secs(5);
+const SOURCE_BURST: usize = 32;
+const SOURCE_INTERVAL: Duration = Duration::from_millis(125);
+const MAX_ADMISSION_RETRIES: u32 = 6;
+
+struct Config {
+    address: SocketAddr,
+    tls_name: String,
+    certificate: PathBuf,
+    token: PathBuf,
+    rooms: u32,
+    members: usize,
+    first_room: u64,
+    parallel_joins: usize,
+    loopback_sources: u8,
+    rounds: u32,
+    round_ms: u32,
+    start_at: Option<u64>,
+    samples: Option<PathBuf>,
+}
+
+impl Config {
+    fn parse(args: &[OsString]) -> Result<Self> {
+        let [
+            address,
+            tls_name,
+            certificate,
+            token,
+            rooms,
+            members,
+            options @ ..,
+        ] = args
+        else {
+            return Err(USAGE.into());
+        };
+        let string = |arg: &OsStr| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or("expected UTF-8 argument")
+        };
+        let mut config = Self {
+            address: string(address)?.parse()?,
+            tls_name: string(tls_name)?,
+            certificate: certificate.into(),
+            token: token.into(),
+            rooms: string(rooms)?.parse()?,
+            members: string(members)?.parse()?,
+            first_room: 0,
+            parallel_joins: 48,
+            loopback_sources: 0,
+            rounds: 3,
+            round_ms: 10_000,
+            start_at: None,
+            samples: None,
+        };
+        for option in options.chunks(2) {
+            let [name, value] = option else {
+                return Err(format!("missing value for {:?}", option[0]).into());
+            };
+            match name.to_str() {
+                Some("--first-room") => config.first_room = string(value)?.parse()?,
+                Some("--parallel-joins") => config.parallel_joins = string(value)?.parse()?,
+                Some("--loopback-sources") => config.loopback_sources = string(value)?.parse()?,
+                Some("--rounds") => config.rounds = string(value)?.parse()?,
+                Some("--round-ms") => config.round_ms = string(value)?.parse()?,
+                Some("--start-at") => config.start_at = Some(string(value)?.parse()?),
+                Some("--samples") => config.samples = Some(value.into()),
+                _ => return Err(format!("unknown option {name:?}\n{USAGE}").into()),
+            }
+        }
+        require(
+            config.rooms > 0 && config.members > 0 && config.members <= Semaphore::MAX_PERMITS,
+            "rooms and members must be positive and fit the runner's counters",
+        )?;
+        require(
+            config
+                .first_room
+                .checked_add(u64::from(config.rooms))
+                .is_some(),
+            "room range overflows",
+        )?;
+        require(
+            config.parallel_joins > 0 && config.parallel_joins <= Semaphore::MAX_PERMITS,
+            "invalid parallel join count",
+        )?;
+        require(
+            config.rounds > 0 && config.round_ms > 0,
+            "invalid intent schedule",
+        )?;
+        require(
+            config.loopback_sources < u8::MAX
+                && (config.loopback_sources == 0
+                    || matches!(config.address.ip(), IpAddr::V4(ip) if ip.is_loopback())),
+            "--loopback-sources requires an IPv4 loopback destination and at most 254 sources",
+        )?;
+        Ok(config)
+    }
+}
+
+pub(crate) fn run(args: &[OsString]) -> Result<()> {
+    if let [help] = args
+        && (help == "--help" || help == "-h")
+    {
+        return progress(USAGE);
+    }
+    let config = Config::parse(args)?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(measure(config))
+}
+
+struct Source {
+    endpoint: Endpoint,
+    next_room: Mutex<Instant>,
+}
+
+impl Source {
+    async fn room_open_slot<'a>(&self, joins: &'a Semaphore) -> Result<SemaphorePermit<'a>> {
+        let mut next = self.next_room.lock().await;
+        sleep_until(*next).await;
+        let slot = joins.acquire().await?;
+        *next = Instant::now() + SOURCE_INTERVAL;
+        Ok(slot)
+    }
+}
+
+struct Load {
+    config: Config,
+    namespace: u64,
+    fingerprint: String,
+    sources: Vec<Source>,
+    token: MembershipSecret,
+    joins: Semaphore,
+    admission_retries: AtomicUsize,
+}
+
+impl Load {
+    fn new(config: Config) -> Result<Self> {
+        let certificate = CertificateDer::from(std::fs::read(&config.certificate)?);
+        let fingerprint = digest(&SHA256, certificate.as_ref())
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let namespace = match config.start_at {
+            Some(start) => start,
+            None => {
+                let mut bytes = [0; 8];
+                getrandom::fill(&mut bytes)?;
+                u64::from_le_bytes(bytes)
+            }
+        };
+        let token: [u8; 32] = std::fs::read(&config.token)?
+            .try_into()
+            .map_err(|_| "join token file must contain exactly 32 bytes")?;
+        let addresses: Vec<IpAddr> = if config.loopback_sources != 0 {
+            (1..=config.loopback_sources)
+                .map(|index| Ipv4Addr::new(127, 0, 0, index).into())
+                .collect()
+        } else if config.address.is_ipv4() {
+            vec![Ipv4Addr::UNSPECIFIED.into()]
+        } else {
+            vec![Ipv6Addr::UNSPECIFIED.into()]
+        };
+        let sources = addresses
+            .into_iter()
+            .map(|ip| {
+                Ok::<_, lmp_quic::EndpointError>(Source {
+                    endpoint: client_endpoint(SocketAddr::new(ip, 0), certificate.clone())?,
+                    next_room: Mutex::new(Instant::now()),
+                })
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(Self {
+            joins: Semaphore::new(config.parallel_joins),
+            config,
+            namespace,
+            fingerprint,
+            sources,
+            token: MembershipSecret::new(token),
+            admission_retries: AtomicUsize::new(0),
+        })
+    }
+
+    async fn connect(
+        &self,
+        index: usize,
+        member: usize,
+        room: &RoomId,
+        id: ClientId,
+    ) -> Result<QuicSession> {
+        let sources = self.sources.len();
+        let source = &self.sources[(index % sources + member % sources) % sources];
+        let pace_room_open =
+            member == 0 && usize::try_from(self.config.rooms)? > sources * SOURCE_BURST;
+        if member >= sources * SOURCE_BURST {
+            sleep(SOURCE_INTERVAL).await;
+        }
+        let mut retry = 0;
+        loop {
+            let result = {
+                let _slot = if pace_room_open {
+                    source.room_open_slot(&self.joins).await?
+                } else {
+                    self.joins.acquire().await?
+                };
+                QuicSession::connect_session_with_token(
+                    &source.endpoint,
+                    self.config.address,
+                    &self.config.tls_name,
+                    Session::new(room.clone(), id),
+                    Some(self.token),
+                )
+                .await
+            };
+            match result {
+                Ok(session) => return Ok(session),
+                Err(error) if retry < MAX_ADMISSION_RETRIES && admission_busy(&error) => {
+                    retry += 1;
+                    self.admission_retries.fetch_add(1, Ordering::Relaxed);
+                    sleep(SOURCE_INTERVAL * retry).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+fn admission_busy(error: &QuicClientError) -> bool {
+    matches!(error, QuicClientError::AdmissionRateLimited)
+        || matches!(error, QuicClientError::Connection(ConnectionError::ConnectionClosed(close))
+            if close.error_code == TransportErrorCode::CONNECTION_REFUSED)
+}
+
+struct Receipt {
+    member: usize,
+    timeline: Timeline,
+    applied: Instant,
+}
+
+async fn drive_member(
+    mut session: QuicSession,
+    member: usize,
+    mut commands: Option<mpsc::Receiver<PlayAction>>,
+    receipts: mpsc::Sender<Receipt>,
+) -> Result<()> {
+    let (epoch, _) = session.version().ok_or("member has no applied version")?;
+    let mut observed = session
+        .snapshot()
+        .ok_or("member has no snapshot")?
+        .timeline
+        .rev;
+    loop {
+        if let Some(commands) = &mut commands {
+            tokio::select! {
+                result = session.drive() => result?,
+                action = commands.recv() => {
+                    let action = action.ok_or("room stopped sending intents")?;
+                    session.send(ClientMessage::Intent(Intent { action, at_host_time: None })).await?;
+                }
+            }
+        } else {
+            session.drive().await?;
+        }
+        require(
+            session.version().is_some_and(|(seen, _)| seen == epoch),
+            "room epoch changed",
+        )?;
+        let timeline = session
+            .snapshot()
+            .ok_or("member lost the room snapshot")?
+            .timeline;
+        if timeline.rev > observed {
+            observed = timeline.rev;
+            receipts
+                .send(Receipt {
+                    member,
+                    timeline,
+                    applied: Instant::now(),
+                })
+                .await?;
+        }
+    }
+}
+
+fn peer_stopped(
+    result: Option<std::result::Result<Result<()>, JoinError>>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    match result {
+        Some(Ok(Err(error))) => error,
+        Some(Err(error)) => error.into(),
+        _ => "member driver stopped".into(),
+    }
+}
+
+struct Room {
+    number: u64,
+    index: u32,
+    members: usize,
+    rev: Rev,
+    commands: mpsc::Sender<PlayAction>,
+    receipts: mpsc::Receiver<Receipt>,
+    peers: JoinSet<Result<()>>,
+}
+
+fn client_id(room: u64, member: usize) -> Result<ClientId> {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&room.to_be_bytes());
+    bytes[8..].copy_from_slice(&u64::try_from(member)?.to_be_bytes());
+    Ok(ClientId(bytes))
+}
+
+async fn prepare_track(session: &mut QuicSession) -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        session
+            .send(ClientMessage::Suggest(Suggest {
+                track: Content {
+                    provider: "local".into(),
+                    id: "capacity-fixture".into(),
+                    duration_hint: None,
+                    fingerprint: None,
+                },
+                client_seq: 0,
+            }))
+            .await?;
+        while session
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.queue.is_empty())
+        {
+            session.drive().await?;
+        }
+        Ok::<_, lmp_client::quic::QuicClientError>(())
+    })
+    .await??;
+    Ok(())
+}
+
+impl Room {
+    async fn open(load: &Load, index: u32) -> Result<Self> {
+        let number = load.config.first_room + u64::from(index);
+        let id = RoomId(format!("capacity-{:016x}-{number}", load.namespace));
+        let count = load.config.members;
+        let host_id = client_id(number, 0)?;
+        let (commands, host_commands) = mpsc::channel(1);
+        let mut host_commands = Some(host_commands);
+        let (updates, receipts) = mpsc::channel(count);
+        let mut peers = JoinSet::new();
+        let mut rev = Rev(0);
+        for member in 0..count {
+            let mut session = load
+                .connect(
+                    usize::try_from(index)?,
+                    member,
+                    &id,
+                    client_id(number, member)?,
+                )
+                .await
+                .map_err(|error| format!("room {number} admitting member {member}: {error}"))?;
+            let snapshot = session.snapshot().ok_or("missing Welcome snapshot")?;
+            require(
+                snapshot.members.len() == member + 1 && snapshot.host == Some(host_id),
+                "Welcome did not confirm the expected room occupancy and host",
+            )?;
+            if member == 0 {
+                require(
+                    snapshot.queue.is_empty(),
+                    "benchmark room already contains a track",
+                )?;
+                prepare_track(&mut session).await?;
+            }
+            rev = session.version().ok_or("missing Welcome version")?.1;
+            if let Some(stopped) = peers.try_join_next() {
+                return Err(peer_stopped(Some(stopped)));
+            }
+            let member_commands = host_commands.take();
+            let updates = updates.clone();
+            peers.spawn(async move {
+                drive_member(session, member, member_commands, updates)
+                    .await
+                    .map_err(|error| format!("member {member}: {error}").into())
+            });
+        }
+        Ok(Self {
+            number,
+            index,
+            members: count,
+            rev,
+            commands,
+            receipts,
+            peers,
+        })
+    }
+
+    async fn stay_connected(&mut self, until: Instant) -> Result<()> {
+        tokio::select! {
+            biased;
+            stopped = self.peers.join_next() => Err(peer_stopped(stopped)),
+            () = sleep_until(until) => Ok(()),
+        }
+    }
+
+    async fn measure_intent(
+        &mut self,
+        round: u32,
+        issued_at: Instant,
+        seen: &mut [bool],
+    ) -> Result<Duration> {
+        let (action, rate) = if round.is_multiple_of(2) {
+            (PlayAction::Play, Rate::NORMAL)
+        } else {
+            (PlayAction::Pause, Rate::ZERO)
+        };
+        self.rev = Rev(self.rev.0.checked_add(1).ok_or("room revision exhausted")?);
+        seen.fill(false);
+        self.commands.send(action).await?;
+        let mut last = issued_at;
+        let mut first_timeline = None;
+        for _ in 0..self.members {
+            let receipt = tokio::select! {
+                stopped = self.peers.join_next() => return Err(peer_stopped(stopped)),
+                receipt = self.receipts.recv() => receipt.ok_or("member receipts ended")?,
+            };
+            require(
+                receipt.timeline.rev == self.rev
+                    && receipt.timeline.rate == rate
+                    && first_timeline.is_none_or(|first| first == receipt.timeline)
+                    && receipt.applied >= issued_at
+                    && !seen[receipt.member],
+                "received an unexpected or duplicate timeline observation",
+            )?;
+            first_timeline = Some(receipt.timeline);
+            seen[receipt.member] = true;
+            last = last.max(receipt.applied);
+        }
+        Ok(last - issued_at)
+    }
+
+    async fn measure(mut self, schedule: Schedule) -> Result<(u64, Vec<Duration>)> {
+        let offset =
+            u64::from(schedule.round_ms) * u64::from(self.index) / u64::from(schedule.rooms);
+        let first = schedule.start + Duration::from_millis(offset);
+        let interval = Duration::from_millis(u64::from(schedule.round_ms));
+        let mut seen = vec![false; self.members];
+        let mut samples = Vec::with_capacity(usize::try_from(schedule.rounds)?);
+        for round in 0..schedule.rounds {
+            let issued_at = first + interval * round;
+            self.stay_connected(issued_at).await?;
+            let deadline = issued_at + interval.min(SAMPLE_TIMEOUT);
+            match timeout_at(deadline, self.measure_intent(round, issued_at, &mut seen)).await {
+                Ok(sample) => samples.push(sample?),
+                Err(_) => {
+                    let applied = seen.iter().filter(|&&received| received).count();
+                    return Err(format!(
+                        "room {} intent {round} timed out after {applied}/{} member observations",
+                        self.number, self.members
+                    )
+                    .into());
+                }
+            }
+        }
+        self.stay_connected(schedule.end).await?;
+        Ok((self.number, samples))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Schedule {
+    start: Instant,
+    end: Instant,
+    start_unix_ns: u128,
+    rooms: u32,
+    rounds: u32,
+    round_ms: u32,
+}
+
+impl Schedule {
+    fn new(config: &Config) -> Result<Self> {
+        let (monotonic, wall_clock) = (0..5)
+            .find_map(|_| {
+                let before = Instant::now();
+                let wall = SystemTime::now();
+                let elapsed = before.elapsed();
+                (elapsed < Duration::from_millis(1)).then_some((before + elapsed / 2, wall))
+            })
+            .ok_or("could not align the wall and monotonic clocks within 1 ms")?;
+        let wall_start = match config.start_at {
+            Some(seconds) => UNIX_EPOCH
+                .checked_add(Duration::from_secs(seconds))
+                .ok_or("invalid start time")?,
+            None => wall_clock + Duration::from_secs(1),
+        };
+        let wait = wall_start
+            .duration_since(wall_clock)
+            .map_err(|_| "rooms did not finish loading before --start-at")?;
+        let start = monotonic
+            .checked_add(wait)
+            .ok_or("start time is out of range")?;
+        let width = Duration::from_millis(u64::from(config.round_ms) * u64::from(config.rounds));
+        let end = start
+            .checked_add(width + SAMPLE_TIMEOUT + LIVENESS_TAIL)
+            .ok_or("measurement window is out of range")?;
+        Ok(Self {
+            start,
+            end,
+            start_unix_ns: wall_start.duration_since(UNIX_EPOCH)?.as_nanos(),
+            rooms: config.rooms,
+            rounds: config.rounds,
+            round_ms: config.round_ms,
+        })
+    }
+}
+
+fn write_samples(
+    path: &Path,
+    load: &Load,
+    schedule: Schedule,
+    samples: &[(u64, Vec<Duration>)],
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = BufWriter::new(staged.as_file_mut());
+    writeln!(
+        file,
+        "node,certificate_sha256,start_unix_ns,round_ms,members,room,round,latency_ns"
+    )?;
+    let metadata = format!(
+        "{},{},{},{},{}",
+        load.config.address,
+        load.fingerprint,
+        schedule.start_unix_ns,
+        schedule.round_ms,
+        load.config.members
+    );
+    for (room, times) in samples {
+        for (round, sample) in times.iter().enumerate() {
+            writeln!(file, "{metadata},{room},{round},{}", sample.as_nanos())?;
+        }
+    }
+    file.flush()?;
+    drop(file);
+    staged.persist(path)?;
+    Ok(())
+}
+
+async fn measure(config: Config) -> Result<()> {
+    let load = Arc::new(Load::new(config)?);
+    let started = Instant::now();
+    let rooms = usize::try_from(load.config.rooms)?;
+    let mut joining = JoinSet::new();
+    for index in 0..load.config.rooms {
+        let load = Arc::clone(&load);
+        joining.spawn(async move { Room::open(&load, index).await });
+    }
+    let mut ready = Vec::with_capacity(rooms);
+    while let Some(joined) = joining.join_next().await {
+        ready.push(joined??);
+        if ready.len().is_multiple_of(100) {
+            progress(&format!("filled_rooms={}/{rooms}", ready.len()))?;
+        }
+    }
+    let schedule = Schedule::new(&load.config)?;
+    let members = load.config.members;
+    progress(&format!(
+        "loaded rooms={rooms} members_per_room={members} connected={} join_seconds={:.3} admission_retries={} start_unix_ns={}",
+        rooms.checked_mul(members).ok_or("member count overflows")?,
+        started.elapsed().as_secs_f64(),
+        load.admission_retries.load(Ordering::Relaxed),
+        schedule.start_unix_ns,
+    ))?;
+    let mut measuring = JoinSet::new();
+    for room in ready {
+        measuring.spawn(room.measure(schedule));
+    }
+    let mut samples = Vec::with_capacity(rooms);
+    while let Some(sample) = measuring.join_next().await {
+        samples.push(sample??);
+    }
+    if let Some(path) = &load.config.samples {
+        write_samples(path, &load, schedule, &samples)?;
+    }
+    let mut ordered: Vec<_> = samples.into_iter().flat_map(|(_, times)| times).collect();
+    ordered.sort_unstable();
+    let intents = ordered.len();
+    let max = ordered.last().ok_or("no intent samples")?;
+    let p99 = ordered[intents - intents / 100 - 1];
+    progress(&format!(
+        "measured intents={intents} receipts={} p99_ms={:.3} max_ms={:.3} p99_below_50_ms={}",
+        intents
+            .checked_mul(members)
+            .ok_or("receipt count overflows")?,
+        p99.as_secs_f64() * 1_000.0,
+        max.as_secs_f64() * 1_000.0,
+        p99 < TARGET,
+    ))?;
+    require(p99 < TARGET, "measured P99 is at least 50 ms")
+}

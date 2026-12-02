@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Verify and combine complete ListenMesh capacity measurements."""
+
+import argparse
+import csv
+from pathlib import Path
+from string import hexdigits
+
+
+COLUMNS = [
+    "node", "certificate_sha256", "start_unix_ns", "round_ms", "members",
+    "room", "round", "latency_ns",
+]
+TARGET_NS = 50_000_000
+
+
+def measure(paths, first_room, rooms, members, rounds, start_at):
+    schedule = None
+    member_counts = {}
+    observations = {}
+    for path in paths:
+        with path.open(encoding="utf-8", newline="") as source:
+            reader = csv.DictReader(source)
+            if reader.fieldnames != COLUMNS:
+                raise ValueError(f"unexpected columns in {path}")
+            for row in reader:
+                at = f"{path}:{reader.line_num}"
+                if None in row or None in row.values():
+                    raise ValueError(f"invalid sample row at {at}")
+                node, pin = row["node"], row["certificate_sha256"]
+                start, interval = int(row["start_unix_ns"]), int(row["round_ms"])
+                count, room, cycle = int(row["members"]), int(row["room"]), int(row["round"])
+                latency = int(row["latency_ns"])
+                if not node or len(pin) != 64 or any(c not in hexdigits for c in pin) or start <= 0 or interval <= 0:
+                    raise ValueError(f"invalid node or schedule at {at}")
+                if start_at is not None and start != start_at * 1_000_000_000:
+                    raise ValueError(f"sample differs from the requested start time at {at}")
+                if count < members or not first_room <= room < first_room + rooms:
+                    raise ValueError(f"unexpected room or insufficient members at {at}")
+                if not 0 <= cycle < rounds or latency < 0:
+                    raise ValueError(f"invalid round or latency at {at}")
+                current_schedule = (node, pin, start, interval)
+                if schedule is None:
+                    schedule = current_schedule
+                if schedule != current_schedule or member_counts.setdefault(room, count) != count:
+                    raise ValueError(f"node, schedule or room size differs at {at}")
+                key = (room, cycle)
+                if key in observations:
+                    raise ValueError(f"duplicate room and round at {at}")
+                observations[key] = latency
+
+    expected = rooms * rounds
+    if len(observations) != expected:
+        raise ValueError(f"received {len(observations)} of {expected} required room samples")
+    ordered = sorted(observations.values())
+    p99 = ordered[expected - expected // 100 - 1]
+    print(
+        f"rooms={rooms} min_members_per_room={min(member_counts.values())} "
+        f"connected={sum(member_counts.values())} intents={expected} "
+        f"p99_ms={p99 / 1_000_000:.3f} max_ms={ordered[-1] / 1_000_000:.3f} "
+        f"p99_below_50_ms={str(p99 < TARGET_NS).lower()}"
+    )
+    return p99 < TARGET_NS
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("samples", type=Path, nargs="+")
+    parser.add_argument("--first-room", type=int, default=0)
+    parser.add_argument("--rooms", type=int, default=5_000)
+    parser.add_argument("--members", type=int, default=200)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--start-at", type=int, help="expected common Unix start in seconds")
+    args = parser.parse_args()
+    if min(args.rooms, args.members, args.rounds) < 1 or args.first_room < 0:
+        parser.error("invalid room range, membership or round count")
+    try:
+        passed = measure(args.samples, args.first_room, args.rooms, args.members, args.rounds, args.start_at)
+    except (TypeError, ValueError, OSError, csv.Error) as error:
+        parser.error(str(error))
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

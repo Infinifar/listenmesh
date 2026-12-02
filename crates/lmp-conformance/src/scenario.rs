@@ -34,7 +34,7 @@ const SEEK: PosMs = PosMs(90_500);
 const HOST: ClientId = ClientId([1; 16]);
 const DEPUTY: ClientId = ClientId([2; 16]);
 
-fn require(condition: bool, message: &str) -> Result<()> {
+pub(crate) fn require(condition: bool, message: &str) -> Result<()> {
     if condition {
         Ok(())
     } else {
@@ -42,7 +42,7 @@ fn require(condition: bool, message: &str) -> Result<()> {
     }
 }
 
-fn progress(message: &str) -> Result<()> {
+pub(crate) fn progress(message: &str) -> Result<()> {
     writeln!(io::stdout().lock(), "{message}")?;
     Ok(())
 }

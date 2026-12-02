@@ -83,4 +83,62 @@ Keep the reference implementation in the other position for one-sided
 interoperability checks. The runner also connects two controlled peers so it can
 verify the server's wire output and the client membership seen by the room.
 
+## Measure capacity on one node
+
+Build both release binaries. Initialize a private one-node catalog and run the
+node with authenticated membership and its default checkpoint policy.
+
+```sh
+cargo build --release --locked -p lmp-cli -p lmp-conformance
+work=$(mktemp -d)
+printf 'bench 127.0.0.1:7443\n' > "$work/nodes.txt"
+(umask 077 && head -c 32 /dev/urandom > "$work/join.token")
+target/release/lmp rebalance "$work/catalog" "$work/nodes.txt"
+target/release/lmp serve-node 127.0.0.1:7443 "$work/catalog" bench \
+  capacity.listenmesh.test "$work/node.der" --join-token-file "$work/join.token" &
+node_pid=$!
+```
+
+After `listening=` appears, run this example on Linux. Each source address is
+an IPv4 loopback address, with the node's normal admission budgets in force.
+
+```sh
+target/release/lmp-conformance capacity 127.0.0.1:7443 capacity.listenmesh.test \
+  "$work/node.der" "$work/join.token" 32 200 \
+  --loopback-sources 32 --samples "$work/samples.csv"
+python3 -B crates/lmp-conformance/capacity_report.py "$work/samples.csv" --rooms 32
+kill -TERM "$node_pid"
+wait "$node_pid"
+```
+
+Each client runs the reference session, including its adaptive clock probes.
+After every room is full, each host issues alternating play and pause intents,
+staggered across its generator's rooms. The defaults are three intents per room,
+10 seconds apart. Each sample starts at the scheduled issue time and ends once
+the slowest connected member, including the host, applies the identical timeline
+anchor. Members stay connected through the measurement window and the following
+client silence interval. The runner reports admission retries and fails if a
+room cannot fill, a member stops, or an intent lacks a matching observation.
+The P99 uses the nearest rank over these per-intent samples, with a strict
+50 ms threshold. The CSV records complete observations even when the measured
+P99 exceeds the threshold.
+
+For M4, give each load generator a disjoint range of the 5,000 room numbers
+using `--first-room` and the positional room count. Use 200 members per room,
+the same node address and certificate, and the same `--start-at` Unix second
+from synchronized generator clocks. Allow enough lead time to join all
+members. Distribute the generators across source IPs and keep their combined
+`--parallel-joins` at or below the node's 128 pending handshakes. Each generator
+uses the agreed start time as the room namespace. A run without `--start-at`
+uses a fresh namespace and starts after its own joins complete.
+
+```sh
+python3 -B crates/lmp-conformance/capacity_report.py --start-at "$start" \
+  results/worker-*.csv
+```
+
+The verifier pools the raw latencies and checks the node, common schedule,
+member counts and exact room/round coverage. Its defaults require 5,000 rooms
+numbered from zero, at least 200 members per room and three complete rounds.
+
 Licensed under either of MIT or Apache-2.0 at your option.
