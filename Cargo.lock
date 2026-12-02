@@ -1044,6 +1044,18 @@ dependencies = [
 [[package]]
 name = "lmp-conformance"
 version = "0.0.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "lmp-core",
+ "lmp-quic",
+ "quinn",
+ "quote",
+ "ring",
+ "serde_json",
+ "syn 2.0.119",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "lmp-core"
@@ -2002,6 +2014,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.154"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -3129,3 +3154,9 @@ dependencies = [
  "quote",
  "syn 3.0.9",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

@@ -1,0 +1,597 @@
+{
+  "directions": {
+    "client": "ClientMessage",
+    "server": "ServerMessage"
+  },
+  "envelope": "Envelope",
+  "max_envelope_bytes": 262144,
+  "max_extension_name_bytes": 128,
+  "reference_validation_sha256": "dab5c51fbc606ca964d6c0b178cc223dfeca43e713b8f6aebeaa9bb06744c221",
+  "types": {
+    "Caps": {
+      "fields": [
+        [
+          "versions",
+          "VersionRange"
+        ],
+        [
+          "profiles",
+          {
+            "sequence": "Profile"
+          }
+        ],
+        [
+          "host_modes",
+          {
+            "sequence": "HostMode"
+          }
+        ],
+        [
+          "extensions",
+          {
+            "sequence": "string"
+          }
+        ]
+      ]
+    },
+    "ClientId": {
+      "array": [
+        "u8",
+        16
+      ]
+    },
+    "ClientMessage": {
+      "variants": [
+        [
+          "Extension",
+          "Extension"
+        ],
+        [
+          "Hello",
+          "Hello"
+        ],
+        [
+          "Probe",
+          "Probe"
+        ],
+        [
+          "SetReady",
+          "SetReady"
+        ],
+        [
+          "Suggest",
+          "Suggest"
+        ],
+        [
+          "Intent",
+          "Intent"
+        ],
+        [
+          "ReportDrift",
+          "ReportDrift"
+        ]
+      ]
+    },
+    "ClockRequest": {
+      "fields": [
+        [
+          "transport",
+          "ProbeTransport"
+        ],
+        [
+          "max_probe_hz",
+          "u8"
+        ]
+      ]
+    },
+    "Content": {
+      "fields": [
+        [
+          "provider",
+          "string"
+        ],
+        [
+          "id",
+          "string"
+        ],
+        [
+          "duration_hint",
+          {
+            "optional": "u64"
+          }
+        ],
+        [
+          "fingerprint",
+          {
+            "optional": "Fingerprint"
+          }
+        ]
+      ]
+    },
+    "Envelope": {
+      "fields": [
+        [
+          "ver",
+          "u16"
+        ],
+        [
+          "epoch",
+          "Epoch"
+        ],
+        [
+          "rev",
+          "Rev"
+        ],
+        [
+          "body",
+          "$body"
+        ]
+      ]
+    },
+    "Epoch": "u64",
+    "Extension": {
+      "fields": [
+        [
+          "name",
+          "string"
+        ],
+        [
+          "payload",
+          {
+            "sequence": "u8"
+          }
+        ]
+      ]
+    },
+    "Fingerprint": {
+      "fields": [
+        [
+          "algorithm",
+          "string"
+        ],
+        [
+          "value",
+          {
+            "sequence": "u8"
+          }
+        ]
+      ]
+    },
+    "Hello": {
+      "fields": [
+        [
+          "client_id",
+          "ClientId"
+        ],
+        [
+          "caps",
+          "Caps"
+        ],
+        [
+          "clock_req",
+          "ClockRequest"
+        ]
+      ]
+    },
+    "HostChangeReason": {
+      "variants": [
+        [
+          "HostSilent",
+          null
+        ],
+        [
+          "HostLeft",
+          null
+        ],
+        [
+          "Handoff",
+          null
+        ],
+        [
+          "Reclaimed",
+          null
+        ],
+        [
+          "ServerDecision",
+          null
+        ]
+      ]
+    },
+    "HostChanged": {
+      "fields": [
+        [
+          "epoch",
+          "Epoch"
+        ],
+        [
+          "new_host",
+          "ClientId"
+        ],
+        [
+          "reason",
+          "HostChangeReason"
+        ]
+      ]
+    },
+    "HostMode": {
+      "variants": [
+        [
+          "SingleHost",
+          null
+        ],
+        [
+          "CoHost",
+          null
+        ],
+        [
+          "Hostless",
+          null
+        ]
+      ]
+    },
+    "HostTime": "u64",
+    "Intent": {
+      "fields": [
+        [
+          "action",
+          "PlayAction"
+        ],
+        [
+          "at_host_time",
+          {
+            "optional": "HostTime"
+          }
+        ]
+      ]
+    },
+    "Member": {
+      "fields": [
+        [
+          "client_id",
+          "ClientId"
+        ],
+        [
+          "ready",
+          "bool"
+        ],
+        [
+          "buffered_until",
+          {
+            "optional": "PosMs"
+          }
+        ]
+      ]
+    },
+    "PlayAction": {
+      "variants": [
+        [
+          "Play",
+          null
+        ],
+        [
+          "Pause",
+          null
+        ],
+        [
+          "Seek",
+          {
+            "fields": [
+              [
+                "pos_ms",
+                "PosMs"
+              ]
+            ]
+          }
+        ],
+        [
+          "SkipNext",
+          null
+        ],
+        [
+          "SetRate",
+          {
+            "fields": [
+              [
+                "rate",
+                "Rate"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "PlaybackState": {
+      "variants": [
+        [
+          "Paused",
+          null
+        ],
+        [
+          "Playing",
+          null
+        ],
+        [
+          "Suspending",
+          null
+        ]
+      ]
+    },
+    "PosMs": "u64",
+    "Probe": {
+      "fields": [
+        [
+          "seq",
+          "u32"
+        ],
+        [
+          "t0",
+          "u64"
+        ]
+      ]
+    },
+    "ProbeReply": {
+      "fields": [
+        [
+          "seq",
+          "u32"
+        ],
+        [
+          "t0",
+          "u64"
+        ],
+        [
+          "t1",
+          "HostTime"
+        ],
+        [
+          "t2",
+          "HostTime"
+        ]
+      ]
+    },
+    "ProbeTransport": {
+      "variants": [
+        [
+          "Datagram",
+          null
+        ],
+        [
+          "Stream",
+          null
+        ]
+      ]
+    },
+    "Profile": {
+      "variants": [
+        [
+          "ControlOnly",
+          null
+        ],
+        [
+          "ControlRelay",
+          null
+        ]
+      ]
+    },
+    "QueueChanged": {
+      "fields": [
+        [
+          "tracks",
+          {
+            "sequence": "QueueEntry"
+          }
+        ],
+        [
+          "rev",
+          "Rev"
+        ]
+      ]
+    },
+    "QueueEntry": {
+      "fields": [
+        [
+          "entry_id",
+          "u64"
+        ],
+        [
+          "content",
+          "Content"
+        ],
+        [
+          "added_by",
+          {
+            "optional": "ClientId"
+          }
+        ]
+      ]
+    },
+    "Rate": "u32",
+    "ReportDrift": {
+      "fields": [
+        [
+          "seq",
+          "u32"
+        ],
+        [
+          "local_pos_ms",
+          "PosMs"
+        ],
+        [
+          "expected_pos_ms",
+          "PosMs"
+        ]
+      ]
+    },
+    "Resync": {
+      "fields": [
+        [
+          "snapshot",
+          "Snapshot"
+        ]
+      ]
+    },
+    "Rev": "u64",
+    "RoomId": "string",
+    "ServerMessage": {
+      "variants": [
+        [
+          "Extension",
+          "Extension"
+        ],
+        [
+          "Welcome",
+          "Welcome"
+        ],
+        [
+          "ProbeReply",
+          "ProbeReply"
+        ],
+        [
+          "Timeline",
+          "Timeline"
+        ],
+        [
+          "QueueChanged",
+          "QueueChanged"
+        ],
+        [
+          "HostChanged",
+          "HostChanged"
+        ],
+        [
+          "Resync",
+          "Resync"
+        ],
+        [
+          "ServerRestarting",
+          "ServerRestarting"
+        ]
+      ]
+    },
+    "ServerRestarting": {
+      "fields": [
+        [
+          "retry_after_ms",
+          "u32"
+        ]
+      ]
+    },
+    "SetReady": {
+      "fields": [
+        [
+          "ready",
+          "bool"
+        ],
+        [
+          "buffered_until",
+          {
+            "optional": "PosMs"
+          }
+        ]
+      ]
+    },
+    "Snapshot": {
+      "fields": [
+        [
+          "room",
+          "RoomId"
+        ],
+        [
+          "profile",
+          "Profile"
+        ],
+        [
+          "host_mode",
+          "HostMode"
+        ],
+        [
+          "host",
+          {
+            "optional": "ClientId"
+          }
+        ],
+        [
+          "state",
+          "PlaybackState"
+        ],
+        [
+          "timeline",
+          "Timeline"
+        ],
+        [
+          "queue",
+          {
+            "sequence": "QueueEntry"
+          }
+        ],
+        [
+          "queue_rev",
+          "Rev"
+        ],
+        [
+          "members",
+          {
+            "sequence": "Member"
+          }
+        ]
+      ]
+    },
+    "Suggest": {
+      "fields": [
+        [
+          "track",
+          "Content"
+        ],
+        [
+          "client_seq",
+          "u32"
+        ]
+      ]
+    },
+    "Timeline": {
+      "fields": [
+        [
+          "base_host_time",
+          "HostTime"
+        ],
+        [
+          "base_pos_ms",
+          "PosMs"
+        ],
+        [
+          "rate",
+          "Rate"
+        ],
+        [
+          "rev",
+          "Rev"
+        ]
+      ]
+    },
+    "VersionRange": {
+      "fields": [
+        [
+          "min",
+          "u16"
+        ],
+        [
+          "max",
+          "u16"
+        ]
+      ]
+    },
+    "Welcome": {
+      "fields": [
+        [
+          "epoch",
+          "Epoch"
+        ],
+        [
+          "snapshot",
+          "Snapshot"
+        ]
+      ]
+    }
+  },
+  "wire_version": 0
+}

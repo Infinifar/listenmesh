@@ -1,11 +1,11 @@
 //! Byte-exact golden vectors for the LMP wire format (version 0).
 //!
-//! The fixture file `tests/golden/v0.hex` is the normative reference for the
+//! The fixture file `vectors/v0.hex` is the normative reference for the
 //! canonical encoding (`docs/protocol.md` §5.2). Every core message variant is
 //! covered. To regenerate after an *intentional* wire change:
 //!
 //! ```sh
-//! LMP_BLESS=1 cargo test -p lmp-core --test golden
+//! LMP_BLESS=1 cargo test -p lmp-conformance --test wire
 //! ```
 //!
 //! and update `docs/protocol.md` in the same change.
@@ -22,11 +22,15 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use lmp_core::codec::{decode, encode};
+use lmp_core::codec::{CodecError, decode, encode};
 use lmp_core::message::*;
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
+use serde_json::{Value, json};
 
-const FIXTURE: &str = "tests/golden/v0.hex";
+#[path = "wire/schema.rs"]
+mod schema;
+
+const FIXTURE: &str = "vectors/v0.hex";
 
 fn cid(b: u8) -> ClientId {
     let mut id = [0u8; 16];
@@ -390,6 +394,30 @@ fn server_vectors() -> Vec<(&'static str, ServerEnvelope)> {
             ),
         ),
         (
+            "server.host_changed.left",
+            e(
+                4,
+                20,
+                ServerMessage::HostChanged(HostChanged {
+                    epoch: Epoch(4),
+                    new_host: cid(0x20),
+                    reason: HostChangeReason::HostLeft,
+                }),
+            ),
+        ),
+        (
+            "server.host_changed.handoff",
+            e(
+                4,
+                20,
+                ServerMessage::HostChanged(HostChanged {
+                    epoch: Epoch(4),
+                    new_host: cid(0x20),
+                    reason: HostChangeReason::Handoff,
+                }),
+            ),
+        ),
+        (
             "server.host_changed.reclaimed",
             e(
                 5,
@@ -402,12 +430,62 @@ fn server_vectors() -> Vec<(&'static str, ServerEnvelope)> {
             ),
         ),
         (
+            "server.host_changed.server_decision",
+            e(
+                5,
+                21,
+                ServerMessage::HostChanged(HostChanged {
+                    epoch: Epoch(5),
+                    new_host: cid(0x10),
+                    reason: HostChangeReason::ServerDecision,
+                }),
+            ),
+        ),
+        (
             "server.resync",
             e(
                 3,
                 17,
                 ServerMessage::Resync(Resync {
                     snapshot: snapshot(),
+                }),
+            ),
+        ),
+        (
+            "server.resync.paused",
+            e(
+                6,
+                24,
+                ServerMessage::Resync(Resync {
+                    snapshot: Snapshot {
+                        host: None,
+                        state: PlaybackState::Paused,
+                        timeline: Timeline {
+                            rate: Rate::ZERO,
+                            rev: Rev(24),
+                            ..timeline()
+                        },
+                        ..snapshot()
+                    },
+                }),
+            ),
+        ),
+        (
+            "server.resync.suspending",
+            e(
+                3,
+                18,
+                ServerMessage::Resync(Resync {
+                    snapshot: Snapshot {
+                        state: PlaybackState::Suspending,
+                        timeline: Timeline {
+                            base_pos_ms: PosMs(90_500),
+                            rate: Rate::ZERO,
+                            rev: Rev(18),
+                            ..timeline()
+                        },
+                        ..snapshot()
+                    },
                 }),
             ),
         ),
@@ -486,6 +564,77 @@ fn encoded_vectors() -> BTreeMap<&'static str, Vec<u8>> {
     map
 }
 
+type InvalidVector = (&'static str, &'static str, Vec<u8>);
+
+fn invalid_vectors(valid: &BTreeMap<&str, Vec<u8>>) -> Vec<InvalidVector> {
+    let bad_name = |fixture: &str, key: &str, index: usize, byte: u8| {
+        let mut bytes = valid[fixture].clone();
+        let start = bytes
+            .windows(key.len())
+            .position(|part| part == key.as_bytes())
+            .unwrap();
+        bytes[start + index] = byte;
+        bytes
+    };
+    let with_trailing = |fixture: &str| {
+        let mut bytes = valid[fixture].clone();
+        bytes.push(0);
+        bytes
+    };
+    vec![
+        ("client.reject.version", "unsupported_version", vec![1]),
+        (
+            "client.reject.trailing",
+            "trailing_bytes",
+            with_trailing("client.probe"),
+        ),
+        (
+            "client.reject.extension",
+            "invalid_extension_name",
+            bad_name("client.extension", "x.lmp.host.reclaim", 0, b'X'),
+        ),
+        (
+            "client.reject.extension_character",
+            "invalid_extension_name",
+            bad_name("client.extension", "x.lmp.host.reclaim", 2, b'+'),
+        ),
+        ("client.reject.truncated", "malformed", vec![0, 3, 5, 2, 1]),
+        ("server.reject.version", "unsupported_version", vec![1]),
+        (
+            "server.reject.trailing",
+            "trailing_bytes",
+            with_trailing("server.timeline"),
+        ),
+        (
+            "server.reject.extension",
+            "invalid_extension_name",
+            bad_name("server.extension", "x.acme.lyrics.line", 0, b'X'),
+        ),
+        ("server.reject.tag", "malformed", vec![0, 3, 17, 8]),
+    ]
+}
+
+fn error_kind(error: CodecError) -> &'static str {
+    match error {
+        CodecError::UnsupportedVersion { .. } => "unsupported_version",
+        CodecError::TrailingBytes(_) => "trailing_bytes",
+        CodecError::InvalidExtensionName => "invalid_extension_name",
+        CodecError::Malformed(_) => "malformed",
+        _ => panic!("unexpected codec error: {error}"),
+    }
+}
+
+fn lossless_numbers(value: &mut Value) {
+    match value {
+        Value::Number(n) if n.as_u64().is_some_and(|n| n > 9_007_199_254_740_991) => {
+            *value = Value::String(n.to_string());
+        }
+        Value::Array(items) => items.iter_mut().for_each(lossless_numbers),
+        Value::Object(fields) => fields.values_mut().for_each(lossless_numbers),
+        _ => {}
+    }
+}
+
 fn read_fixture() -> BTreeMap<String, Vec<u8>> {
     let text =
         std::fs::read_to_string(fixture_path()).expect("fixture missing; run with LMP_BLESS=1");
@@ -514,21 +663,56 @@ fn every_variant_is_covered() {
 }
 
 #[test]
-fn golden_vectors_are_byte_exact() {
-    let actual = encoded_vectors();
-    if std::env::var_os("LMP_BLESS").is_some() {
+fn wire_vectors_match_canonical_encoding() {
+    let mut actual = encoded_vectors();
+    let invalid = invalid_vectors(&actual);
+    let mut descriptions = BTreeMap::new();
+    for (name, envelope) in client_vectors() {
+        descriptions.insert(name, serde_json::to_value(envelope).unwrap());
+    }
+    for (name, envelope) in server_vectors() {
+        descriptions.insert(name, serde_json::to_value(envelope).unwrap());
+    }
+    let mut rejected = BTreeMap::new();
+    for (name, reason, bytes) in invalid {
+        assert!(actual.insert(name, bytes).is_none(), "duplicate {name}");
+        rejected.insert(name, reason);
+    }
+    let mut description = json!({"accepted": descriptions, "rejected": rejected});
+    lossless_numbers(&mut description);
+    let bless = std::env::var("LMP_BLESS").as_deref() == Ok("1");
+    for (name, value) in [
+        ("v0.json", description),
+        ("v0.schema.json", schema::layout()),
+    ] {
+        let path = fixture_path().with_file_name(name);
+        if bless {
+            std::fs::write(
+                path,
+                format!("{}\n", serde_json::to_string_pretty(&value).unwrap()),
+            )
+            .unwrap();
+        } else {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let fixture: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                fixture, value,
+                "{name} changed; see docs/protocol.md §9 before blessing"
+            );
+        }
+    }
+    if bless {
         let mut out = String::from(
             "# ListenMesh Protocol (LMP) golden vectors — wire version 0 (draft).\n\
              # Normative for docs/protocol.md §5.2. Format: <name> <hex>\n\
              # Regenerate (intentional wire changes only):\n\
-             #   LMP_BLESS=1 cargo test -p lmp-core --test golden\n",
+             #   LMP_BLESS=1 cargo test -p lmp-conformance --test wire\n",
         );
         for (name, bytes) in &actual {
             writeln!(out, "{name} {}", to_hex(bytes)).unwrap();
         }
-        std::fs::create_dir_all(fixture_path().parent().unwrap()).unwrap();
         std::fs::write(fixture_path(), out).unwrap();
-        return;
     }
     let expected = read_fixture();
     let expected_names: Vec<&str> = expected.keys().map(String::as_str).collect();
@@ -541,24 +725,28 @@ fn golden_vectors_are_byte_exact() {
             "wire encoding of `{name}` changed; see docs/protocol.md §9 before blessing"
         );
     }
-}
-
-#[test]
-fn golden_vectors_decode_to_values() {
-    let fixture = read_fixture();
     for (name, env) in client_vectors() {
         assert_eq!(
-            decode::<ClientMessage>(&fixture[name]).unwrap(),
+            decode::<ClientMessage>(&expected[name]).unwrap(),
             env,
             "{name}"
         );
     }
     for (name, env) in server_vectors() {
         assert_eq!(
-            decode::<ServerMessage>(&fixture[name]).unwrap(),
+            decode::<ServerMessage>(&expected[name]).unwrap(),
             env,
             "{name}"
         );
+    }
+    for (name, reason) in rejected {
+        let bytes = &expected[name];
+        let error = if name.starts_with("client.") {
+            decode::<ClientMessage>(bytes).unwrap_err()
+        } else {
+            decode::<ServerMessage>(bytes).unwrap_err()
+        };
+        assert_eq!(error_kind(error), reason, "{name}");
     }
 }
 

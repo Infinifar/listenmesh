@@ -16,7 +16,7 @@
 //!   appended, and only together with a version/capability bump;
 //! - struct fields MUST NOT be reordered, removed, or retyped.
 //!
-//! The byte-exact golden vectors in `tests/golden/` enforce this.
+//! The byte-exact golden vectors in `lmp-conformance/vectors/` enforce this.
 
 use alloc::string::String;
 use alloc::vec::Vec;

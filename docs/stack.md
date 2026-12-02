@@ -66,6 +66,14 @@ placement and `fs4` for shared node leases and exclusive catalog updates.
 The browser example uses standard transport and Web Audio APIs. The transport
 decision is recorded in [ADR-0013](adr/0013-browser-transport.md).
 
+## Conformance tooling (M4)
+
+The test-only dependencies `serde_json` 1 and `syn` 2 generate the vector
+descriptions and ordered layout from the Rust wire types. `quote` 1 and the
+existing `ring` SHA-256 implementation fingerprint canonical validation code.
+A standard-library Python codec uses the generated fixtures independently.
+The interoperability runner uses the workspace's existing Tokio and QUIC stack.
+
 ## Local WAV playback (M1)
 
 | Crate | Version | Role |

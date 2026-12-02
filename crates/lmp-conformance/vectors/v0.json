@@ -1,0 +1,1235 @@
+{
+  "accepted": {
+    "client.extension": {
+      "body": {
+        "Extension": {
+          "name": "x.lmp.host.reclaim",
+          "payload": []
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "client.hello": {
+      "body": {
+        "Hello": {
+          "caps": {
+            "extensions": [
+              "x.lmp.host.reclaim"
+            ],
+            "host_modes": [
+              "SingleHost"
+            ],
+            "profiles": [
+              "ControlOnly",
+              "ControlRelay"
+            ],
+            "versions": {
+              "max": 0,
+              "min": 0
+            }
+          },
+          "client_id": [
+            160,
+            161,
+            162,
+            163,
+            164,
+            165,
+            166,
+            167,
+            168,
+            169,
+            170,
+            171,
+            172,
+            173,
+            174,
+            175
+          ],
+          "clock_req": {
+            "max_probe_hz": 10,
+            "transport": "Datagram"
+          }
+        }
+      },
+      "epoch": 0,
+      "rev": 0,
+      "ver": 0
+    },
+    "client.hello.minimal": {
+      "body": {
+        "Hello": {
+          "caps": {
+            "extensions": [],
+            "host_modes": [],
+            "profiles": [],
+            "versions": {
+              "max": 0,
+              "min": 0
+            }
+          },
+          "client_id": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "clock_req": {
+            "max_probe_hz": 1,
+            "transport": "Stream"
+          }
+        }
+      },
+      "epoch": 0,
+      "rev": 0,
+      "ver": 0
+    },
+    "client.intent.pause_at": {
+      "body": {
+        "Intent": {
+          "action": "Pause",
+          "at_host_time": 86400500000000
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "client.intent.play_now": {
+      "body": {
+        "Intent": {
+          "action": "Play",
+          "at_host_time": null
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "client.intent.seek": {
+      "body": {
+        "Intent": {
+          "action": {
+            "Seek": {
+              "pos_ms": 90500
+            }
+          },
+          "at_host_time": null
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "client.intent.set_rate": {
+      "body": {
+        "Intent": {
+          "action": {
+            "SetRate": {
+              "rate": 1250000
+            }
+          },
+          "at_host_time": 1
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "client.intent.skip_next": {
+      "body": {
+        "Intent": {
+          "action": "SkipNext",
+          "at_host_time": null
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "client.probe": {
+      "body": {
+        "Probe": {
+          "seq": 1,
+          "t0": 1000000007
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "client.probe.max": {
+      "body": {
+        "Probe": {
+          "seq": 4294967295,
+          "t0": "18446744073709551615"
+        }
+      },
+      "epoch": "18446744073709551615",
+      "rev": "18446744073709551615",
+      "ver": 0
+    },
+    "client.report_drift": {
+      "body": {
+        "ReportDrift": {
+          "expected_pos_ms": 61000,
+          "local_pos_ms": 61012,
+          "seq": 44
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "client.set_ready": {
+      "body": {
+        "SetReady": {
+          "buffered_until": 52000,
+          "ready": true
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "client.set_ready.not": {
+      "body": {
+        "SetReady": {
+          "buffered_until": null,
+          "ready": false
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "client.suggest": {
+      "body": {
+        "Suggest": {
+          "client_seq": 9,
+          "track": {
+            "duration_hint": 215000,
+            "fingerprint": {
+              "algorithm": "sha256",
+              "value": [
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31
+              ]
+            },
+            "id": "Ünïcode/opaque id?#1",
+            "provider": "local"
+          }
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "client.suggest.minimal": {
+      "body": {
+        "Suggest": {
+          "client_seq": 0,
+          "track": {
+            "duration_hint": null,
+            "fingerprint": null,
+            "id": "",
+            "provider": "x"
+          }
+        }
+      },
+      "epoch": 3,
+      "rev": 5,
+      "ver": 0
+    },
+    "server.extension": {
+      "body": {
+        "Extension": {
+          "name": "x.acme.lyrics.line",
+          "payload": [
+            104,
+            101,
+            108,
+            108,
+            111
+          ]
+        }
+      },
+      "epoch": 3,
+      "rev": 17,
+      "ver": 0
+    },
+    "server.host_changed.handoff": {
+      "body": {
+        "HostChanged": {
+          "epoch": 4,
+          "new_host": [
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            39,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47
+          ],
+          "reason": "Handoff"
+        }
+      },
+      "epoch": 4,
+      "rev": 20,
+      "ver": 0
+    },
+    "server.host_changed.left": {
+      "body": {
+        "HostChanged": {
+          "epoch": 4,
+          "new_host": [
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            39,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47
+          ],
+          "reason": "HostLeft"
+        }
+      },
+      "epoch": 4,
+      "rev": 20,
+      "ver": 0
+    },
+    "server.host_changed.reclaimed": {
+      "body": {
+        "HostChanged": {
+          "epoch": 5,
+          "new_host": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+          ],
+          "reason": "Reclaimed"
+        }
+      },
+      "epoch": 5,
+      "rev": 21,
+      "ver": 0
+    },
+    "server.host_changed.server_decision": {
+      "body": {
+        "HostChanged": {
+          "epoch": 5,
+          "new_host": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+          ],
+          "reason": "ServerDecision"
+        }
+      },
+      "epoch": 5,
+      "rev": 21,
+      "ver": 0
+    },
+    "server.host_changed.silent": {
+      "body": {
+        "HostChanged": {
+          "epoch": 4,
+          "new_host": [
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            39,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47
+          ],
+          "reason": "HostSilent"
+        }
+      },
+      "epoch": 4,
+      "rev": 20,
+      "ver": 0
+    },
+    "server.probe_reply": {
+      "body": {
+        "ProbeReply": {
+          "seq": 1,
+          "t0": 1000000007,
+          "t1": 86400000250000,
+          "t2": 86400000260000
+        }
+      },
+      "epoch": 3,
+      "rev": 17,
+      "ver": 0
+    },
+    "server.queue_changed": {
+      "body": {
+        "QueueChanged": {
+          "rev": 16,
+          "tracks": [
+            {
+              "added_by": [
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31
+              ],
+              "content": {
+                "duration_hint": 215000,
+                "fingerprint": {
+                  "algorithm": "sha256",
+                  "value": [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    11,
+                    12,
+                    13,
+                    14,
+                    15,
+                    16,
+                    17,
+                    18,
+                    19,
+                    20,
+                    21,
+                    22,
+                    23,
+                    24,
+                    25,
+                    26,
+                    27,
+                    28,
+                    29,
+                    30,
+                    31
+                  ]
+                },
+                "id": "Ünïcode/opaque id?#1",
+                "provider": "local"
+              },
+              "entry_id": 1
+            },
+            {
+              "added_by": null,
+              "content": {
+                "duration_hint": null,
+                "fingerprint": null,
+                "id": "",
+                "provider": "x"
+              },
+              "entry_id": 300
+            }
+          ]
+        }
+      },
+      "epoch": 3,
+      "rev": 16,
+      "ver": 0
+    },
+    "server.queue_changed.empty": {
+      "body": {
+        "QueueChanged": {
+          "rev": 19,
+          "tracks": []
+        }
+      },
+      "epoch": 3,
+      "rev": 19,
+      "ver": 0
+    },
+    "server.resync": {
+      "body": {
+        "Resync": {
+          "snapshot": {
+            "host": [
+              16,
+              17,
+              18,
+              19,
+              20,
+              21,
+              22,
+              23,
+              24,
+              25,
+              26,
+              27,
+              28,
+              29,
+              30,
+              31
+            ],
+            "host_mode": "SingleHost",
+            "members": [
+              {
+                "buffered_until": 60000,
+                "client_id": [
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31
+                ],
+                "ready": true
+              },
+              {
+                "buffered_until": null,
+                "client_id": [
+                  32,
+                  33,
+                  34,
+                  35,
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47
+                ],
+                "ready": false
+              }
+            ],
+            "profile": "ControlOnly",
+            "queue": [
+              {
+                "added_by": [
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31
+                ],
+                "content": {
+                  "duration_hint": 215000,
+                  "fingerprint": {
+                    "algorithm": "sha256",
+                    "value": [
+                      0,
+                      1,
+                      2,
+                      3,
+                      4,
+                      5,
+                      6,
+                      7,
+                      8,
+                      9,
+                      10,
+                      11,
+                      12,
+                      13,
+                      14,
+                      15,
+                      16,
+                      17,
+                      18,
+                      19,
+                      20,
+                      21,
+                      22,
+                      23,
+                      24,
+                      25,
+                      26,
+                      27,
+                      28,
+                      29,
+                      30,
+                      31
+                    ]
+                  },
+                  "id": "Ünïcode/opaque id?#1",
+                  "provider": "local"
+                },
+                "entry_id": 1
+              },
+              {
+                "added_by": null,
+                "content": {
+                  "duration_hint": null,
+                  "fingerprint": null,
+                  "id": "",
+                  "provider": "x"
+                },
+                "entry_id": 300
+              }
+            ],
+            "queue_rev": 16,
+            "room": "room-7f3a",
+            "state": "Playing",
+            "timeline": {
+              "base_host_time": 86400123456789,
+              "base_pos_ms": 42000,
+              "rate": 1000000,
+              "rev": 17
+            }
+          }
+        }
+      },
+      "epoch": 3,
+      "rev": 17,
+      "ver": 0
+    },
+    "server.resync.paused": {
+      "body": {
+        "Resync": {
+          "snapshot": {
+            "host": null,
+            "host_mode": "SingleHost",
+            "members": [
+              {
+                "buffered_until": 60000,
+                "client_id": [
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31
+                ],
+                "ready": true
+              },
+              {
+                "buffered_until": null,
+                "client_id": [
+                  32,
+                  33,
+                  34,
+                  35,
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47
+                ],
+                "ready": false
+              }
+            ],
+            "profile": "ControlOnly",
+            "queue": [
+              {
+                "added_by": [
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31
+                ],
+                "content": {
+                  "duration_hint": 215000,
+                  "fingerprint": {
+                    "algorithm": "sha256",
+                    "value": [
+                      0,
+                      1,
+                      2,
+                      3,
+                      4,
+                      5,
+                      6,
+                      7,
+                      8,
+                      9,
+                      10,
+                      11,
+                      12,
+                      13,
+                      14,
+                      15,
+                      16,
+                      17,
+                      18,
+                      19,
+                      20,
+                      21,
+                      22,
+                      23,
+                      24,
+                      25,
+                      26,
+                      27,
+                      28,
+                      29,
+                      30,
+                      31
+                    ]
+                  },
+                  "id": "Ünïcode/opaque id?#1",
+                  "provider": "local"
+                },
+                "entry_id": 1
+              },
+              {
+                "added_by": null,
+                "content": {
+                  "duration_hint": null,
+                  "fingerprint": null,
+                  "id": "",
+                  "provider": "x"
+                },
+                "entry_id": 300
+              }
+            ],
+            "queue_rev": 16,
+            "room": "room-7f3a",
+            "state": "Paused",
+            "timeline": {
+              "base_host_time": 86400123456789,
+              "base_pos_ms": 42000,
+              "rate": 0,
+              "rev": 24
+            }
+          }
+        }
+      },
+      "epoch": 6,
+      "rev": 24,
+      "ver": 0
+    },
+    "server.resync.suspending": {
+      "body": {
+        "Resync": {
+          "snapshot": {
+            "host": [
+              16,
+              17,
+              18,
+              19,
+              20,
+              21,
+              22,
+              23,
+              24,
+              25,
+              26,
+              27,
+              28,
+              29,
+              30,
+              31
+            ],
+            "host_mode": "SingleHost",
+            "members": [
+              {
+                "buffered_until": 60000,
+                "client_id": [
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31
+                ],
+                "ready": true
+              },
+              {
+                "buffered_until": null,
+                "client_id": [
+                  32,
+                  33,
+                  34,
+                  35,
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47
+                ],
+                "ready": false
+              }
+            ],
+            "profile": "ControlOnly",
+            "queue": [
+              {
+                "added_by": [
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31
+                ],
+                "content": {
+                  "duration_hint": 215000,
+                  "fingerprint": {
+                    "algorithm": "sha256",
+                    "value": [
+                      0,
+                      1,
+                      2,
+                      3,
+                      4,
+                      5,
+                      6,
+                      7,
+                      8,
+                      9,
+                      10,
+                      11,
+                      12,
+                      13,
+                      14,
+                      15,
+                      16,
+                      17,
+                      18,
+                      19,
+                      20,
+                      21,
+                      22,
+                      23,
+                      24,
+                      25,
+                      26,
+                      27,
+                      28,
+                      29,
+                      30,
+                      31
+                    ]
+                  },
+                  "id": "Ünïcode/opaque id?#1",
+                  "provider": "local"
+                },
+                "entry_id": 1
+              },
+              {
+                "added_by": null,
+                "content": {
+                  "duration_hint": null,
+                  "fingerprint": null,
+                  "id": "",
+                  "provider": "x"
+                },
+                "entry_id": 300
+              }
+            ],
+            "queue_rev": 16,
+            "room": "room-7f3a",
+            "state": "Suspending",
+            "timeline": {
+              "base_host_time": 86400123456789,
+              "base_pos_ms": 90500,
+              "rate": 0,
+              "rev": 18
+            }
+          }
+        }
+      },
+      "epoch": 3,
+      "rev": 18,
+      "ver": 0
+    },
+    "server.server_restarting": {
+      "body": {
+        "ServerRestarting": {
+          "retry_after_ms": 2500
+        }
+      },
+      "epoch": 3,
+      "rev": 17,
+      "ver": 0
+    },
+    "server.timeline": {
+      "body": {
+        "Timeline": {
+          "base_host_time": 86400123456789,
+          "base_pos_ms": 42000,
+          "rate": 1000000,
+          "rev": 17
+        }
+      },
+      "epoch": 3,
+      "rev": 17,
+      "ver": 0
+    },
+    "server.timeline.paused": {
+      "body": {
+        "Timeline": {
+          "base_host_time": 0,
+          "base_pos_ms": 0,
+          "rate": 0,
+          "rev": 18
+        }
+      },
+      "epoch": 3,
+      "rev": 18,
+      "ver": 0
+    },
+    "server.welcome": {
+      "body": {
+        "Welcome": {
+          "epoch": 3,
+          "snapshot": {
+            "host": [
+              16,
+              17,
+              18,
+              19,
+              20,
+              21,
+              22,
+              23,
+              24,
+              25,
+              26,
+              27,
+              28,
+              29,
+              30,
+              31
+            ],
+            "host_mode": "SingleHost",
+            "members": [
+              {
+                "buffered_until": 60000,
+                "client_id": [
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31
+                ],
+                "ready": true
+              },
+              {
+                "buffered_until": null,
+                "client_id": [
+                  32,
+                  33,
+                  34,
+                  35,
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47
+                ],
+                "ready": false
+              }
+            ],
+            "profile": "ControlOnly",
+            "queue": [
+              {
+                "added_by": [
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28,
+                  29,
+                  30,
+                  31
+                ],
+                "content": {
+                  "duration_hint": 215000,
+                  "fingerprint": {
+                    "algorithm": "sha256",
+                    "value": [
+                      0,
+                      1,
+                      2,
+                      3,
+                      4,
+                      5,
+                      6,
+                      7,
+                      8,
+                      9,
+                      10,
+                      11,
+                      12,
+                      13,
+                      14,
+                      15,
+                      16,
+                      17,
+                      18,
+                      19,
+                      20,
+                      21,
+                      22,
+                      23,
+                      24,
+                      25,
+                      26,
+                      27,
+                      28,
+                      29,
+                      30,
+                      31
+                    ]
+                  },
+                  "id": "Ünïcode/opaque id?#1",
+                  "provider": "local"
+                },
+                "entry_id": 1
+              },
+              {
+                "added_by": null,
+                "content": {
+                  "duration_hint": null,
+                  "fingerprint": null,
+                  "id": "",
+                  "provider": "x"
+                },
+                "entry_id": 300
+              }
+            ],
+            "queue_rev": 16,
+            "room": "room-7f3a",
+            "state": "Playing",
+            "timeline": {
+              "base_host_time": 86400123456789,
+              "base_pos_ms": 42000,
+              "rate": 1000000,
+              "rev": 17
+            }
+          }
+        }
+      },
+      "epoch": 3,
+      "rev": 17,
+      "ver": 0
+    }
+  },
+  "rejected": {
+    "client.reject.extension": "invalid_extension_name",
+    "client.reject.extension_character": "invalid_extension_name",
+    "client.reject.trailing": "trailing_bytes",
+    "client.reject.truncated": "malformed",
+    "client.reject.version": "unsupported_version",
+    "server.reject.extension": "invalid_extension_name",
+    "server.reject.tag": "malformed",
+    "server.reject.trailing": "trailing_bytes",
+    "server.reject.version": "unsupported_version"
+  }
+}

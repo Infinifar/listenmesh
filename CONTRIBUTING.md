@@ -26,19 +26,22 @@ cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
-CI runs exactly these, plus an MSRV check, on Linux, macOS and Windows.
+CI runs the workspace checks and includes an MSRV job, a wire conformance job
+and Linux interoperability scenarios.
 
 ### Golden vectors
 
-`crates/lmp-core/tests/golden/` holds byte-exact wire fixtures. If you change
-the wire format intentionally, regenerate them with:
+The [conformance vectors](crates/lmp-conformance/vectors/) hold the canonical
+envelopes and their language-neutral descriptions. Regenerate the fixtures for
+an intentional wire or decoder validation change.
 
 ```sh
-LMP_BLESS=1 cargo test -p lmp-core --test golden
+LMP_BLESS=1 cargo test --locked -p lmp-conformance --test wire
+python3 -B crates/lmp-conformance/validate.py
 ```
 
-and update `docs/protocol.md` in the **same** pull request. A wire change
-without a spec change (or vice versa) will be rejected.
+Update `docs/protocol.md` in the same pull request. The wire gate checks the
+layout, reference validation digest and existing QUIC and envelope vectors.
 
 ## Code rules
 

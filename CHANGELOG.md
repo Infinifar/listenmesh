@@ -20,7 +20,7 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 - `lmp-core`: core message set (`Envelope`, client/server messages, `Content`,
   `Snapshot`, …) with canonical postcard codec, strict decoding (version check,
   trailing bytes, extension-name validation), property-based round-trip tests and
-  byte-exact golden vectors (`crates/lmp-core/tests/golden/v0.hex`).
+  byte-exact golden vectors (`crates/lmp-conformance/vectors/v0.hex`).
 - `lmp-core`: `MonotonicClock` (quanta) and `ClockEstimator` — NTP four-timestamp
   sampling, lowest-RTT-third filtering, centered least-squares regression for
   offset and skew (ppm); deterministic synthetic-network tests asserting skew
@@ -51,6 +51,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   and automatic CLI reconnection through an updated routing table.
 - `serve-web` with WebTransport and WebSocket on a persistent browser room,
   transport-aware clock weighting, and a browser demo for matching local audio.
+- Language-neutral wire vectors with rejection cases, a standalone Python codec,
+  and an interoperability runner for external QUIC server and client processes.
 
 ### Changed
 

@@ -165,6 +165,11 @@ close 1012 on both transports. Two WebSocket browser processes have passed
 the 50 ms skew threshold in a shared PipeWire capture. The same-region
 test with two machines and a shared analog recorder remains pending.
 
+The [conformance harness](../crates/lmp-conformance/README.md) checks the
+canonical wire bytes with an independent Python codec. Its native QUIC runner
+exercises join, seek suspension, host failover and planned restart against
+separate server and client processes.
+
 Acceptance criteria:
 
 - Room sharding with consistent hashing; write-behind persistence with bounded

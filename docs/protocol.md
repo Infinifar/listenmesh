@@ -363,10 +363,13 @@ Rules:
    reject unknown versions, malformed input and **trailing bytes**.
 3. There is no floating point on the wire. `Rate` is fixed-point in millionths
    (`1 000 000` = 1.0×).
-4. The golden vectors in
-   [`crates/lmp-core/tests/golden/v0.hex`](../crates/lmp-core/tests/golden/v0.hex) are
-   normative examples of this encoding. An implementation whose encoding differs from
-   any vector is non-conforming. Example (`Timeline`, hand-decoded):
+4. The [hex vectors](../crates/lmp-conformance/vectors/v0.hex) and
+   [JSON descriptions](../crates/lmp-conformance/vectors/v0.json) are normative
+   examples of this encoding. The [layout](../crates/lmp-conformance/vectors/v0.schema.json)
+   records field and variant order. Encoders MUST match the accepted bytes.
+   Decoders MUST reproduce the accepted envelopes and reject the invalid cases.
+
+Hand-decoded `Timeline` envelope
 
 ```
 00          ver = 0
@@ -790,7 +793,10 @@ observable by two-way probing and is part of this budget.
 6. **Extension promotion.** An extension proven in at least two independent
    implementations MAY be promoted into the core set in a new version, via an ADR.
 7. Any wire change MUST update the golden vectors and this document in the same
-   change ([CONTRIBUTING](../CONTRIBUTING.md)).
+   change. CI checks the layout, the reference validation digest and existing
+   envelope and QUIC vector differences against the base revision. See the
+   [conformance guide](../crates/lmp-conformance/README.md) for regeneration and
+   verification.
 
 ---
 

@@ -64,6 +64,26 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      - name: QUIC interoperability scenarios
+        if: runner.os == 'Linux'
+        run: target/debug/lmp-conformance target/debug/lmp target/debug/lmp
+
+  wire:
+    name: Wire conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 -B crates/lmp-conformance/validate.py
+      - name: Check wire changes against the protocol specification
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]]; then
+            python3 -B crates/lmp-conformance/check_wire_change.py "$BASE_SHA"
+          fi
 
   doc:
     name: rustdoc
