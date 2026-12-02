@@ -38,6 +38,9 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   missed or invalid state updates.
 - Native QUIC transport with a framed control stream and independent clock
   datagrams, plus a `serve`/`join` CLI demo for inspecting a room playhead.
+- Group seeks with a suspended snapshot, revision-aware buffering reports, a
+  shared resume time, and a timeout for slow members. The CLI can exercise this
+  flow with simulated buffering.
 
 ### Fixed
 

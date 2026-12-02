@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use lmp_core::clock::MonotonicClock;
 use lmp_core::codec::{CodecError, decode, encode};
-use lmp_core::message::{ClientId, ClientMessage, Envelope, RoomId, ServerMessage, Snapshot};
+use lmp_core::message::{
+    ClientEnvelope, ClientId, ClientMessage, Envelope, PlaybackState, RoomId, ServerMessage,
+    SetReady, Snapshot,
+};
 use lmp_core::time::PosMs;
 use lmp_quic::{FrameError, has_lmp_alpn, read_frame, write_frame};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
@@ -14,7 +17,7 @@ use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
-use crate::session::{Session, SessionError};
+use crate::session::{GroupSeek, Session, SessionError};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_QUEUE_CAPACITY: usize = 8;
@@ -156,6 +159,36 @@ impl QuicSession {
         self.session.position(self.clock.now_ns())
     }
 
+    /// Returns the playback state at the local playhead, including suspension.
+    pub fn playback_state(&mut self) -> Option<PlaybackState> {
+        self.session.playback_state(self.clock.now_ns())
+    }
+
+    /// Returns the active group seek if the media pipeline can start buffering it.
+    pub fn active_group_seek(&mut self) -> Option<GroupSeek> {
+        self.session.active_group_seek(self.clock.now_ns())
+    }
+
+    /// Queues readiness for the group seek that the media pipeline observed.
+    ///
+    /// Returns false if the seek no longer accepts readiness or needs resync.
+    /// # Errors
+    /// Returns an error if the report cannot be encoded or the writer is closed.
+    pub async fn report_group_seek_readiness(
+        &mut self,
+        seek: GroupSeek,
+        readiness: SetReady,
+    ) -> Result<bool, QuicClientError> {
+        let Some(report) = self
+            .session
+            .group_seek_readiness(seek, readiness, self.clock.now_ns())
+        else {
+            return Ok(false);
+        };
+        self.send_envelope(report).await?;
+        Ok(true)
+    }
+
     /// Queues one reliable control message for transmission.
     ///
     /// The version comes from the last applied room state. A successful return
@@ -172,7 +205,11 @@ impl QuicSession {
             .session
             .version()
             .ok_or(QuicClientError::ExpectedWelcome)?;
-        let bytes = encode(&Envelope::new(epoch, rev, body))?;
+        self.send_envelope(Envelope::new(epoch, rev, body)).await
+    }
+
+    async fn send_envelope(&mut self, envelope: ClientEnvelope) -> Result<(), QuicClientError> {
+        let bytes = encode(&envelope)?;
         if self.pending_resync.is_some() {
             let permit = self
                 .outbound
@@ -189,7 +226,7 @@ impl QuicSession {
             .map_err(|_| QuicClientError::ControlClosed)
     }
 
-    /// Drives one stream update, datagram or clock probe deadline.
+    /// Drives one stream update, datagram or scheduled playback/probe deadline.
     ///
     /// The stream tasks complete each frame independently, so this future can
     /// be cancelled while waiting without losing partially consumed frames.
@@ -200,15 +237,18 @@ impl QuicSession {
     /// sends a probe reply on the control stream, or if a probe cannot be sent.
     pub async fn drive(&mut self) -> Result<(), QuicClientError> {
         self.queue_resync()?;
-        if self.send_due_probe()? {
+        if self.session.activate_playback(self.clock.now_ns()) || self.send_due_probe()? {
             return Ok(());
         }
 
-        let probe_delay = self
+        let delay = self
             .session
             .next_probe_at()
+            .into_iter()
+            .chain(self.session.next_playback_at())
+            .min()
             .map(|deadline| Duration::from_nanos(deadline.saturating_sub(self.clock.now_ns())));
-        let probe_due = tokio::select! {
+        let deadline_elapsed = tokio::select! {
             control = self.inbound.recv() => {
                 let bytes = control.ok_or(QuicClientError::ControlClosed)??;
                 if let Ok(envelope) = self.session.decode_control(&bytes) {
@@ -230,7 +270,7 @@ impl QuicSession {
                 }
                 false
             },
-            () = wait_for_probe(probe_delay) => true,
+            () = wait_for_deadline(delay) => true,
             slot = self.outbound.reserve(), if self.pending_resync.is_some() => {
                 let slot = slot.map_err(|_| QuicClientError::ControlClosed)?;
                 if let Some(resync) = self.pending_resync.take() {
@@ -239,7 +279,7 @@ impl QuicSession {
                 false
             },
         };
-        if probe_due {
+        if deadline_elapsed && !self.session.activate_playback(self.clock.now_ns()) {
             self.send_due_probe()?;
         }
         self.queue_resync()
@@ -302,7 +342,7 @@ async fn write_control(
     }
 }
 
-async fn wait_for_probe(delay: Option<Duration>) {
+async fn wait_for_deadline(delay: Option<Duration>) {
     match delay {
         Some(delay) => sleep(delay).await,
         None => pending::<()>().await,

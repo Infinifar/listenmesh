@@ -8,13 +8,13 @@ use lmp_core::codec::{CodecError, decode};
 use lmp_core::message::{
     Caps, ClientEnvelope, ClientId, ClientMessage, ClockRequest, Envelope, Extension, Hello,
     HostMode, PROTOCOL_VERSION, PlaybackState, ProbeTransport, Profile, RESYNC_REQUEST_EXTENSION,
-    RoomId, ServerEnvelope, ServerMessage, Snapshot, Timeline, VersionRange,
+    RoomId, ServerEnvelope, ServerMessage, SetReady, Snapshot, Timeline, VersionRange,
 };
 use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_core::timeline::position_at;
 
 use crate::probe::ProbeScheduler;
-use crate::timeline::PlaybackTimeline;
+use crate::timeline::{PlaybackTimeline, state_from_rate};
 
 /// A server message could not be accepted.
 #[derive(Debug, PartialEq, Eq)]
@@ -53,6 +53,18 @@ enum ResyncState {
     Current,
     Needed,
     Requested,
+}
+
+/// A group seek that the local media pipeline can now prepare.
+///
+/// Keep this value with the buffering operation. Use it to report readiness so
+/// a completion for a superseded target cannot acknowledge a newer seek.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupSeek {
+    /// Position to seek to and buffer from.
+    pub target: PosMs,
+    epoch: Epoch,
+    rev: Rev,
 }
 
 /// Maintains the accepted state, clock mapping and playhead for one room.
@@ -251,6 +263,50 @@ impl Session {
         Some(position_at(timeline, estimate.local_to_room(local_now_ns)))
     }
 
+    /// Returns playback state at the current local clock reading.
+    ///
+    /// Unlike the announced snapshot, this stays suspended until a scheduled
+    /// group resume actually takes effect. Pass it to local drift correction.
+    pub fn playback_state(&mut self, local_now_ns: u64) -> Option<PlaybackState> {
+        self.activate_playback(local_now_ns);
+        self.playback.as_ref().map(PlaybackTimeline::state)
+    }
+
+    /// Returns the group's target once suspension has reached its local deadline.
+    pub fn active_group_seek(&mut self, local_now_ns: u64) -> Option<GroupSeek> {
+        self.activate_playback(local_now_ns);
+        let (epoch, _) = self.version()?;
+        let snapshot = self.snapshot.as_ref()?;
+        let playback = self.playback.as_ref()?;
+        if snapshot.state != PlaybackState::Suspending
+            || playback.state() != PlaybackState::Suspending
+            || playback.current().rev != snapshot.timeline.rev
+        {
+            return None;
+        }
+        Some(GroupSeek {
+            target: snapshot.timeline.base_pos_ms,
+            epoch,
+            rev: snapshot.timeline.rev,
+        })
+    }
+
+    /// Builds a readiness report for the group seek the media pipeline observed.
+    ///
+    /// Returns `None` while waiting for resync or once the seek no longer matches
+    /// the active target. A report uses the latest applied revision for that seek.
+    pub fn group_seek_readiness(
+        &mut self,
+        seek: GroupSeek,
+        readiness: SetReady,
+        local_now_ns: u64,
+    ) -> Option<ClientEnvelope> {
+        if self.resync != ResyncState::Current || self.active_group_seek(local_now_ns)? != seek {
+            return None;
+        }
+        Some(self.envelope(ClientMessage::SetReady(readiness)))
+    }
+
     /// Takes one resync request, keeping other requests suppressed until recovery.
     pub fn take_resync_request(&mut self) -> Option<ClientEnvelope> {
         if self.resync != ResyncState::Needed {
@@ -329,6 +385,9 @@ impl Session {
         if snapshot.timeline.rev > rev || snapshot.queue_rev > rev {
             return self.invalid("snapshot components exceed the envelope revision");
         }
+        if snapshot.state == PlaybackState::Suspending && !snapshot.timeline.rate.is_stopped() {
+            return self.invalid("suspended snapshot has a running timeline");
+        }
 
         if let Some(estimate) = self.probes.estimate() {
             self.advance_playback(local_now_ns, &estimate);
@@ -336,10 +395,10 @@ impl Session {
         if let Some(previous) = &self.snapshot {
             if previous.queue.first() != snapshot.queue.first() {
                 self.playback = None;
-            } else if previous.timeline != snapshot.timeline
+            } else if (previous.timeline != snapshot.timeline || previous.state != snapshot.state)
                 && let Some(playback) = &mut self.playback
             {
-                playback.schedule(snapshot.timeline);
+                playback.schedule_state(snapshot.timeline, snapshot.state);
             }
         }
         self.snapshot = Some(snapshot);
@@ -362,27 +421,43 @@ impl Session {
         }
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.timeline = timeline;
-            snapshot.state = if timeline.rate.is_stopped() {
-                PlaybackState::Paused
-            } else {
-                PlaybackState::Playing
-            };
+            snapshot.state = state_from_rate(timeline);
         }
         if let Some(playback) = &mut self.playback {
             playback.schedule(timeline);
         }
     }
 
-    fn advance_playback(&mut self, local_now_ns: u64, estimate: &Estimate) {
+    pub(crate) fn next_playback_at(&self) -> Option<u64> {
+        let estimate = self.probes.estimate()?;
+        if let Some(playback) = &self.playback {
+            return playback.next_transition_at(&estimate);
+        }
+        let snapshot = self.snapshot.as_ref()?;
+        (!snapshot.queue.is_empty())
+            .then(|| estimate.room_to_local(snapshot.timeline.base_host_time))
+    }
+
+    pub(crate) fn activate_playback(&mut self, local_now_ns: u64) -> bool {
+        self.probes
+            .estimate()
+            .is_some_and(|estimate| self.advance_playback(local_now_ns, &estimate))
+    }
+
+    fn advance_playback(&mut self, local_now_ns: u64, estimate: &Estimate) -> bool {
         if let Some(playback) = &mut self.playback {
-            playback.activate_due(local_now_ns, estimate);
-            return;
+            return playback.activate_due(local_now_ns, estimate);
         }
         if let Some(snapshot) = &self.snapshot
             && !snapshot.queue.is_empty()
             && estimate.room_to_local(snapshot.timeline.base_host_time) <= local_now_ns
         {
-            self.playback = Some(PlaybackTimeline::new(snapshot.timeline));
+            self.playback = Some(PlaybackTimeline::with_state(
+                snapshot.timeline,
+                snapshot.state,
+            ));
+            return true;
         }
+        false
     }
 }

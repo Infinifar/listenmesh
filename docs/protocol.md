@@ -350,7 +350,8 @@ closes the connection.
 **`SetReady{ready, buffered_until}`** — `ready = true` means the client can render
 from the current timeline position without stalling. `buffered_until` is the media
 position up to which data is available, if known. Clients MUST send `SetReady` on
-every readiness change and during suspension (§6.5).
+every readiness change and during suspension (§6.5). A report for a group seek
+must describe the target of the suspension at the sender's envelope revision.
 
 **`Suggest{track, client_seq}`** — proposes `track` for the queue. The server answers
 with `QueueChanged` (if accepted) whose effect the client correlates via `client_seq`
@@ -381,7 +382,9 @@ is the current track.
 previous epoch and equal to the envelope epoch.
 
 **`Resync{snapshot}`** — the client MUST discard its session state and adopt the
-snapshot as if it had just joined (without resetting the clock estimate).
+snapshot without resetting the clock estimate. An existing client with the
+same current track keeps its active timeline until any future anchor in the
+snapshot takes effect (§6.3).
 
 **`ServerRestarting{retry_after_ms}`** — §6.8.
 
@@ -513,19 +516,27 @@ against `duration_hint`. The host (or server, by policy) then advances the queue
 A seek is a group operation; clients MUST NOT seek independently during a group
 transition.
 
-1. On a `Seek{pos_ms}` intent the server sets `state = Suspending` and publishes
-   `Timeline{base_pos_ms: pos_ms, rate: 0}` (new `rev`).
-2. Every member seeks locally to `pos_ms`, buffers, and reports
-   `SetReady{ready: true, buffered_until}`.
-3. When all members that are **buffering** are ready — or when the resume deadline
-   (RECOMMENDED 5 s) expires — the server publishes a single `Timeline` with
-   `base_pos_ms = pos_ms` and `base_host_time = t_resume` in the future (§6.3). If the
-   room was playing before the seek, the server restores `state = Playing` with
-   `rate = nominal`. If it was paused, the server restores `state = Paused` with
-   `rate = 0`.
-4. Seeks issued while suspending are coalesced: the latest target wins, `rev`
-   increments, readiness is collected again.
-5. During suspension the drift controller (§7.1) MUST NOT seek.
+1. On an authorized `Seek{pos_ms}`, the server assigns a new revision and
+   publishes a `Resync` snapshot with `state = Suspending`, a zero-rate timeline
+   anchored at `pos_ms` and the effective room time (§6.3), and cleared readiness
+   for every member. A `Welcome` sent during suspension carries the same state.
+   The snapshot state distinguishes a seek from an ordinary pause.
+2. At the effective time, members seek locally, buffer, and report
+   `SetReady{ready: true, buffered_until}`. The server ignores a report for a
+   revision older than the current suspension, or newer than the room. A known
+   buffer horizon below the target does not qualify as ready.
+3. The reference room waits for every connected member up to a deadline of
+   5 s from the suspension anchor. A new member can report readiness without
+   extending that deadline. Once all are ready or the deadline expires, the
+   server publishes one `Timeline` anchored at the target with a future effective
+   time (§6.3). It restores the pre-seek rate, including `rate = 0` if the room
+   was paused. An unready member can catch up from the resumed timeline once
+   its media is available.
+4. A new seek supersedes a pending group seek, uses a new revision and starts a
+   fresh readiness window. The reference room ignores standalone `Play` and
+   `Pause` intents until the group resume takes effect.
+5. Local playback remains suspended until the scheduled resume time. During
+   suspension, the drift controller (§7.1) MUST NOT seek.
 
 Implementation: [#5](https://github.com/Infinifar/listenmesh/issues/5).
 

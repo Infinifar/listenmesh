@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use lmp_client::quic::QuicSession;
 use lmp_core::message::{
-    ClientId, ClientMessage, Content, Intent, PlayAction, PlaybackState, RoomId, Suggest,
+    ClientId, ClientMessage, Content, Intent, PlayAction, PlaybackState, RoomId, SetReady, Suggest,
 };
+use lmp_core::time::PosMs;
 use lmp_quic::{client_endpoint, server_endpoint};
 use lmp_server::quic::serve;
 use lmp_server::room::RoomConfig;
@@ -154,6 +155,101 @@ async fn quic_join_rejects_an_untrusted_certificate_and_a_wrong_name() -> TestRe
             .is_err()
     );
 
+    server.close(quinn::VarInt::from_u32(0), b"test ended");
+    timeout(BUDGET, server_task).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_seek_over_quic_resumes_when_a_member_never_reports_ready() -> TestResult {
+    const SEEK_TIMEOUT: Duration = Duration::from_secs(1);
+    let room = RoomId("seek".into());
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let server = server_endpoint(
+        loopback(),
+        tls.cert.der().clone(),
+        PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+    )?;
+    let address = server.local_addr()?;
+    let server_task = tokio::spawn(serve(
+        server.clone(),
+        room.clone(),
+        RoomConfig {
+            seek_timeout: SEEK_TIMEOUT,
+            ..RoomConfig::default()
+        },
+    ));
+    let endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let mut host =
+        QuicSession::connect(&endpoint, address, NAME, room.clone(), ClientId([1; 16])).await?;
+    let mut follower =
+        QuicSession::connect(&endpoint, address, NAME, room.clone(), ClientId([2; 16])).await?;
+    let mut stalled =
+        QuicSession::connect(&endpoint, address, NAME, room, ClientId([3; 16])).await?;
+
+    host.send(ClientMessage::Suggest(Suggest {
+        track: Content {
+            provider: "local".into(),
+            id: "fixture.wav".into(),
+            duration_hint: None,
+            fingerprint: None,
+        },
+        client_seq: 1,
+    }))
+    .await?;
+    host.send(intent(PlayAction::Play)).await?;
+    for client in [&mut host, &mut follower, &mut stalled] {
+        wait_for(client, |client| {
+            client.playback_state() == Some(PlaybackState::Playing)
+        })
+        .await?;
+    }
+
+    let target = PosMs(8_000);
+    host.send(intent(PlayAction::Seek { pos_ms: target }))
+        .await?;
+    for client in [&mut host, &mut follower, &mut stalled] {
+        wait_for(client, |client| client.active_group_seek().is_some()).await?;
+        assert_eq!(client.position(), Some(target));
+    }
+    let suspended_at = host
+        .snapshot()
+        .ok_or("missing suspension")?
+        .timeline
+        .base_host_time;
+    let report = SetReady {
+        ready: true,
+        buffered_until: None,
+    };
+    for client in [&mut host, &mut follower] {
+        let request = client.active_group_seek().ok_or("missing active seek")?;
+        assert_eq!(request.target, target);
+        assert!(client.report_group_seek_readiness(request, report).await?);
+    }
+
+    // The third connection stays open, but never sends SetReady.
+    for client in [&mut host, &mut follower] {
+        wait_for(client, |client| {
+            client.position().is_some_and(|position| position > target)
+        })
+        .await?;
+    }
+    let resumed = host.snapshot().ok_or("missing resume")?.timeline;
+    assert_eq!(resumed.base_pos_ms, target);
+    assert_eq!(
+        resumed,
+        follower
+            .snapshot()
+            .ok_or("follower missing resume")?
+            .timeline
+    );
+    assert!(u128::from(resumed.base_host_time.0 - suspended_at.0) >= SEEK_TIMEOUT.as_nanos());
+    assert_eq!(host.playback_state(), Some(PlaybackState::Playing));
+    let observed = host.position().ok_or("missing host position")?;
+    let follower_pos = follower.position().ok_or("missing follower position")?;
+    assert!(observed.0.abs_diff(follower_pos.0) < 50);
+
+    drop((host, follower, stalled));
     server.close(quinn::VarInt::from_u32(0), b"test ended");
     timeout(BUDGET, server_task).await???;
     Ok(())

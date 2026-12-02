@@ -10,7 +10,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use lmp_client::quic::QuicSession;
-use lmp_core::message::{ClientId, ClientMessage, Content, Intent, PlayAction, RoomId, Suggest};
+use lmp_core::message::{
+    ClientId, ClientMessage, Content, Intent, PlayAction, RoomId, SetReady, Suggest,
+};
+use lmp_core::time::PosMs;
 use lmp_server::quic::serve;
 use lmp_server::room::RoomConfig;
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -19,10 +22,11 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
 type AppResult<T = ()> = Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "+Usage:
+const USAGE: &str = "Usage:
   lmp serve <bind-addr> <room> <tls-name> <certificate.der>
   lmp join <server-addr> <room> <tls-name> <certificate.der>
-           [--track <local-id>] [--pause-after <seconds>] [--seconds <seconds>]
+           [--track <local-id>] [--seek-after <seconds> <position-ms>]
+           [--pause-after <seconds>] [--seconds <seconds>]
 
 The first client becomes host. --track adds a local content reference and starts
 its room timeline. The demo displays the synchronized position.
@@ -38,6 +42,7 @@ struct ConnectionArgs {
 #[derive(Default)]
 struct JoinOptions {
     track: Option<String>,
+    seek: Option<(Duration, PosMs)>,
     pause_after: Option<Duration>,
     seconds: Option<Duration>,
 }
@@ -68,13 +73,18 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--track" => options.track = Some(value(&mut args, "--track")?),
+            "--seek-after" => {
+                let after = seconds(&mut args, &arg)?;
+                let target = value(&mut args, "seek position in milliseconds")?.parse()?;
+                options.seek = Some((after, PosMs(target)));
+            }
             "--pause-after" => options.pause_after = Some(seconds(&mut args, &arg)?),
             "--seconds" => options.seconds = Some(seconds(&mut args, &arg)?),
             _ => return Err(format!("unknown option {arg}").into()),
         }
     }
-    if options.pause_after.is_some() && options.track.is_none() {
-        return Err("--pause-after requires --track".into());
+    if options.track.is_none() && (options.pause_after.is_some() || options.seek.is_some()) {
+        return Err("--pause-after and --seek-after require --track".into());
     }
     Ok(options)
 }
@@ -195,9 +205,33 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
     let start = Instant::now();
     let stop = options.seconds.map(|duration| start + duration);
     let mut pause = options.pause_after.map(|duration| start + duration);
+    let mut seek = options
+        .seek
+        .map(|(delay, position)| (start + delay, position));
+    let mut reported_seek = None;
     let mut status = interval(Duration::from_secs(1));
     status.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
+        // This playhead demo has no audio pipeline to buffer.
+        if let Some(request) = client.active_group_seek()
+            && reported_seek != Some(request)
+            && client
+                .report_group_seek_readiness(
+                    request,
+                    SetReady {
+                        ready: true,
+                        buffered_until: None,
+                    },
+                )
+                .await?
+        {
+            reported_seek = Some(request);
+            writeln!(
+                io::stdout().lock(),
+                "seek_ready_target_ms={}",
+                request.target.0
+            )?;
+        }
         tokio::select! {
             result = client.drive() => result?,
             _ = status.tick() => print_position(&mut client)?,
@@ -207,6 +241,14 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
                     action: PlayAction::Pause,
                     at_host_time: None,
                 })).await?;
+            }
+            _ = wait_until(seek.map(|(deadline, _)| deadline)) => {
+                if let Some((_, pos_ms)) = seek.take() {
+                    client.send(ClientMessage::Intent(Intent {
+                        action: PlayAction::Seek { pos_ms },
+                        at_host_time: None,
+                    })).await?;
+                }
             }
             _ = wait_until(stop) => break,
             signal = tokio::signal::ctrl_c() => {

@@ -43,9 +43,10 @@ pause updates, then checks that each transition is within 1 ms of its target
 and that the two clients transition within 1 ms of each other in simulated time.
 The core drift controller also passes a simulated playback correction test.
 The single-room actor and client session also exchange encoded envelopes over
-native QUIC. Loopback integration tests exercise late join, clock probes and
-scheduled play and pause. In-memory tests cover full replacement after a missed
-or malformed state update.
+native QUIC. Loopback integration tests exercise late join, clock probes,
+scheduled play and pause, and group seek with a stalled member. A deterministic
+three-client test also checks that ready members share one resume time.
+In-memory tests cover full replacement after a missed or malformed state update.
 The actor shares encoded broadcasts and replaces a full outbox with a fresh
 snapshot. It admits new queue entries only while a full snapshot for the
 configured membership cap still fits the wire limit. If a guest joins with a

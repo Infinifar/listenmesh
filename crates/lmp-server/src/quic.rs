@@ -1,6 +1,7 @@
 //! Native QUIC binding for one control-only room.
 
 use std::collections::HashMap;
+use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use lmp_quic::{has_lmp_alpn, read_frame, write_frame};
 use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, VarInt};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{Id, JoinSet};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::room::{Room, RoomConfig, RoomError, RoomInput};
 
@@ -27,8 +28,8 @@ const PROBE_YIELD_INTERVAL: u8 = 32;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum QuicServerError {
-    /// Failed to remove a disconnected member from the room.
-    #[error("could not remove disconnected room member: {0}")]
+    /// Failed to process a timer or a disconnected member.
+    #[error("could not advance room state: {0}")]
     Room(#[from] RoomError),
 }
 
@@ -40,7 +41,7 @@ pub enum QuicServerError {
 ///
 /// # Errors
 ///
-/// Returns an error if removing a disconnected member fails.
+/// Returns an error if advancing a room timer or removing a disconnected member fails.
 pub async fn serve(
     endpoint: Endpoint,
     room_id: RoomId,
@@ -65,7 +66,16 @@ pub async fn serve(
     };
     let mut workers = JoinSet::new();
     loop {
+        let seek_wait = driver
+            .room
+            .next_seek_check()
+            .map(|deadline| Duration::from_nanos(deadline.0.saturating_sub(driver.clock.now_ns())));
+        if seek_wait == Some(Duration::ZERO) {
+            driver.tick()?;
+            continue;
+        }
         tokio::select! {
+            () = wait_for_seek(seek_wait) => driver.tick()?,
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
                     break;
@@ -127,6 +137,14 @@ struct Driver {
 }
 
 impl Driver {
+    fn tick(&mut self) -> Result<(), QuicServerError> {
+        self.room.handle(RoomInput::Tick {
+            now: HostTime(self.clock.now_ns()),
+        })?;
+        self.flush();
+        Ok(())
+    }
+
     fn dispatch(&mut self, event: Event) -> Result<(), QuicServerError> {
         match event {
             Event::Join {
@@ -239,6 +257,13 @@ impl Driver {
         } else {
             peer.writer = Some(writer);
         }
+    }
+}
+
+async fn wait_for_seek(delay: Option<Duration>) {
+    match delay {
+        Some(delay) => sleep(delay).await,
+        None => pending().await,
     }
 }
 

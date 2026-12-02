@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::time::Duration;
 
 use lmp_core::clock::MonotonicClock;
 use lmp_core::codec::{CodecError, MAX_MESSAGE_SIZE, encode, encode_shared};
 use lmp_core::message::{
     ClientEnvelope, ClientId, ClientMessage, Content, Envelope, Hello, HostMode, Intent, Member,
     PROTOCOL_VERSION, PlayAction, PlaybackState, Probe, ProbeReply, Profile, QueueChanged,
-    QueueEntry, RESYNC_REQUEST_EXTENSION, Resync, RoomId, ServerMessage, Snapshot, Timeline,
-    Welcome,
+    QueueEntry, RESYNC_REQUEST_EXTENSION, Resync, RoomId, ServerMessage, SetReady, Snapshot,
+    Timeline, Welcome,
 };
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 use lmp_core::timeline::position_at;
@@ -29,6 +30,8 @@ pub struct RoomConfig {
     pub outbox_capacity: usize,
     /// Maximum simultaneous members. Zero rejects all joins.
     pub max_members: usize,
+    /// Maximum time to wait for buffers once a group seek takes effect.
+    pub seek_timeout: Duration,
 }
 
 impl Default for RoomConfig {
@@ -37,6 +40,7 @@ impl Default for RoomConfig {
             inbox_capacity: 1_024,
             outbox_capacity: 16,
             max_members: 200,
+            seek_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -57,6 +61,11 @@ pub enum RoomInput {
     Disconnected {
         /// Member whose connection ended.
         client_id: ClientId,
+    },
+    /// Advance scheduled room transitions even when no messages arrive.
+    Tick {
+        /// Current monotonic room time.
+        now: HostTime,
     },
 }
 
@@ -99,6 +108,15 @@ struct Connection {
     last_probe_at: Option<HostTime>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SeekPhase {
+    Buffering {
+        deadline: HostTime,
+        resume_rate: Rate,
+    },
+    Resuming,
+}
+
 /// Owns one room's version, queue, timeline and member connections.
 ///
 /// The caller drives this actor, polls its outboxes, and supplies nondecreasing
@@ -117,6 +135,7 @@ pub struct Room {
     queue_frame_budget: Option<usize>,
     active: Timeline,
     pending: Option<Timeline>,
+    seek: Option<SeekPhase>,
 }
 
 impl Room {
@@ -145,6 +164,7 @@ impl Room {
                 rev: Rev(0),
             },
             pending: None,
+            seek: None,
         };
         (sender, room)
     }
@@ -174,6 +194,7 @@ impl Room {
                 now,
             } => self.message(from, envelope, now),
             RoomInput::Disconnected { client_id } => self.remove(client_id),
+            RoomInput::Tick { now } => self.advance_time(now),
         }
     }
 
@@ -193,16 +214,16 @@ impl Room {
     /// If a scheduled update is pending, the snapshot carries its timeline.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        let timeline = self.pending.unwrap_or(self.active);
+        let timeline = self.latest_timeline();
         Snapshot {
             room: self.id.clone(),
             profile: Profile::ControlOnly,
             host_mode: HostMode::SingleHost,
             host: self.host,
-            state: if timeline.rate.is_stopped() {
-                PlaybackState::Paused
-            } else {
-                PlaybackState::Playing
+            state: match self.seek {
+                Some(SeekPhase::Buffering { .. }) => PlaybackState::Suspending,
+                _ if timeline.rate.is_stopped() => PlaybackState::Paused,
+                _ => PlaybackState::Playing,
             },
             timeline,
             queue: self.queue.clone(),
@@ -215,6 +236,55 @@ impl Room {
         }
     }
 
+    fn latest_timeline(&self) -> Timeline {
+        self.pending.unwrap_or(self.active)
+    }
+
+    pub(crate) fn next_seek_check(&self) -> Option<HostTime> {
+        let Some(SeekPhase::Buffering { deadline, .. }) = self.seek else {
+            return None;
+        };
+        if self
+            .members
+            .values()
+            .all(|connection| connection.member.ready)
+        {
+            Some(self.latest_timeline().base_host_time)
+        } else {
+            Some(deadline)
+        }
+    }
+
+    fn advance_time(&mut self, now: HostTime) -> Result<(), RoomError> {
+        if let Some(timeline) = self
+            .pending
+            .take_if(|timeline| timeline.base_host_time <= now)
+        {
+            self.active = timeline;
+            if matches!(self.seek, Some(SeekPhase::Resuming)) {
+                self.seek = None;
+            }
+        }
+        let Some(SeekPhase::Buffering { resume_rate, .. }) = self.seek else {
+            return Ok(());
+        };
+        if self.next_seek_check().is_none_or(|deadline| deadline > now) {
+            return Ok(());
+        }
+
+        let rev = self.next_rev()?;
+        let resume = Timeline {
+            base_host_time: HostTime(now.0.saturating_add(BEST_EFFORT_LEAD_NS)),
+            base_pos_ms: self.active.base_pos_ms,
+            rate: resume_rate,
+            rev,
+        };
+        let frame = self.frame_at(rev, ServerMessage::Timeline(resume))?;
+        self.schedule(resume, now);
+        self.seek = self.pending.map(|_| SeekPhase::Resuming);
+        self.publish(Some(frame))
+    }
+
     fn message(
         &mut self,
         from: ClientId,
@@ -224,13 +294,7 @@ impl Room {
         if envelope.ver != PROTOCOL_VERSION {
             return Err(RoomError::UnsupportedPeer);
         }
-        if self
-            .pending
-            .is_some_and(|timeline| timeline.base_host_time <= now)
-            && let Some(timeline) = self.pending.take()
-        {
-            self.active = timeline;
-        }
+        self.advance_time(now)?;
         if let ClientMessage::Hello(hello) = envelope.body {
             return self.join(from, hello);
         }
@@ -250,9 +314,7 @@ impl Room {
         }
         match envelope.body {
             ClientMessage::Probe(probe) => self.probe(from, probe, envelope.rev, now),
-            ClientMessage::SetReady(ready) => {
-                self.set_ready(from, ready.ready, ready.buffered_until)
-            }
+            ClientMessage::SetReady(ready) => self.set_ready(from, ready, envelope.rev, now),
             ClientMessage::Suggest(suggestion) => self.suggest(from, suggestion.track),
             ClientMessage::Intent(intent) => self.intent(from, intent, now),
             _ => Ok(()),
@@ -323,18 +385,34 @@ impl Room {
     fn set_ready(
         &mut self,
         from: ClientId,
-        ready: bool,
-        buffered_until: Option<PosMs>,
+        mut report: SetReady,
+        observed_rev: Rev,
+        now: HostTime,
     ) -> Result<(), RoomError> {
+        if matches!(self.seek, Some(SeekPhase::Buffering { .. })) {
+            let seek = self.latest_timeline();
+            if observed_rev < seek.rev || observed_rev > self.rev {
+                return Ok(());
+            }
+            if report
+                .buffered_until
+                .is_some_and(|until| until < seek.base_pos_ms)
+            {
+                report.ready = false;
+            }
+        }
         let connection = self.members.get_mut(&from).ok_or(RoomError::NotJoined)?;
-        if connection.member.ready == ready && connection.member.buffered_until == buffered_until {
+        if connection.member.ready == report.ready
+            && connection.member.buffered_until == report.buffered_until
+        {
             return Ok(());
         }
         let rev = increment_rev(self.rev)?;
-        connection.member.ready = ready;
-        connection.member.buffered_until = buffered_until;
+        connection.member.ready = report.ready;
+        connection.member.buffered_until = report.buffered_until;
         self.rev = rev;
-        self.publish(None)
+        self.publish(None)?;
+        self.advance_time(now)
     }
 
     fn suggest(&mut self, from: ClientId, content: Content) -> Result<(), RoomError> {
@@ -376,15 +454,16 @@ impl Room {
         if self.host != Some(from) || self.queue.is_empty() {
             return Ok(());
         }
-        let rate = match intent.action {
-            PlayAction::Play => Rate::NORMAL,
-            PlayAction::Pause => Rate::ZERO,
-            _ => return Ok(()),
-        };
         let effective_at = intent
             .at_host_time
             .filter(|at| *at >= now)
             .unwrap_or(HostTime(now.0.saturating_add(BEST_EFFORT_LEAD_NS)));
+        let rate = match intent.action {
+            PlayAction::Seek { pos_ms } => return self.begin_seek(pos_ms, effective_at, now),
+            PlayAction::Play if self.seek.is_none() => Rate::NORMAL,
+            PlayAction::Pause if self.seek.is_none() => Rate::ZERO,
+            _ => return Ok(()),
+        };
         let rev = self.next_rev()?;
         let timeline = Timeline {
             base_host_time: effective_at,
@@ -395,14 +474,51 @@ impl Room {
             rev,
         };
         let frame = self.frame_at(rev, ServerMessage::Timeline(timeline))?;
-        if effective_at <= now {
+        self.schedule(timeline, now);
+        self.publish(Some(frame))
+    }
+
+    fn begin_seek(
+        &mut self,
+        target: PosMs,
+        effective_at: HostTime,
+        now: HostTime,
+    ) -> Result<(), RoomError> {
+        let resume_rate = match self.seek {
+            Some(SeekPhase::Buffering { resume_rate, .. }) => resume_rate,
+            Some(SeekPhase::Resuming) => self.latest_timeline().rate,
+            None => self.active.rate,
+        };
+        let timeout_ns = u64::try_from(self.config.seek_timeout.as_nanos()).unwrap_or(u64::MAX);
+        let rev = self.next_rev()?;
+        self.schedule(
+            Timeline {
+                base_host_time: effective_at,
+                base_pos_ms: target,
+                rate: Rate::ZERO,
+                rev,
+            },
+            now,
+        );
+        self.seek = Some(SeekPhase::Buffering {
+            deadline: HostTime(effective_at.0.saturating_add(timeout_ns)),
+            resume_rate,
+        });
+        for connection in self.members.values_mut() {
+            connection.member.ready = false;
+            connection.member.buffered_until = None;
+        }
+        self.publish(None)
+    }
+
+    fn schedule(&mut self, timeline: Timeline, now: HostTime) {
+        if timeline.base_host_time <= now {
             self.active = timeline;
             self.pending = None;
         } else {
             self.pending = Some(timeline);
         }
-        self.rev = rev;
-        self.publish(Some(frame))
+        self.rev = timeline.rev;
     }
 
     fn probe(
