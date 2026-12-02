@@ -11,14 +11,16 @@ use lmp_core::message::{
     ClientEnvelope, ClientId, ClientMessage, Content, DRIFT_CANARY_EXTENSION, Envelope,
     HOST_RECLAIM_EXTENSION, Hello, HostChangeReason, HostChanged, HostMode, Intent, Member,
     PROTOCOL_VERSION, PlayAction, PlaybackState, Probe, ProbeReply, Profile, QueueChanged,
-    QueueEntry, RESYNC_REQUEST_EXTENSION, Resync, RoomId, ServerMessage, SetReady, Snapshot,
-    Timeline, Welcome,
+    QueueEntry, RESYNC_REQUEST_EXTENSION, Resync, RoomId, ServerMessage, ServerRestarting,
+    SetReady, Snapshot, Timeline, Welcome,
 };
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 use lmp_core::timeline::position_at;
 use lmp_quic::{MembershipProof, MembershipSecret};
 
 use crate::drift::DriftCanary;
+
+pub(crate) mod checkpoint;
 
 const MAX_QUEUE_ENTRIES: usize = 128;
 const BEST_EFFORT_LEAD_NS: u64 = 50_000_000;
@@ -106,6 +108,9 @@ pub enum RoomError {
     /// The room ID and configured membership budget cannot fit on the wire.
     #[error("room metadata exceeds the snapshot size limit")]
     SnapshotTooLarge,
+    /// The saved room cannot be restored with these settings.
+    #[error("could not restore room checkpoint: {0}")]
+    InvalidCheckpoint(&'static str),
     /// A session counter has reached its largest wire value.
     #[error("room epoch or revision is exhausted")]
     CounterExhausted,
@@ -130,6 +135,26 @@ struct Connection {
 }
 
 impl Connection {
+    fn new(client_id: ClientId, resume_secret: Option<MembershipSecret>) -> Self {
+        Self {
+            member: Member {
+                client_id,
+                ready: false,
+                buffered_until: None,
+            },
+            outbox: VecDeque::new(),
+            online: true,
+            welcome_pending: true,
+            pending_host_change: None,
+            probe_interval_ns: None,
+            last_probe_at: None,
+            drift_canary: false,
+            resume_secret,
+            resumed_in: None,
+            rtt: None,
+        }
+    }
+
     fn replace_outbox(&mut self, snapshot: &Arc<[u8]>, capacity: usize) {
         self.outbox.clear();
         self.outbox.extend(self.pending_host_change.iter().cloned());
@@ -167,7 +192,7 @@ pub(crate) struct Admission {
     pub(crate) initial_secret: MembershipSecret,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 enum SeekPhase {
     Buffering {
         deadline: HostTime,
@@ -191,6 +216,7 @@ pub struct Room {
     host: Option<HostAuthority>,
     reclaim_grants: BTreeMap<ClientId, ReclaimGrant>,
     members: BTreeMap<ClientId, Connection>,
+    restored_members_until: Option<HostTime>,
     queue: Vec<QueueEntry>,
     queue_rev: Rev,
     readiness_rev: Rev,
@@ -220,6 +246,7 @@ impl Room {
             host: None,
             reclaim_grants: BTreeMap::new(),
             members: BTreeMap::new(),
+            restored_members_until: None,
             queue: Vec::new(),
             queue_rev: Rev(0),
             readiness_rev: Rev(0),
@@ -347,6 +374,7 @@ impl Room {
             .chain(self.next_seek_check())
             .chain(self.drift.next_at())
             .chain(self.host_silence_at())
+            .chain(self.restored_members_until)
             .min()
     }
 
@@ -357,7 +385,7 @@ impl Room {
         if self
             .members
             .values()
-            .filter(|connection| connection.online)
+            .filter(|connection| connection.online || self.restored_members_until.is_some())
             .all(|connection| connection.member.ready)
         {
             Some(self.latest_timeline().base_host_time)
@@ -368,6 +396,24 @@ impl Room {
 
     fn advance_time(&mut self, now: HostTime) -> Result<(), RoomError> {
         self.now = self.now.max(now);
+        if self
+            .restored_members_until
+            .is_some_and(|until| until <= now)
+        {
+            self.restored_members_until = None;
+            let host = self.host.map(|host| host.client_id);
+            if self
+                .members
+                .values()
+                .any(|member| !member.online && Some(member.member.client_id) != host)
+            {
+                let rev = self.next_rev()?;
+                self.members
+                    .retain(|&id, member| member.online || Some(id) == host);
+                self.rev = rev;
+                self.publish(None)?;
+            }
+        }
         self.advance_playback(now)?;
         if let Some(host) = self.host.filter(|host| host.silent_at <= now) {
             self.failover(host.client_id, HostChangeReason::HostSilent, now)?;
@@ -554,22 +600,13 @@ impl Room {
         self.members.insert(
             from,
             Connection {
-                member: Member {
-                    client_id: from,
-                    ready: false,
-                    buffered_until: None,
-                },
-                outbox: VecDeque::new(),
-                online: true,
-                welcome_pending: true,
-                pending_host_change: None,
                 probe_interval_ns,
-                last_probe_at: None,
                 drift_canary,
-                resume_secret: resume_secret
-                    .or_else(|| admission.map(|admission| admission.initial_secret)),
                 resumed_in: resume_secret.map(|_| self.epoch),
-                rtt: None,
+                ..Connection::new(
+                    from,
+                    resume_secret.or_else(|| admission.map(|admission| admission.initial_secret)),
+                )
             },
         );
         self.rev = rev;
@@ -1021,7 +1058,7 @@ impl Room {
         encode_shared(&Envelope::new(self.epoch, rev, message))
     }
 
-    fn snapshot_frame(&self, welcome: bool) -> Result<Arc<[u8]>, CodecError> {
+    pub(crate) fn snapshot_frame(&self, welcome: bool) -> Result<Arc<[u8]>, CodecError> {
         let snapshot = self.snapshot();
         let message = if welcome {
             ServerMessage::Welcome(Welcome {
@@ -1032,6 +1069,19 @@ impl Room {
             ServerMessage::Resync(Resync { snapshot })
         };
         self.frame_at(self.rev, message)
+    }
+
+    pub(crate) fn needs_welcome(&self, client: ClientId) -> bool {
+        self.members
+            .get(&client)
+            .is_some_and(|member| member.welcome_pending)
+    }
+
+    pub(crate) fn restart_notice(&self, retry_after_ms: u32) -> Result<Arc<[u8]>, RoomError> {
+        Ok(self.frame_at(
+            self.rev,
+            ServerMessage::ServerRestarting(ServerRestarting { retry_after_ms }),
+        )?)
     }
 
     fn send_snapshot_to(&mut self, client_id: ClientId) -> Result<(), RoomError> {
@@ -1220,6 +1270,141 @@ mod tests {
             room.rev,
             room.now,
         )
+    }
+
+    #[test]
+    fn a_checkpoint_preserves_both_anchors_and_expires_unrestored_members()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::room::checkpoint::BootTime;
+        use crate::storage::RoomStore;
+
+        let id = RoomId("checkpoint".into());
+        let (_, mut room) = Room::new(id.clone(), RoomConfig::default());
+        let guest = ClientId([2; 16]);
+        admit(&mut room, HOST, None, HostTime(0))?;
+        admit(&mut room, guest, None, HostTime(0))?;
+        room.suggest(
+            HOST,
+            Content {
+                provider: "local".into(),
+                id: "checkpoint-track".into(),
+                duration_hint: None,
+                fingerprint: None,
+            },
+        )?;
+        room.intent(
+            HOST,
+            Intent {
+                action: PlayAction::Play,
+                at_host_time: Some(HostTime(NANOS_PER_SECOND)),
+            },
+            HostTime(0),
+        )?;
+        let saved_at = HostTime(2 * NANOS_PER_SECOND);
+        room.advance_time(saved_at)?;
+        room.intent(
+            HOST,
+            Intent {
+                action: PlayAction::Pause,
+                at_host_time: Some(HostTime(10 * NANOS_PER_SECOND)),
+            },
+            saved_at,
+        )?;
+        let boot = BootTime {
+            id: "test-boot".into(),
+            namespace: Some("original-timens".into()),
+            nanos: 100 * NANOS_PER_SECOND,
+        };
+        let storage = tempfile::tempdir()?;
+        let store = RoomStore::open(storage.path())?;
+        let advanced = BootTime {
+            id: boot.id.clone(),
+            namespace: boot.namespace.clone(),
+            nanos: boot.nanos + NANOS_PER_SECOND,
+        };
+        let rebooted = BootTime {
+            id: "other-boot".into(),
+            namespace: boot.namespace.clone(),
+            nanos: advanced.nanos,
+        };
+        let migrated = BootTime {
+            id: boot.id.clone(),
+            namespace: Some("other-timens".into()),
+            nanos: advanced.nanos,
+        };
+        store.save_checkpoint(&room.checkpoint(saved_at, Some(boot)))?;
+        drop(store);
+
+        let store = RoomStore::open(storage.path())?;
+        let saved = store.load_checkpoint()?.ok_or("no saved checkpoint")?;
+        assert_eq!(saved.elapsed_to(Some(&rebooted)), None);
+        assert_eq!(saved.elapsed_to(Some(&migrated)), None);
+        assert_eq!(saved.room_time_after(0)?, saved_at);
+        let elapsed = saved
+            .elapsed_to(Some(&advanced))
+            .ok_or("missing same-boot elapsed time")?;
+        let now = saved.room_time_after(elapsed)?;
+        assert_eq!(now, HostTime(3 * NANOS_PER_SECOND));
+        let (_, mut restored) = Room::new(id, RoomConfig::default());
+        restored.restore_checkpoint(saved, now, true)?;
+        assert_eq!(restored.active, room.active);
+        assert_eq!(restored.pending, room.pending);
+        assert_eq!(restored.queue, room.queue);
+        assert_eq!(restored.epoch, Epoch(room.epoch.0 + 1));
+        assert_eq!(restored.rev, Rev(room.rev.0 + 1));
+        assert_eq!(restored.snapshot().host, Some(HOST));
+        assert!(!restored.members[&HOST].online);
+        admit(&mut restored, HOST, Some(HOST_SECRET), HostTime(now.0 + 1))?;
+        restored.advance_time(HostTime(now.0 + HOST_SILENCE_NS))?;
+        assert_eq!(restored.snapshot().host, Some(HOST));
+        assert!(!restored.members.contains_key(&guest));
+        assert_eq!(Some(restored.active), room.pending);
+        Ok(())
+    }
+
+    #[test]
+    fn an_existing_queue_keeps_its_storage_budget_when_epoch_encoding_grows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = RoomId("full-queue".into());
+        let config = RoomConfig {
+            max_members: 1,
+            ..RoomConfig::default()
+        };
+        let (_, mut room) = Room::new(id.clone(), config);
+        admit(&mut room, HOST, None, HostTime(0))?;
+        let budget = room.queue_frame_budget.ok_or("missing queue budget")?;
+        let mut track = Content {
+            provider: "local".into(),
+            id: "a".repeat(budget / 2),
+            duration_hint: None,
+            fingerprint: None,
+        };
+        let rev = room.next_rev()?;
+        let sample = Envelope::new(
+            Epoch(0),
+            rev,
+            ServerMessage::QueueChanged(QueueChanged {
+                tracks: vec![QueueEntry {
+                    entry_id: rev.0,
+                    content: track.clone(),
+                    added_by: Some(HOST),
+                }],
+                rev,
+            }),
+        );
+        let overhead = encode(&sample)?.len() - track.id.len();
+        track.id = "a".repeat(budget - overhead);
+        room.suggest(HOST, track)?;
+        assert_eq!(room.queue.len(), 1);
+
+        // The track was admitted with a one-byte epoch, before later transfers.
+        room.epoch = Epoch(128);
+        let saved = room.checkpoint(HostTime(0), None);
+        let (_, mut restored) = Room::new(id, config);
+        restored.restore_checkpoint(saved, HostTime(0), false)?;
+        assert_eq!(restored.queue, room.queue);
+        assert_eq!(restored.epoch, Epoch(129));
+        Ok(())
     }
 
     #[test]

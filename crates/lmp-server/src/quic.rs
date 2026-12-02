@@ -1,8 +1,10 @@
 //! Native QUIC binding for one control-only room.
 
 use std::collections::HashMap;
-use std::future::pending;
+use std::future::{Future, pending};
+use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lmp_core::clock::MonotonicClock;
@@ -10,19 +12,23 @@ use lmp_core::codec::decode;
 use lmp_core::message::{ClientEnvelope, ClientId, ClientMessage, ProbeTransport, RoomId};
 use lmp_core::time::HostTime;
 use lmp_quic::{
-    MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESUME_EXPIRED_CLOSE_CODE,
-    SUPERSEDED_CLOSE_CODE, has_lmp_alpn, read_frame, write_frame,
+    DEFAULT_RESTART_RETRY_MS, MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret,
+    RESTART_CLOSE_CODE, RESUME_EXPIRED_CLOSE_CODE, SUPERSEDED_CLOSE_CODE, has_lmp_alpn, read_frame,
+    write_frame,
 };
 use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, VarInt};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{Id, JoinSet};
 use tokio::time::{sleep, timeout};
 
+use crate::room::checkpoint::BootTime;
 use crate::room::{Admission, Room, RoomConfig, RoomError, RoomInput};
+use crate::storage::{RoomStore, StorageError};
 
 const MAX_PENDING_HANDSHAKES: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const RESTART_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 // A v0 Probe and its envelope take under 64 bytes even at each field's maximum.
 const MAX_PROBE_DATAGRAM: usize = 64;
 const PROBE_YIELD_INTERVAL: u8 = 32;
@@ -34,6 +40,15 @@ pub enum QuicServerError {
     /// Failed to process a timer or a disconnected member.
     #[error("could not advance room state: {0}")]
     Room(#[from] RoomError),
+    /// The room's durable state could not be recovered or committed.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// A state file worker exited before completing.
+    #[error("restart state worker failed: {0}")]
+    StorageTask(#[from] tokio::task::JoinError),
+    /// The requested shutdown signal could not be read.
+    #[error("could not read the shutdown signal: {0}")]
+    Shutdown(#[source] io::Error),
 }
 
 /// Serves one room on an already configured LMP QUIC endpoint.
@@ -50,25 +65,78 @@ pub async fn serve(
     room_id: RoomId,
     config: RoomConfig,
 ) -> Result<(), QuicServerError> {
-    let clock = MonotonicClock::new();
+    let (_, room) = Room::new(room_id, actor_config(config));
+    serve_room(
+        endpoint,
+        room,
+        MonotonicClock::new(),
+        config,
+        None,
+        pending(),
+    )
+    .await
+}
+
+/// Serves a single room, restoring it from its last checkpoint if present.
+/// When shutdown resolves, the server commits room state, sends its final
+/// snapshot and a restart notice, and closes QUIC connections with code 1012.
+/// The caller supplies an endpoint using its stable TLS identity.
+/// # Errors
+/// Returns an error if state cannot be restored or saved, the room cannot be
+/// advanced, or the shutdown signal fails.
+pub async fn serve_persistent(
+    endpoint: Endpoint,
+    room_id: RoomId,
+    config: RoomConfig,
+    store: RoomStore,
+    shutdown: impl Future<Output = io::Result<()>>,
+) -> Result<(), QuicServerError> {
+    let (store, room, clock) = tokio::task::spawn_blocking(move || {
+        let (_, mut room) = Room::new(room_id, actor_config(config));
+        let mut clock = MonotonicClock::new();
+        if let Some(checkpoint) = store.load_checkpoint()? {
+            let boot = BootTime::sample();
+            let elapsed = checkpoint.elapsed_to(boot.as_ref());
+            let room_time = checkpoint.room_time_after(elapsed.unwrap_or_default())?;
+            clock = MonotonicClock::starting_at(room_time.0);
+            room.restore_checkpoint(checkpoint, room_time, elapsed.is_some())?;
+            // Commit the new epoch before it can be observed by any client.
+            store.save_checkpoint(&room.checkpoint(room_time, boot))?;
+        }
+        Ok::<_, QuicServerError>((store, room, clock))
+    })
+    .await??;
+    serve_room(endpoint, room, clock, config, Some(store), shutdown).await
+}
+
+fn actor_config(config: RoomConfig) -> RoomConfig {
+    // The room owner processes a bounded asynchronous inbox directly.
+    RoomConfig {
+        inbox_capacity: 1,
+        ..config
+    }
+}
+
+async fn serve_room(
+    endpoint: Endpoint,
+    room: Room,
+    clock: MonotonicClock,
+    config: RoomConfig,
+    store: Option<RoomStore>,
+    shutdown: impl Future<Output = io::Result<()>>,
+) -> Result<(), QuicServerError> {
     let capacity = config.inbox_capacity.clamp(1, Semaphore::MAX_PERMITS);
     let max_tasks = config.max_members.saturating_add(MAX_PENDING_HANDSHAKES);
     let (sender, mut events) = mpsc::channel(capacity);
-    // The room owner processes this asynchronous inbox directly.
-    let (_, room) = Room::new(
-        room_id,
-        RoomConfig {
-            inbox_capacity: 1,
-            ..config
-        },
-    );
     let mut driver = Driver {
         room,
         clock,
         members: HashMap::new(),
     };
     let mut workers = JoinSet::new();
-    loop {
+    let restarting_peers = Arc::new(AtomicBool::new(false));
+    tokio::pin!(shutdown);
+    let restarting = loop {
         let now = HostTime(driver.clock.now_ns());
         let timer_wait = driver
             .room
@@ -79,15 +147,22 @@ pub async fn serve(
             continue;
         }
         tokio::select! {
+            signal = &mut shutdown => {
+                signal.map_err(QuicServerError::Shutdown)?;
+                restarting_peers.store(true, Ordering::Release);
+                break true;
+            }
             () = wait_for_timer(timer_wait) => {
                 driver.advance(&mut events, None, HostTime(driver.clock.now_ns()))?;
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
-                    break;
+                    break false;
                 };
                 if workers.len() < max_tasks {
-                    workers.spawn(run_connection(incoming, sender.clone(), driver.clock.clone()));
+                    workers.spawn(run_connection(
+                        incoming, sender.clone(), driver.clock.clone(), Arc::clone(&restarting_peers),
+                    ));
                 } else {
                     incoming.refuse();
                 }
@@ -107,10 +182,34 @@ pub async fn serve(
                 driver.disconnect(task, now)?;
             }
         }
+    };
+    if restarting && let Some(store) = store {
+        driver.settle_before_restart(HostTime(driver.clock.now_ns()))?;
+        let boot = BootTime::sample();
+        let now = HostTime(driver.clock.now_ns());
+        let checkpoint = driver.room.checkpoint(now, boot);
+        let store = tokio::task::spawn_blocking(move || {
+            store.save_checkpoint(&checkpoint)?;
+            Ok::<_, StorageError>(store)
+        })
+        .await??;
+
+        driver.announce_restart()?;
+        let _ = timeout(RESTART_DRAIN_TIMEOUT, async {
+            while workers.join_next().await.is_some() {}
+        })
+        .await;
+        endpoint.close(VarInt::from_u32(RESTART_CLOSE_CODE), b"service restart");
+        workers.shutdown().await;
+        endpoint.wait_idle().await;
+        drop(store);
+    } else {
+        workers.shutdown().await;
     }
-    workers.shutdown().await;
     Ok(())
 }
+
+type RestartFrames = Vec<Arc<[u8]>>;
 
 enum Event {
     Join {
@@ -120,6 +219,7 @@ enum Event {
         envelope: ClientEnvelope,
         admission: Option<Admission>,
         accepted: oneshot::Sender<Result<(), RoomError>>,
+        restart: oneshot::Sender<RestartFrames>,
     },
     Control {
         task: Id,
@@ -142,6 +242,7 @@ struct Peer {
     client_id: ClientId,
     connection: Connection,
     writer: Option<oneshot::Sender<Arc<[u8]>>>,
+    restart: Option<oneshot::Sender<RestartFrames>>,
 }
 
 struct Driver {
@@ -151,6 +252,50 @@ struct Driver {
 }
 
 impl Driver {
+    fn settle_before_restart(&mut self, now: HostTime) -> Result<(), QuicServerError> {
+        self.sample_deputies();
+        // Apply observed departures before taking the snapshot. No queued
+        // client intent is processed once the shutdown signal has won.
+        let leaving_host = self.members.iter().find_map(|(&task, peer)| {
+            (self.room.is_host(peer.client_id) && explicitly_left(&peer.connection)).then_some(task)
+        });
+        if let Some(task) = leaving_host {
+            self.disconnect(task, now)?;
+        }
+        let departed: Vec<_> = self
+            .members
+            .iter()
+            .filter_map(|(&task, peer)| peer.connection.close_reason().is_some().then_some(task))
+            .collect();
+        for task in departed {
+            self.disconnect(task, now)?;
+        }
+        self.tick(now)
+    }
+
+    fn announce_restart(&mut self) -> Result<(), RoomError> {
+        let welcome = self.room.snapshot_frame(true)?;
+        let resync = self.room.snapshot_frame(false)?;
+        let notice = self.room.restart_notice(DEFAULT_RESTART_RETRY_MS)?;
+        for peer in self.members.values_mut() {
+            if let Some(destination) = peer.restart.take() {
+                let mut frames = Vec::new();
+                while let Some(frame) = self.room.pop_for(peer.client_id) {
+                    frames.push(frame);
+                }
+                let snapshot = if self.room.needs_welcome(peer.client_id) {
+                    &welcome
+                } else {
+                    &resync
+                };
+                frames.push(Arc::clone(snapshot));
+                frames.push(Arc::clone(&notice));
+                let _ = destination.send(frames);
+            }
+        }
+        Ok(())
+    }
+
     fn advance(
         &mut self,
         events: &mut mpsc::Receiver<Event>,
@@ -232,6 +377,7 @@ impl Driver {
                 envelope,
                 admission,
                 accepted,
+                restart,
             } => {
                 if accepted.is_closed() || connection.close_reason().is_some() {
                     return Ok(());
@@ -261,6 +407,7 @@ impl Driver {
                         client_id,
                         connection,
                         writer: None,
+                        restart: Some(restart),
                     },
                 );
                 if accepted.send(Ok(())).is_err() {
@@ -365,7 +512,12 @@ async fn wait_for_timer(delay: Option<Duration>) {
     }
 }
 
-async fn run_connection(incoming: Incoming, sender: mpsc::Sender<Event>, clock: MonotonicClock) {
+async fn run_connection(
+    incoming: Incoming,
+    sender: mpsc::Sender<Event>,
+    clock: MonotonicClock,
+    restarting: Arc<AtomicBool>,
+) {
     let task = tokio::task::id();
     let Ok(Some(Handshake {
         connection,
@@ -379,6 +531,7 @@ async fn run_connection(incoming: Incoming, sender: mpsc::Sender<Event>, clock: 
         return;
     };
     let (accepted, result) = oneshot::channel();
+    let (restart, draining) = oneshot::channel();
     if sender
         .send(Event::Join {
             task,
@@ -387,6 +540,7 @@ async fn run_connection(incoming: Incoming, sender: mpsc::Sender<Event>, clock: 
             envelope,
             admission,
             accepted,
+            restart,
         })
         .await
         .is_err()
@@ -415,10 +569,12 @@ async fn run_connection(incoming: Incoming, sender: mpsc::Sender<Event>, clock: 
     tokio::select! {
         () = read_control(recv, &clock, &sender, task) => {}
         () = read_probes(&connection, &clock, &sender, task) => {}
-        () = write_control(send, &sender, task) => {}
+        () = write_control(send, &connection, &sender, task, draining) => {}
     }
     // Preserve a peer close reason for the actor's departure classification.
-    if connection.close_reason().is_none() {
+    // During drain the coordinator owns fallback connection closes. A worker
+    // whose ordinary write failed must not hide code 1012 with a local close.
+    if connection.close_reason().is_none() && !restarting.load(Ordering::Acquire) {
         connection.close(VarInt::from_u32(0), b"room connection ended");
     }
 }
@@ -563,17 +719,33 @@ async fn read_probes(
     }
 }
 
-async fn write_control(mut send: SendStream, sender: &mpsc::Sender<Event>, task: Id) {
+async fn write_control(
+    mut send: SendStream,
+    connection: &Connection,
+    sender: &mpsc::Sender<Event>,
+    task: Id,
+    mut draining: oneshot::Receiver<RestartFrames>,
+) {
     loop {
         let (destination, frame) = oneshot::channel();
-        if sender
-            .send(Event::NextFrame { task, destination })
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let Ok(frame) = frame.await else {
+        let next = async {
+            sender
+                .send(Event::NextFrame { task, destination })
+                .await
+                .ok()?;
+            frame.await.ok()
+        };
+        let frame = tokio::select! {
+            biased;
+            // A frame already assigned by the actor precedes the final snapshot.
+            frame = next => frame,
+            Ok(restart) = &mut draining => {
+                finish_control(&mut send, restart).await;
+                connection.close(VarInt::from_u32(RESTART_CLOSE_CODE), b"service restart");
+                return;
+            }
+        };
+        let Some(frame) = frame else {
             return;
         };
         if !matches!(
@@ -582,6 +754,17 @@ async fn write_control(mut send: SendStream, sender: &mpsc::Sender<Event>, task:
         ) {
             return;
         }
+    }
+}
+
+async fn finish_control(send: &mut SendStream, frames: RestartFrames) {
+    for frame in frames {
+        if write_frame(send, &frame).await.is_err() {
+            return;
+        }
+    }
+    if send.finish().is_ok() {
+        let _ = send.stopped().await;
     }
 }
 

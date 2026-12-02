@@ -14,4 +14,8 @@ membership credential within 10 minutes. Each room retains up to its
 configured member limit of reclaim grants and drops the oldest grant on
 overflow. See the [roadmap](../../docs/roadmap.md) for the remaining milestones.
 
+The persistent QUIC entry point uses a single-owner state directory for planned
+restart checkpoints. It flushes state before notifying players and restores
+the room under a new epoch. [ADR-0010](../../docs/adr/0010-planned-restart-checkpoints.md)
+
 Licensed under either of MIT or Apache-2.0 at your option.

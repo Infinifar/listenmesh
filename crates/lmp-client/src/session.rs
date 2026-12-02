@@ -103,6 +103,7 @@ pub struct Session {
     playback: Option<PlaybackTimeline>,
     probes: ProbeScheduler,
     resync: ResyncState,
+    restart_not_before_ns: Option<u64>,
     drift_canaries: bool,
     pending_canary: Option<DriftCanary>,
     last_drift_reply_at: Option<u64>,
@@ -121,6 +122,7 @@ impl Session {
             playback: None,
             probes: ProbeScheduler::new(),
             resync: ResyncState::Current,
+            restart_not_before_ns: None,
             drift_canaries: false,
             pending_canary: None,
             last_drift_reply_at: None,
@@ -165,6 +167,7 @@ impl Session {
         self.playback = None;
         self.probes.reset();
         self.resync = ResyncState::Current;
+        self.restart_not_before_ns = None;
         self.pending_canary = None;
         self.last_drift_reply_at = None;
     }
@@ -193,6 +196,17 @@ impl Session {
     pub fn version(&self) -> Option<(Epoch, Rev)> {
         self.snapshot.as_ref()?;
         self.last_applied
+    }
+
+    /// Earliest reconnect time on the client clock after a restart notice.
+    #[must_use]
+    pub const fn restart_not_before_ns(&self) -> Option<u64> {
+        self.restart_not_before_ns
+    }
+
+    fn postpone_reconnect(&mut self, retry_after_ms: u32, now_ns: u64) {
+        let retry_at = now_ns.saturating_add(u64::from(retry_after_ms) * 1_000_000);
+        self.restart_not_before_ns = self.restart_not_before_ns.max(Some(retry_at));
     }
 
     /// Receives one complete server envelope.
@@ -320,7 +334,12 @@ impl Session {
                 }
                 Ok(())
             }
-            ServerMessage::ServerRestarting(_) => Ok(()),
+            ServerMessage::ServerRestarting(notice) => {
+                if self.snapshot.is_some() && epoch == self.highest_epoch {
+                    self.postpone_reconnect(notice.retry_after_ms, local_now_ns);
+                }
+                Ok(())
+            }
         }
     }
 

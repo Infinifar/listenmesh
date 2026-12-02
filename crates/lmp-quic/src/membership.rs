@@ -29,6 +29,12 @@ impl MembershipSecret {
         Self(bytes)
     }
 
+    /// Exposes the secret for writing to a private membership checkpoint.
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; SECRET_BYTES] {
+        self.0
+    }
+
     /// Derives the initial key for this client from a completed QUIC handshake.
     #[must_use]
     pub fn from_connection(connection: &Connection, client_id: ClientId) -> Option<Self> {

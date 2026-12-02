@@ -12,8 +12,9 @@ use lmp_core::message::{
 };
 use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_quic::{
-    FrameError, MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESUME_EXPIRED_CLOSE_CODE,
-    SUPERSEDED_CLOSE_CODE, has_lmp_alpn, read_frame, write_frame,
+    DEFAULT_RESTART_RETRY_MS, FrameError, MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret,
+    RESTART_CLOSE_CODE, RESUME_EXPIRED_CLOSE_CODE, SUPERSEDED_CLOSE_CODE, has_lmp_alpn, read_frame,
+    write_frame,
 };
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
@@ -43,6 +44,9 @@ pub enum QuicClientError {
     /// The room stopped responding before the transport closed.
     #[error("the room did not respond for five seconds")]
     ConnectionSilent,
+    /// The room is draining for a planned restart.
+    #[error("the room server is restarting")]
+    ServerRestarting,
     /// The peer did not negotiate the LMP application protocol.
     #[error("the peer did not negotiate LMP over QUIC")]
     ApplicationProtocolUnavailable,
@@ -97,6 +101,8 @@ pub struct QuicSession {
     membership_secret: MembershipSecret,
     join_token: Option<MembershipSecret>,
     held_playback: Option<(u64, PlaybackSchedule)>,
+    restart_jitter_ns: u64,
+    restart_fallback_ns: Option<u64>,
     last_server_activity_ns: u64,
     inbound: Receiver<Result<Vec<u8>, QuicClientError>>,
     outbound: Sender<Vec<u8>>,
@@ -230,6 +236,9 @@ impl QuicSession {
             membership_secret,
             join_token: proof.join,
             held_playback: None,
+            restart_jitter_ns: u64::from(1 + getrandom::u32().unwrap_or_default() % 250)
+                * 1_000_000,
+            restart_fallback_ns: None,
             last_server_activity_ns: received_at,
             inbound,
             outbound,
@@ -251,6 +260,14 @@ impl QuicSession {
         remote: SocketAddr,
         server_name: &str,
     ) -> Result<(), QuicClientError> {
+        loop {
+            self.prepare_reconnect().await;
+            let delay = self.restart_delay();
+            if delay.is_zero() {
+                break;
+            }
+            sleep(delay).await;
+        }
         let join = |resume| {
             Self::join(
                 endpoint,
@@ -283,6 +300,67 @@ impl QuicSession {
         }
         *self = next;
         Ok(())
+    }
+
+    /// Applies final control frames from the previous connection before retrying.
+    /// Call this before updating a renderer that remains active while offline.
+    pub async fn prepare_reconnect(&mut self) {
+        if self.session.restart_not_before_ns().is_some() {
+            return;
+        }
+        for _ in 0..CONTROL_QUEUE_CAPACITY {
+            let Ok(frame) = self.inbound.try_recv() else {
+                break;
+            };
+            if let Ok(frame) = frame {
+                let _ = Self::apply_control(&mut self.session, &self.clock, &frame);
+            }
+        }
+        if self.session.restart_not_before_ns().is_some()
+            || self.restart_fallback_ns.is_some()
+            || !closed_with(&self.connection, RESTART_CLOSE_CODE)
+        {
+            return;
+        }
+        // Connection close and the final reliable frame can wake different
+        // tasks. Give the control reader a chance to deliver the hint.
+        let _ = timeout(Duration::from_millis(100), async {
+            while let Some(frame) = self.inbound.recv().await {
+                if let Ok(frame) = frame {
+                    let _ = Self::apply_control(&mut self.session, &self.clock, &frame);
+                    if self.session.restart_not_before_ns().is_some() {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        if self.session.restart_not_before_ns().is_none() {
+            self.restart_fallback_ns = Some(
+                self.clock
+                    .now_ns()
+                    .saturating_add(u64::from(DEFAULT_RESTART_RETRY_MS) * 1_000_000),
+            );
+        }
+    }
+
+    fn restart_not_before_ns(&self) -> Option<u64> {
+        self.session
+            .restart_not_before_ns()
+            .max(self.restart_fallback_ns)
+    }
+
+    /// Remaining time before a reconnect may start, including restart jitter.
+    #[must_use]
+    pub fn restart_delay(&self) -> Duration {
+        self.restart_not_before_ns()
+            .map_or(Duration::ZERO, |deadline| {
+                Duration::from_nanos(
+                    deadline
+                        .saturating_add(self.restart_jitter_ns)
+                        .saturating_sub(self.clock.now_ns()),
+                )
+            })
     }
 
     /// Reports an intentional replacement by a newer authenticated connection.
@@ -468,8 +546,23 @@ impl QuicSession {
     /// the framing still permits reading subsequent envelopes.
     /// # Errors
     /// Returns an error if the connection or control stream fails, if the peer
-    /// sends a probe reply on the control stream, or if a probe cannot be sent.
+    /// sends a probe reply on the control stream, if a probe cannot be sent,
+    /// or if the room announces a restart.
     pub async fn drive(&mut self) -> Result<(), QuicClientError> {
+        let result = self.drive_once().await;
+        if result.is_err() && self.restart_not_before_ns().is_none() {
+            self.prepare_reconnect().await;
+            if self.restart_not_before_ns().is_some() {
+                return Err(QuicClientError::ServerRestarting);
+            }
+        }
+        result
+    }
+
+    async fn drive_once(&mut self) -> Result<(), QuicClientError> {
+        if self.restart_not_before_ns().is_some() {
+            return Err(QuicClientError::ServerRestarting);
+        }
         let silent_at = self
             .last_server_activity_ns
             .saturating_add(SERVER_SILENCE_NS);
@@ -494,15 +587,11 @@ impl QuicSession {
         let deadline_elapsed = tokio::select! {
             control = self.inbound.recv() => {
                 let bytes = control.ok_or(QuicClientError::ControlClosed)??;
-                if let Ok(envelope) = self.session.decode_control(&bytes) {
-                    if matches!(&envelope.body, ServerMessage::ProbeReply(_)) {
-                        return Err(QuicClientError::ProbeOnControlStream);
-                    }
-                    // The session records a resync request on validation failure.
-                    let received_at = self.clock.now_ns();
-                    if self.session.apply_envelope(envelope, received_at).is_ok() {
-                        self.last_server_activity_ns = received_at;
-                    }
+                if let Some(received_at) = Self::apply_control(&mut self.session, &self.clock, &bytes)? {
+                    self.last_server_activity_ns = received_at;
+                }
+                if self.session.restart_not_before_ns().is_some() {
+                    return Err(QuicClientError::ServerRestarting);
                 }
                 false
             },
@@ -537,6 +626,23 @@ impl QuicSession {
         }
         self.release_held_schedule();
         self.queue_resync()
+    }
+
+    fn apply_control(
+        session: &mut Session,
+        clock: &MonotonicClock,
+        bytes: &[u8],
+    ) -> Result<Option<u64>, QuicClientError> {
+        if let Ok(envelope) = session.decode_control(bytes) {
+            if matches!(&envelope.body, ServerMessage::ProbeReply(_)) {
+                return Err(QuicClientError::ProbeOnControlStream);
+            }
+            let received_at = clock.now_ns();
+            if session.apply_envelope(envelope, received_at).is_ok() {
+                return Ok(Some(received_at));
+            }
+        }
+        Ok(None)
     }
 
     fn send_due_probe(&mut self) -> Result<bool, QuicClientError> {

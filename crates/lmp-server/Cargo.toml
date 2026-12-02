@@ -14,13 +14,20 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+fs4.workspace = true
 getrandom.workspace = true
 lmp-core.workspace = true
 lmp-quic.workspace = true
 metrics.workspace = true
+postcard.workspace = true
 quinn.workspace = true
+serde.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true

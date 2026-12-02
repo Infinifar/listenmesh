@@ -606,6 +606,8 @@ binding.
    re-run the cold-start probe burst.
 
 Implementation: [#9](https://github.com/Infinifar/listenmesh/issues/9).
+The reference QUIC server maps 1012 to an application close code. See
+[ADR-0010](adr/0010-planned-restart-checkpoints.md) for local checkpoints.
 
 ---
 

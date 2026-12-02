@@ -6,8 +6,8 @@ use lmp_client::session::{Session, SessionError};
 use lmp_core::codec::encode;
 use lmp_core::message::{
     ClientId, ClientMessage, Content, Envelope, HostChangeReason, HostChanged, HostMode, Member,
-    PlaybackState, ProbeReply, Profile, QueueEntry, Resync, RoomId, ServerMessage, Snapshot,
-    Timeline, Welcome,
+    PlaybackState, ProbeReply, Profile, QueueEntry, Resync, RoomId, ServerMessage,
+    ServerRestarting, Snapshot, Timeline, Welcome,
 };
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 
@@ -93,6 +93,28 @@ fn future_welcome_waits_for_the_room_anchor() -> TestResult {
     assert_eq!(session.position(3_999 * MS), None);
     assert_eq!(session.position(4_000 * MS), Some(PosMs(200)));
     assert_eq!(session.position(4_100 * MS), Some(PosMs(300)));
+    Ok(())
+}
+
+#[test]
+fn restart_hint_keeps_playback_and_ignores_the_previous_epoch() -> TestResult {
+    let state = snapshot();
+    let mut session = Session::new(state.room.clone(), CLIENT);
+    welcome(&mut session, EPOCH, Rev(4), state, 3_450)?;
+    clock_reply(&mut session, EPOCH)?;
+    let notice = ServerMessage::ServerRestarting(ServerRestarting {
+        retry_after_ms: 1_500,
+    });
+    session.receive(
+        &encode(&Envelope::new(Epoch(EPOCH.0 - 1), Rev(4), notice.clone()))?,
+        3_600 * MS,
+    )?;
+    assert_eq!(session.restart_not_before_ns(), None);
+    session.receive(&encode(&Envelope::new(EPOCH, Rev(4), notice))?, 3_700 * MS)?;
+
+    assert_eq!(session.restart_not_before_ns(), Some(5_200 * MS));
+    assert_eq!(session.version(), Some((EPOCH, Rev(4))));
+    assert_eq!(session.position(6_000 * MS), Some(PosMs(3_200)));
     Ok(())
 }
 

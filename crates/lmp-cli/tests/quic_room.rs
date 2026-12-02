@@ -1,10 +1,11 @@
 //! Exercise room and clock state with two clients over real QUIC sockets.
 
 use std::error::Error;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use lmp_client::quic::QuicSession;
+use lmp_client::quic::{QuicClientError, QuicSession};
 use lmp_client::session::Session;
 use lmp_core::codec::{decode, encode};
 use lmp_core::message::{
@@ -12,10 +13,14 @@ use lmp_core::message::{
     RoomId, ServerEnvelope, ServerMessage, SetReady, Suggest,
 };
 use lmp_core::time::PosMs;
-use lmp_quic::{MembershipSecret, client_endpoint, read_frame, server_endpoint, write_frame};
-use lmp_server::quic::serve;
+use lmp_quic::{
+    MembershipSecret, RESTART_CLOSE_CODE, client_endpoint, read_frame, server_endpoint, write_frame,
+};
+use lmp_server::quic::{serve, serve_persistent};
 use lmp_server::room::RoomConfig;
+use lmp_server::storage::RoomStore;
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
+use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -313,6 +318,136 @@ fn intent(action: PlayAction) -> ClientMessage {
         action,
         at_host_time: None,
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planned_restart_delivers_the_notice_and_restores_authority_and_playback() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let room = RoomId("restart".into());
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let start = |bind| -> TestResult<_> {
+        let store = RoomStore::open(dir.path())?;
+        let server = server_endpoint(
+            bind,
+            tls.cert.der().clone(),
+            PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+        )?;
+        let target = server.local_addr()?;
+        let (shutdown, signal) = oneshot::channel();
+        let task = tokio::spawn(serve_persistent(
+            server,
+            room.clone(),
+            RoomConfig::default(),
+            store,
+            async { signal.await.map_err(io::Error::other) },
+        ));
+        Ok((target, shutdown, task))
+    };
+    let (target, shutdown, server_task) = start(loopback())?;
+    let endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let host_id = ClientId([31; 16]);
+    let guest_id = ClientId([32; 16]);
+    let mut host = QuicSession::connect(&endpoint, target, NAME, room.clone(), host_id).await?;
+    let mut guest = QuicSession::connect(&endpoint, target, NAME, room.clone(), guest_id).await?;
+    let observer = Session::new(room.clone(), ClientId([33; 16]));
+    let (observer_connection, _send, mut observer_recv) =
+        open_control(&endpoint, target, observer.hello(), None).await?;
+    receive_control(&mut observer_recv).await?;
+    host.send(ClientMessage::Suggest(Suggest {
+        track: Content {
+            provider: "local".into(),
+            id: "restart-track".into(),
+            duration_hint: None,
+            fingerprint: None,
+        },
+        client_seq: 1,
+    }))
+    .await?;
+    host.send(intent(PlayAction::Play)).await?;
+    wait_for(&mut guest, |guest| {
+        guest.playback_state() == Some(PlaybackState::Playing) && guest.position().is_some()
+    })
+    .await?;
+    let before = guest.version().ok_or("missing pre-restart version")?;
+    let timeline = guest
+        .snapshot()
+        .ok_or("missing pre-restart snapshot")?
+        .timeline;
+    let position = guest.position().ok_or("missing pre-restart position")?.0;
+
+    shutdown
+        .send(())
+        .map_err(|_| "room ended before shutdown")?;
+    let hint = timeout(BUDGET, async {
+        loop {
+            if let ServerMessage::ServerRestarting(notice) =
+                receive_control(&mut observer_recv).await?.body
+            {
+                break Ok::<_, Box<dyn Error>>(notice);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(hint.retry_after_ms, 1_000);
+    assert!(matches!(
+        timeout(BUDGET, observer_connection.closed()).await?,
+        quinn::ConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == u64::from(RESTART_CLOSE_CODE)
+    ));
+    timeout(BUDGET, server_task).await???;
+
+    // The QUIC transport can already be closed when the renderer next polls.
+    let reply = timeout(BUDGET, async {
+        loop {
+            if let Err(error) = guest.drive().await {
+                break error;
+            }
+        }
+    })
+    .await?;
+    assert!(
+        matches!(reply, QuicClientError::ServerRestarting),
+        "unexpected restart signal: {reply:?}"
+    );
+    assert!(guest.restart_delay() > Duration::from_millis(800));
+
+    let (_, shutdown, server_task) = start(target)?;
+    let impostor = QuicSession::connect(&endpoint, target, NAME, room, host_id).await;
+    assert!(
+        impostor.is_err(),
+        "old host identity was admitted without a resume credential"
+    );
+    let reconnect_delay = guest.restart_delay();
+    let reconnect_at = tokio::time::Instant::now();
+    guest.reconnect(&endpoint, target, NAME).await?;
+    assert!(reconnect_at.elapsed() >= reconnect_delay.saturating_sub(Duration::from_millis(5)));
+    let after = guest.version().ok_or("missing restored version")?;
+    assert_eq!(after.0.0, before.0.0 + 1);
+    assert!(after.1 > before.1);
+    assert_eq!(
+        guest.snapshot().map(|snapshot| snapshot.timeline),
+        Some(timeline)
+    );
+    assert_eq!(
+        guest.snapshot().and_then(|snapshot| snapshot.host),
+        Some(host_id)
+    );
+    assert!(
+        guest
+            .position()
+            .is_some_and(|current| current.0 >= position + 800)
+    );
+    host.reconnect(&endpoint, target, NAME).await?;
+    host.send(intent(PlayAction::Pause)).await?;
+    wait_for(&mut guest, |guest| {
+        guest.playback_state() == Some(PlaybackState::Paused)
+    })
+    .await?;
+
+    shutdown
+        .send(())
+        .map_err(|_| "restored room ended before shutdown")?;
+    timeout(BUDGET, server_task).await???;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

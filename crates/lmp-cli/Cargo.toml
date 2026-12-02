@@ -31,6 +31,9 @@ symphonia.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "signal"] }
 triple_buffer.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
 

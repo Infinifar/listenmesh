@@ -42,6 +42,11 @@ rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
 getrandom = { version = "0.4.3", features = ["std"] }
 subtle = "2.6"
 
+# Planned-restart checkpoints (ADR-0010).
+fs4 = "1.1"
+rustix = "1.1"
+tempfile = "3.27"
+
 # Local WAV playback (ADR-0008).
 audioadapter-buffers = "5.2"
 cpal = { version = "0.18.2", default-features = false }

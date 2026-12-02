@@ -67,6 +67,22 @@ residual delay on each client. To export drift histograms, add
 `--metrics-addr 127.0.0.1:9000` to `serve`. The [media clock guide](../../docs/media-clock.md#7-desync-canary-and-acceptance)
 describes the metrics and the 30-minute test.
 
+## Restart a room
+
+Use a fixed listening address and a private state directory when starting the
+server. Keep any configured join token and use the same command on restart.
+
+```sh
+./target/debug/lmp serve 0.0.0.0:4433 demo listenmesh.test ./listenmesh.der \
+  --state-dir "$HOME/.local/state/listenmesh/demo"
+```
+
+Stop the server with Ctrl+C or SIGTERM on Unix. After the process exits
+successfully, start it again with the same state directory. It uses the stored
+TLS identity and restores the room at a new epoch. Connected players keep
+rendering during the restart and rejoin after the hint and backoff. Protect
+the directory as it contains the server's private key and resume credentials.
+
 ## Measure two machines on a LAN
 
 Build the release binary and generate the fixture from the workspace root.

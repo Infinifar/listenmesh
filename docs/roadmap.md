@@ -117,6 +117,8 @@ playback schedule through reconnect and clock re-estimation. The demo server
 can require a per-room token for admission. The room actor elects a buffered
 deputy after host silence or explicit departure, and a former host can reclaim
 authority after authenticating its reconnect within the reclaim window.
+With a configured state directory, the server checkpoints on planned restart.
+Clients retain playback and reconnect to the restored room at a new epoch.
 
 Acceptance criteria:
 

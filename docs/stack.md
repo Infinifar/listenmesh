@@ -41,6 +41,11 @@ Runtime and transport choices are recorded in
 QUIC membership authentication (M3) uses [subtle](https://docs.rs/subtle/2.6.1/subtle/)
 2.6's constant-time equality API for admission and resume credentials.
 
+Planned restart uses postcard for local state, `fs4` 1.1 for a portable
+process lock at the workspace MSRV, and `tempfile` 3.27 to replace checkpoints
+atomically. Linux uses `rustix` 1.1 to read the cross-process monotonic
+timestamp. [ADR-0010](adr/0010-planned-restart-checkpoints.md) · [fs4](https://docs.rs/fs4/1.1.1/fs4/) · [tempfile](https://docs.rs/tempfile/3.27.0/tempfile/) · [rustix](https://docs.rs/rustix/1.1.6/rustix/time/)
+
 ## Local WAV playback (M1)
 
 | Crate | Version | Role |

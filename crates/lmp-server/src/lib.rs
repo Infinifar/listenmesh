@@ -10,3 +10,4 @@
 pub mod drift;
 pub mod quic;
 pub mod room;
+pub mod storage;

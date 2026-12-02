@@ -18,8 +18,9 @@ use lmp_core::message::{
 use lmp_core::time::PosMs;
 use lmp_quic::{FrameError, MembershipSecret};
 use lmp_server::drift::{ABS_DRIFT_METRIC, DRIFT_METRIC};
-use lmp_server::quic::serve;
+use lmp_server::quic::{serve, serve_persistent};
 use lmp_server::room::RoomConfig;
+use lmp_server::storage::{RoomStore, ServerIdentity};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -35,7 +36,7 @@ type AppResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "Usage:
   lmp serve <bind-addr> <room> <tls-name> <certificate.der> [--metrics-addr <addr>]
-            [--join-token-file <path>]
+            [--join-token-file <path>] [--state-dir <directory>]
   lmp join <server-addr> <room> <tls-name> <certificate.der>
            [--join-token-file <path>] [--reclaim-host]
            [--audio <path>] [--output-offset-ms <signed-ms>]
@@ -47,6 +48,7 @@ its room timeline. --audio plays a matching local PCM WAV, FLAC or MP3 file.
 --wav is an alias for --audio.
 --output-offset-ms adds a measured residual delay to the device prediction.
 A join token file contains exactly 32 raw bytes.
+--state-dir preserves the room and TLS identity on planned restart.
 --reclaim-host asks for former host authority after reconnecting.
 Timing options are measured from the start of this client's room session.
 ";
@@ -167,22 +169,40 @@ async fn run_server(
     args: ConnectionArgs,
     metrics_addr: Option<SocketAddr>,
     join_token: Option<MembershipSecret>,
+    state_dir: Option<&Path>,
 ) -> AppResult {
-    let tls = rcgen::generate_simple_self_signed(vec![args.tls_name])?;
-    let certificate = tls.cert.der().clone();
-    let key = PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der());
-    let endpoint = lmp_quic::server_endpoint(args.addr, certificate.clone(), key.into())?;
+    let shutdown = server_shutdown()?;
+    let store = state_dir.map(RoomStore::open).transpose()?;
+    let identity = match store
+        .as_ref()
+        .map(RoomStore::load_identity)
+        .transpose()?
+        .flatten()
+    {
+        Some(identity) => identity,
+        None => {
+            let tls = rcgen::generate_simple_self_signed(vec![args.tls_name])?;
+            let identity = ServerIdentity {
+                certificate: tls.cert.der().clone(),
+                key: PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()),
+            };
+            if let Some(store) = &store {
+                store.save_identity(&identity)?;
+            }
+            identity
+        }
+    };
+    let endpoint =
+        lmp_quic::server_endpoint(args.addr, identity.certificate.clone(), identity.key.into())?;
     if let Some(addr) = metrics_addr {
         export_metrics(addr)?;
     }
-    let mut output = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&args.certificate)
-        .await?;
-    output.write_all(certificate.as_ref()).await?;
-    output.flush().await?;
-    drop(output);
+    export_certificate(
+        &args.certificate,
+        identity.certificate.as_ref(),
+        store.is_some(),
+    )
+    .await?;
     writeln!(
         io::stdout().lock(),
         "listening={} room={} certificate={}",
@@ -191,18 +211,19 @@ async fn run_server(
         args.certificate.display(),
     )?;
 
-    let server = serve(
-        endpoint.clone(),
-        args.room,
-        RoomConfig {
-            join_token,
-            ..RoomConfig::default()
-        },
-    );
+    let config = RoomConfig {
+        join_token,
+        ..RoomConfig::default()
+    };
+    if let Some(store) = store {
+        serve_persistent(endpoint, args.room, config, store, shutdown).await?;
+        return Ok(());
+    }
+    let server = serve(endpoint.clone(), args.room, config);
     tokio::pin!(server);
     tokio::select! {
         result = &mut server => result?,
-        signal = tokio::signal::ctrl_c() => {
+        signal = shutdown => {
             signal?;
             endpoint.close(quinn::VarInt::from_u32(0), b"demo stopped");
             server.await?;
@@ -210,6 +231,49 @@ async fn run_server(
     }
     endpoint.wait_idle().await;
     Ok(())
+}
+
+async fn export_certificate(path: &Path, cert: &[u8], reuse: bool) -> AppResult {
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+    {
+        Ok(mut output) => {
+            output.write_all(cert).await?;
+            output.sync_all().await?;
+        }
+        Err(error) if reuse && error.kind() == io::ErrorKind::AlreadyExists => {
+            if tokio::fs::read(path).await? != cert {
+                return Err(format!(
+                    "certificate at {} does not match the saved TLS identity",
+                    path.display()
+                )
+                .into());
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn server_shutdown() -> io::Result<impl Future<Output = io::Result<()>>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        Ok(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            Ok(())
+        })
+    }
+    #[cfg(not(unix))]
+    Ok(tokio::signal::ctrl_c())
 }
 
 async fn wait_until(deadline: Option<Instant>) {
@@ -225,6 +289,7 @@ fn transport_lost(error: &QuicClientError) -> bool {
         error,
         QuicClientError::Connection(_)
             | QuicClientError::ConnectionSilent
+            | QuicClientError::ServerRestarting
             | QuicClientError::ControlClosed
             | QuicClientError::Frame(FrameError::Read(_) | FrameError::Write(_))
             | QuicClientError::Datagram(quinn::SendDatagramError::ConnectionLost(_))
@@ -243,7 +308,9 @@ async fn rejoin_until_exit(
     loop {
         let jitter = getrandom::u32().unwrap_or_default() % (delay_ms / 4 + 1);
         let attempt = async {
-            tokio::time::sleep(Duration::from_millis(u64::from(delay_ms + jitter))).await;
+            let delay =
+                Duration::from_millis(u64::from(delay_ms + jitter)).max(client.restart_delay());
+            tokio::time::sleep(delay).await;
             client.reconnect(endpoint, remote, tls_name).await
         };
         let result = tokio::select! {
@@ -498,6 +565,10 @@ async fn run_client(args: ConnectionArgs, options: JoinOptions) -> AppResult {
                 {
                     return Err(error);
                 }
+                client.prepare_reconnect().await;
+                if let Some(audio) = &mut audio {
+                    audio.update(&client)?;
+                }
                 writeln!(
                     io::stderr().lock(),
                     "room transport lost ({error}). Rejoining."
@@ -544,15 +615,17 @@ async fn run() -> AppResult {
             let settings = connection_args(&mut args)?;
             let mut metrics_addr = None;
             let mut join_token_file: Option<PathBuf> = None;
+            let mut state_dir: Option<PathBuf> = None;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--metrics-addr" => metrics_addr = Some(value(&mut args, &arg)?.parse()?),
                     "--join-token-file" => join_token_file = Some(value(&mut args, &arg)?.into()),
+                    "--state-dir" => state_dir = Some(value(&mut args, &arg)?.into()),
                     _ => return Err(format!("unexpected serve argument {arg}").into()),
                 }
             }
             let join_token = read_join_token(join_token_file.as_deref()).await?;
-            run_server(settings, metrics_addr, join_token).await
+            run_server(settings, metrics_addr, join_token, state_dir.as_deref()).await
         }
         Some("join") => {
             let settings = connection_args(&mut args)?;

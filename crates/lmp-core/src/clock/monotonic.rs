@@ -15,23 +15,35 @@ use core::fmt;
 pub struct MonotonicClock {
     clock: quanta::Clock,
     origin: quanta::Instant,
+    base_ns: u64,
 }
 
 impl MonotonicClock {
     /// Creates a clock whose origin (reading `0`) is now.
     #[must_use]
     pub fn new() -> Self {
-        let clock = quanta::Clock::new();
-        let origin = clock.now();
-        Self { clock, origin }
+        Self::starting_at(0)
     }
 
-    /// Nanoseconds elapsed since the clock was created. Saturates at
+    /// Starts a monotonic clock at an initial nanosecond reading.
+    #[must_use]
+    pub fn starting_at(base_ns: u64) -> Self {
+        let clock = quanta::Clock::new();
+        let origin = clock.now();
+        Self {
+            clock,
+            origin,
+            base_ns,
+        }
+    }
+
+    /// Initial reading plus nanoseconds elapsed since creation. Saturates at
     /// `u64::MAX` (after ~584 years).
     #[must_use]
     pub fn now_ns(&self) -> u64 {
         let elapsed = self.clock.now().saturating_duration_since(self.origin);
-        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+        self.base_ns
+            .saturating_add(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))
     }
 }
 
