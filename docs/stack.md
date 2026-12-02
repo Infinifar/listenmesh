@@ -1,0 +1,50 @@
+# Technology stack
+
+Pinned choices for the reference implementation, with rationale. Adding a dependency
+not listed here requires updating this file; architectural dependencies (async runtime,
+transport, storage) require an ADR ([CONTRIBUTING](../CONTRIBUTING.md#adr-process)).
+
+## Toolchain
+
+| Item | Choice |
+|---|---|
+| Edition | Rust 2024 |
+| Development toolchain | pinned in [`rust-toolchain.toml`](../rust-toolchain.toml) (1.99.1) |
+| MSRV | 1.88 (`workspace.package.rust-version`; driven by `quanta` 0.13 ≥ 1.87 and `proptest` 1.12 ≥ 1.88), checked in CI |
+| Safety | `#![forbid(unsafe_code)]` in every crate; `unwrap`/`expect` denied in library code |
+
+## Dependencies allowed in M0
+
+| Crate | Version | Used by | Why |
+|---|---|---|---|
+| [serde](https://crates.io/crates/serde) | 1.0 | lmp-core | Derive-based (de)serialization of the message types. |
+| [postcard](https://crates.io/crates/postcard) | 1.1 | lmp-core | Canonical control-plane encoding: compact varints, positional, `no_std`, a documented [wire format](https://postcard.jamesmunns.com/wire-format) that other languages can implement. |
+| [thiserror](https://crates.io/crates/thiserror) | 2.0 | lmp-core, lmp-server, lmp-client | Error types without boilerplate. |
+| [quanta](https://crates.io/crates/quanta) | 0.13 | lmp-core | Cheap monotonic timestamps (TSC where available) for probes and the timeline (ADR-0005). |
+| [proptest](https://crates.io/crates/proptest) *(dev)* | 1.12 | lmp-core | Property-based codec round-trips and estimator totality. |
+| [approx](https://crates.io/crates/approx) *(dev)* | 0.5 | lmp-core | Float assertions in estimator tests. |
+
+No async runtime is used in M0.
+
+## Planned (later milestones; not yet dependencies)
+
+| Crate | Version at study | Milestone | Role |
+|---|---|---|---|
+| [quinn](https://crates.io/crates/quinn) | 0.11.19 (2026-09) | M1 | Native QUIC. **Unreliable datagrams** for clock probes, **reliable streams** for control. Chosen over a WebSocket-only design for stream multiplexing and to avoid head-of-line blocking of probes. |
+| [tokio](https://crates.io/crates/tokio) + [tokio-util](https://crates.io/crates/tokio-util) | 1.x | M1 | Runtime for the per-room actors (bounded `mpsc`, ADR-0006) and transports. |
+| [iroh](https://crates.io/crates/iroh) | 1.4.1 (2026-10) | M1+ | QUIC with hole punching, relays and content addressing — the foundation for P2P rooms without building a STUN/TURN ecosystem. |
+| [rkyv](https://crates.io/crates/rkyv) | — | later | Zero-copy decoding on hot paths (relay profile) if profiling justifies it; postcard stays the canonical encoding. |
+| [cpal](https://crates.io/crates/cpal) | — | M1 | PCM WAV playback with callback frame tracking; device latency compensation in M2. |
+| [rubato](https://crates.io/crates/rubato) | — | M1 | Asynchronous resampling for bounded slew in the demo; refine and validate rate ramps and audio quality in M2. |
+| [symphonia](https://crates.io/crates/symphonia) | — | M2 | Pure-Rust decoding for additional demo formats. |
+| [opus](https://crates.io/crates/opus) | — | M2+ | Encoded chunks for the `control+relay` profile. |
+| [metrics](https://crates.io/crates/metrics) + [tracing](https://crates.io/crates/tracing) | — | M1+ | Observability: drift histograms (desync canary), structured logs. |
+| [uniffi](https://crates.io/crates/uniffi) | — | M4 | Swift/Kotlin bindings for `lmp-core`. |
+| embedded KV store (redb-style) | — | M4 | Write-behind room persistence; selection via ADR (#13). |
+
+## Reference only (read, do not depend)
+
+| Project | Why |
+|---|---|
+| [ntpd-rs](https://github.com/pendulum-project/ntpd-rs) v1.9.0 | Clock filtering and steering in production Rust; informs `clock-sync.md`. |
+| [Snapcast](https://github.com/snapcast/snapcast) | Time-stamped chunk scheduling for the relay profile. |

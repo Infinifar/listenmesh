@@ -1,0 +1,123 @@
+# Roadmap
+
+Milestones are tracked as GitHub
+[milestones](https://github.com/Infinifar/listenmesh/milestones). Each has acceptance
+criteria and a single **exit test** that decides whether it is done. Targets come from
+[`protocol.md` §8](protocol.md#8-precision-targets); no results are claimed until
+measured.
+
+```mermaid
+flowchart LR
+    M0["M0 Scaffolding and spec"] --> M1["M1 Two clients, one room"]
+    M1 --> M2["M2 Media clock"]
+    M1 --> M3["M3 Session resilience"]
+    M2 --> M4["M4 Scale and SDKs"]
+    M3 --> M4
+```
+
+## M0 — Scaffolding and spec
+
+**Current milestone.**
+
+Acceptance criteria:
+
+- Cargo workspace with `lmp-core`, `lmp-server`, `lmp-client`, `lmp-conformance`,
+  `lmp-cli`; `build`, `test`, `fmt --check`, `clippy -D warnings`, `doc` pass locally
+  and in CI (Linux, macOS, Windows, MSRV).
+- `lmp-core` message set with postcard round-trip tests and byte-exact golden vectors.
+- `ClockEstimator` with deterministic synthetic tests asserting **skew error < 5 ppm**.
+- `docs/protocol.md` draft with normative language, message table, versioning policy.
+- ADR-0001…0006, prior art, stack, threat model, this roadmap.
+- Issues #1–#16 opened, labelled and attached to milestones.
+
+**Exit test:** The protocol draft and ADRs are on `main`, CI is green, and
+`cargo test -p lmp-core clock` passes.
+
+Issues: [#1](https://github.com/Infinifar/listenmesh/issues/1).
+
+## M1 — Two clients, one room
+
+Acceptance criteria:
+
+- QUIC transport (quinn): control stream + probe datagrams (`protocol.md` §2.2).
+- Probe scheduler (10 Hz burst → 1 Hz, adaptive) and estimator wired to it.
+- Timeline derivation and scheduled intents (`at_host_time`).
+- Group seek suspension; late-join snapshot and `Resync`.
+- Room actor with bounded queues and encode-once fanout.
+- Drift controller with **slew correction** from a basic audio output clock.
+- A `control-only` demo that preloads a local PCM WAV file, plays it via cpal and
+  applies bounded rate corrections via rubato. Use the audio callback to track
+  the source position represented by the frames sent to the output. Device
+  latency calibration, additional file formats and drift metrics come in M2.
+
+**Exit test:** two real machines on the same LAN play the same local WAV file in
+one room for 10 minutes, including a pause and resume, a seek and a late join.
+Use a WAV file with identifiable markers and record both wired analog outputs
+on separate channels of the same recorder. Report the maximum absolute time
+difference between corresponding markers while both clients are meant to be
+playing, including the first shared markers after resume, seek and join. The
+maximum must be **< 50 ms**, and expected markers must be present in both channels.
+Record the event times and when the late joiner starts rendering. The shared
+recorder provides the time base for this measurement independently of LMP.
+
+Issues: [#2](https://github.com/Infinifar/listenmesh/issues/2),
+[#3](https://github.com/Infinifar/listenmesh/issues/3),
+[#4](https://github.com/Infinifar/listenmesh/issues/4),
+[#5](https://github.com/Infinifar/listenmesh/issues/5),
+[#6](https://github.com/Infinifar/listenmesh/issues/6),
+[#12](https://github.com/Infinifar/listenmesh/issues/12).
+
+## M2 — Media clock
+
+Acceptance criteria:
+
+- Refine the cpal media clock with output-latency compensation
+  (`media-clock.md` §2), and add support for additional audio formats.
+- Refine rubato asynchronous resampling with ramped ratio changes and verify
+  the ±0.5 % bound and audio quality.
+- Drift ladder driven by the media clock; desync canary and drift histogram.
+
+**Exit test:** two machines, same local file, 30-minute session: steady-state skew
+**< 15 ms P95** measured via the drift histogram and an acoustic loopback check; no
+audible artefacts; rate delta never exceeds 0.5 %.
+
+Issues: [#10](https://github.com/Infinifar/listenmesh/issues/10),
+[#11](https://github.com/Infinifar/listenmesh/issues/11).
+
+## M3 — Session resilience
+
+Acceptance criteria:
+
+- epoch/rev enforcement on both sides; stale-epoch discard.
+- Host failover after 30 s to the lowest-RTT buffered deputy; reclaim within window.
+- Reconnect with supersede of half-dead connections; jittered backoff.
+- Graceful restart: `ServerRestarting`, close code 1012, state retained client-side.
+- Threat-model mitigations for hijack, sybil joins, drift-report poisoning.
+
+**Exit test:** a scripted chaos run (kill host process; blackhole a client's network
+without closing its socket; restart the server) during playback: audio never stops on
+surviving clients, every client re-converges to < 50 ms within 10 s of each event, and
+no client accepts a stale-epoch message.
+
+Issues: [#7](https://github.com/Infinifar/listenmesh/issues/7),
+[#8](https://github.com/Infinifar/listenmesh/issues/8),
+[#9](https://github.com/Infinifar/listenmesh/issues/9),
+[#16](https://github.com/Infinifar/listenmesh/issues/16).
+
+## M4 — Scale and SDKs
+
+Acceptance criteria:
+
+- Room sharding with consistent hashing; write-behind persistence with bounded
+  staleness.
+- Web fallback: WebTransport → WebSocket.
+- Conformance harness with language-neutral golden vectors and scenarios.
+- `lmp-core` published on crates.io; UniFFI bindings for Swift and Kotlin.
+
+**Exit test:** load test of one node reaches **≥ 5 000 rooms and ≥ 200 members/room**
+with control-plane intent latency **< 50 ms P99**; a non-Rust codec passes the
+conformance vectors; `lmp-core` is installable from crates.io.
+
+Issues: [#13](https://github.com/Infinifar/listenmesh/issues/13),
+[#14](https://github.com/Infinifar/listenmesh/issues/14),
+[#15](https://github.com/Infinifar/listenmesh/issues/15).

@@ -25,3 +25,5 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   sampling, lowest-RTT-third filtering, centered least-squares regression for
   offset and skew (ppm); deterministic synthetic-network tests asserting skew
   error < 5 ppm.
+- Draft v0 protocol specification, six proposed ADRs, and a roadmap for the
+  two-client playback demonstration.
