@@ -108,20 +108,31 @@ impl CheckpointDb {
     }
 
     pub(crate) fn save(&self, checkpoint: &Checkpoint, through: Rev) -> Result<(), StorageError> {
-        let data = postcard::to_allocvec(&(checkpoint, &checkpoint.election, through))
-            .map_err(|_| invalid(&self.path, "could not encode room record"))?;
-        if data.len() > MAX_STATE_BYTES {
-            return Err(invalid(&self.path, "room record exceeds its size limit"));
-        }
-        let mut write = self.database.begin_write().map_err(|e| self.error(e))?;
-        write.set_durability(Durability::Immediate);
+        self.save_all([(checkpoint, through)])
+    }
+
+    pub(crate) fn save_all<'a>(
+        &self,
+        records: impl IntoIterator<Item = (&'a Checkpoint, Rev)>,
+    ) -> Result<(), StorageError> {
+        let write = self.batch()?;
         {
-            let mut table = write.open_table(ROOMS).map_err(|e| self.error(e))?;
-            table
-                .insert(checkpoint.room_id().0.as_str(), data.as_slice())
+            let mut table = write
+                .transaction
+                .open_table(ROOMS)
                 .map_err(|e| self.error(e))?;
+            for (checkpoint, through) in records {
+                let data = postcard::to_allocvec(&(checkpoint, &checkpoint.election, through))
+                    .map_err(|_| invalid(&self.path, "could not encode room record"))?;
+                if data.len() > MAX_STATE_BYTES {
+                    return Err(invalid(&self.path, "room record exceeds its size limit"));
+                }
+                table
+                    .insert(checkpoint.room_id().0.as_str(), data.as_slice())
+                    .map_err(|e| self.error(e))?;
+            }
         }
-        write.commit().map_err(|e| self.error(e))
+        write.commit()
     }
 
     pub(crate) fn batch(&self) -> Result<CheckpointBatch<'_>, StorageError> {
@@ -169,5 +180,54 @@ impl CheckpointBatch<'_> {
         self.transaction
             .commit()
             .map_err(|e| self.database.error(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lmp_core::time::HostTime;
+
+    use super::*;
+    use crate::room::{Room, RoomConfig};
+
+    #[test]
+    fn checkpoint_batch_commits_all_rooms_or_preserves_their_previous_records()
+    -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = CheckpointDb::open(directory.path().join("rooms.redb"))?;
+        let alpha = RoomId("alpha".into());
+        let beta = RoomId("beta".into());
+        let (_, first) = Room::new(alpha.clone(), RoomConfig::default());
+        let (_, second) = Room::new(beta.clone(), RoomConfig::default());
+        let first = first.checkpoint(HostTime(1), None);
+        let second = second.checkpoint(HostTime(2), None);
+        database.save_all([(&first, Rev(5)), (&second, Rev(6))])?;
+        assert_eq!(
+            database
+                .load(&alpha)
+                .map(|room| room.map(|saved| saved.through))?,
+            Some(Rev(5))
+        );
+        assert_eq!(
+            database
+                .load(&beta)
+                .map(|room| room.map(|saved| saved.through))?,
+            Some(Rev(6))
+        );
+
+        let (_, oversized) = Room::new(RoomId("x".repeat(MAX_STATE_BYTES)), RoomConfig::default());
+        let oversized = oversized.checkpoint(HostTime(3), None);
+        assert!(
+            database
+                .save_all([(&first, Rev(7)), (&oversized, Rev(8))])
+                .is_err()
+        );
+        let retained = database.load(&alpha)?.ok_or("missing earlier checkpoint")?;
+        assert_eq!(
+            retained.through,
+            Rev(5),
+            "failed batch changed the previous checkpoint"
+        );
+        Ok(())
     }
 }

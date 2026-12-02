@@ -177,6 +177,14 @@ vectors, and Android libraries build for arm64-v8a and x86_64.
 [`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
 package. Publication to crates.io is pending.
 
+The [capacity runner](../crates/lmp-conformance/README.md#measure-capacity-on-one-node)
+drives real QUIC client sessions and checks every member's applied timeline.
+On a Linux loopback host, 5,000 rooms with two members each measured 2.325 ms
+P99 over 15,000 intents after checkpoint batching, using the default one-second
+checkpoint interval. A run of 128 rooms with 200 members each measured 3.534 ms
+P99 over 384 intents with separate CPU sets for the node and generator. The
+full-size run with 200 members in each of 5,000 rooms is pending.
+
 Acceptance criteria:
 
 - Room sharding with consistent hashing; write-behind persistence with bounded

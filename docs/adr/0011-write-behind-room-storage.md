@@ -25,6 +25,9 @@ publishing a revision past the ceiling. Before publishing an authority change,
 commit its checkpoint and epoch. One dedicated worker owns the database
 and its directory lock. The room actor waits for commits through a bounded
 channel. Each room keeps its own timing and revision state.
+The worker commits up to 32 consecutive queued writes in a single durable
+transaction and acknowledges them after the commit. A room open is processed
+after preceding writes. Failed batches are retried per room to isolate errors.
 The reference policy allows up to 16 uncommitted revisions and schedules a
 write after one second. Exceeding the revision window requires a successful
 commit even when storage is slow. On I/O failure the actor stops publishing.

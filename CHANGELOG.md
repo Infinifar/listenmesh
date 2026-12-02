@@ -62,6 +62,7 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 - Native QUIC now negotiates `lmp/0.1`. Padded probe requests cap reply size.
   Upgrade the client and server together.
+- Queued room checkpoints share immediate redb transactions under load.
 
 ### Fixed
 

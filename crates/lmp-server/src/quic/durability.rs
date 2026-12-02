@@ -13,6 +13,8 @@ use crate::sharding::ShardNode;
 use crate::storage::database::{CheckpointDb, SavedRoom};
 use crate::storage::{RoomStore, StorageError, WriteBehindConfig};
 
+const MAX_CHECKPOINT_BATCH: usize = 32;
+
 struct WriteRequest {
     checkpoint: Checkpoint,
     through: Rev,
@@ -114,33 +116,7 @@ pub(super) async fn start(store: Store) -> Result<Worker, QuicServerError> {
             let result = (|| {
                 let database = store.database()?;
                 if started.send(()).is_ok() {
-                    while let Some(request) = requests.blocking_recv() {
-                        match request {
-                            Request::Write(request) => {
-                                let saved = database.save(&request.checkpoint, request.through);
-                                let _ = request.complete.send(saved);
-                            }
-                            Request::Open {
-                                id,
-                                config,
-                                policy,
-                                first_join,
-                                writer,
-                                restored,
-                            } => {
-                                if restored.is_closed() {
-                                    continue;
-                                }
-                                let result = (|| {
-                                    let saved = store.load(&database, &id)?;
-                                    Durability::restore(
-                                        id, config, &database, saved, policy, writer, first_join,
-                                    )
-                                })();
-                                let _ = restored.send(result);
-                            }
-                        }
-                    }
+                    serve_requests(&store, &database, &mut requests);
                 }
                 // redb can flush on close. Hold the directory lock until it
                 // closes, even if the room actor was cancelled.
@@ -159,6 +135,81 @@ pub(super) async fn start(store: Store) -> Result<Worker, QuicServerError> {
         writer: Writer(writer),
         done,
     })
+}
+
+fn serve_requests(store: &Store, database: &CheckpointDb, requests: &mut mpsc::Receiver<Request>) {
+    let mut next_open = None;
+    let mut writes = Vec::with_capacity(MAX_CHECKPOINT_BATCH);
+    while let Some(request) = next_open.take().or_else(|| requests.blocking_recv()) {
+        match request {
+            Request::Write(request) => {
+                writes.push(request);
+                // Stop at the next open so recovery reads follow earlier commits.
+                while writes.len() < MAX_CHECKPOINT_BATCH {
+                    match requests.try_recv() {
+                        Ok(Request::Write(write)) => writes.push(write),
+                        Ok(open) => {
+                            next_open = Some(open);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                finish_writes(database, &mut writes);
+            }
+            Request::Open {
+                id,
+                config,
+                policy,
+                first_join,
+                writer,
+                restored,
+            } => {
+                if restored.is_closed() {
+                    continue;
+                }
+                let result = (|| {
+                    let saved = store.load(database, &id)?;
+                    Durability::restore(id, config, database, saved, policy, writer, first_join)
+                })();
+                let _ = restored.send(result);
+            }
+        }
+    }
+}
+
+fn finish_writes(database: &CheckpointDb, writes: &mut Vec<WriteRequest>) {
+    let batch_result = (writes.len() > 1).then(|| {
+        database.save_all(
+            writes
+                .iter()
+                .map(|write| (&write.checkpoint, write.through)),
+        )
+    });
+    let committed = matches!(&batch_result, Some(Ok(())));
+    let mut database_error = match batch_result {
+        Some(Err(error @ StorageError::Database { .. })) => Some(error),
+        _ => None,
+    };
+    for write in writes.drain(..) {
+        let result = if committed {
+            Ok(())
+        } else {
+            // A failed batch is atomic. Preserve per-room error isolation by
+            // trying each checkpoint on its own.
+            database
+                .save(&write.checkpoint, write.through)
+                .map_err(|error| {
+                    // An I/O failure can poison redb's handle. Surface the initial
+                    // failure before retry errors from that handle.
+                    match error {
+                        StorageError::Database { .. } => database_error.take().unwrap_or(error),
+                        _ => error,
+                    }
+                })
+        };
+        let _ = write.complete.send(result);
+    }
 }
 
 pub(super) struct Durability {
@@ -289,6 +340,71 @@ fn ceiling(rev: Rev, policy: WriteBehindConfig) -> Result<Rev, RoomError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_batch_isolates_room_errors_and_keeps_the_open_in_fifo_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::Single(RoomStore::open(directory.path())?);
+        let database = store.database()?;
+        let (sender, mut requests) = mpsc::channel(8);
+        let config = RoomConfig::default();
+        let alpha = RoomId("alpha".into());
+        let beta = RoomId("beta".into());
+        let checkpoint = |id| Room::new(id, config).1.checkpoint(HostTime(1), None);
+        let write = |checkpoint, through| {
+            let (complete, result) = oneshot::channel();
+            sender
+                .try_send(Request::Write(WriteRequest {
+                    checkpoint,
+                    through,
+                    complete,
+                }))
+                .map_err(|_| "could not enqueue test checkpoint")?;
+            Ok::<_, &'static str>(result)
+        };
+        let first = write(checkpoint(alpha.clone()), Rev(5))?;
+        let bad = write(checkpoint(RoomId("x".repeat(3 * 1024 * 1024))), Rev(5))?;
+        let third = write(checkpoint(beta.clone()), Rev(6))?;
+        let (restored, opened) = oneshot::channel();
+        let (placeholder, _) = mpsc::channel(1);
+        sender
+            .try_send(Request::Open {
+                id: alpha.clone(),
+                config,
+                policy: WriteBehindConfig::default(),
+                first_join: None,
+                writer: Writer(placeholder),
+                restored,
+            })
+            .map_err(|_| "could not enqueue test open")?;
+        let last = write(checkpoint(alpha.clone()), Rev(100))?;
+        drop(sender);
+
+        serve_requests(&store, &database, &mut requests);
+
+        first.blocking_recv()??;
+        assert!(bad.blocking_recv()?.is_err());
+        third.blocking_recv()??;
+        let (room, _, _) = opened.blocking_recv()??.ok_or("test room was rejected")?;
+        assert_eq!(room.version(), (Epoch(1), Rev(6)));
+        last.blocking_recv()??;
+        assert_eq!(
+            database
+                .load(&alpha)?
+                .ok_or("missing final alpha checkpoint")?
+                .through,
+            Rev(100)
+        );
+        assert_eq!(
+            database
+                .load(&beta)?
+                .ok_or("missing beta checkpoint")?
+                .through,
+            Rev(6)
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn redb_imports_the_legacy_checkpoint_once() -> Result<(), Box<dyn std::error::Error>> {
