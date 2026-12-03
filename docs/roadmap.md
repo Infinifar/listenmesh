@@ -534,6 +534,19 @@ and each restored envelope revision exceeded all recorded control revisions
 from the crashed run. The restored active timeline lagged the newest
 recorded control revision by one in 500 rooms.
 
+A follow-up loopback drill used the Linux release from `e61e30f` and retained
+the original 100,000 QUIC clients in 5,000 rooms. After `SIGKILL` stopped the
+serving node, the offline catalog split moved 2,542 rooms. Both replacement
+nodes required a new admission token. All original clients resumed with
+their existing membership credentials and zero retries. Each room retained
+its host, roster, queue head and playing timeline. Clients continued to
+project playback across the crash, and reconnecting preserved the projected
+position at the handoff. All 20 members of every room applied the same
+pause revision and anchor from their original host. The four generators
+allowed up to 64 concurrent handshakes. From the shared resume gate, P99 was
+11.131 s and the maximum was 11.995 s. The last client resumed 14.481 s after
+`SIGKILL`. The combined cgroup peaked at 9.995 GiB.
+
 A five-minute fanout run used the Rocky release binaries from `6c674b7` with
 500 rooms of 200 members and 300 one-second rounds. The coordinator pinned
 the node to CPUs 208–223 and assigned four consecutive CPUs to each of four
