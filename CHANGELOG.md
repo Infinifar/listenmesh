@@ -19,6 +19,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   a tagged native Windows runner.
 - GitLab packages `lmp-core` and verifies the standalone crate and its registry
   consumer before archiving the release candidate.
+- GitLab builds Linux and Windows x86-64 CLI release archives with source
+  revisions and SHA-256 checksums.
 - Community files: contributing guide (incl. ADR process), code of conduct,
   security policy, issue and pull request templates.
 - `lmp-core`: core message set (`Envelope`, client/server messages, `Content`,

@@ -30,6 +30,7 @@ linux-tests:
     - python3.11 -B crates/lmp-conformance/validate.py
     - python3.11 -B crates/lmp-conformance/test_capacity_report.py
     - python3.11 -B crates/lmp-conformance/test_capacity_local.py
+    - python3.11 -B tools/test_package_cli.py
     - python3.11 -B tools/test_m3_chaos.py
     - python3.11 -B tools/test_m2_check.py
     - |
@@ -57,10 +58,22 @@ linux-build:
   timeout: 25m
   script:
     - cargo build --release --locked -p lmp-cli -p lmp-conformance
+    - python3.11 -B tools/package_cli.py target/release target/listenmesh-cli-linux x86_64-unknown-linux-gnu "$CI_COMMIT_SHA"
+    - |
+      (
+        cd target/listenmesh-cli-linux
+        prefix="listenmesh-cli-${CI_COMMIT_SHA:0:12}-x86_64-unknown-linux-gnu"
+        sha256sum --check "$prefix.tar.gz.sha256"
+        smoke=$(mktemp -d)
+        trap 'rm -rf -- "$smoke"' EXIT
+        tar -xzf "$prefix.tar.gz" -C "$smoke"
+        timeout 90s "$smoke/$prefix/lmp-conformance" "$smoke/$prefix/lmp" "$smoke/$prefix/lmp"
+      )
   artifacts:
     paths:
       - target/release/lmp
       - target/release/lmp-conformance
+      - target/listenmesh-cli-linux/
     expire_in: 14 days
 
 lmp-core-package:
@@ -85,10 +98,13 @@ windows-build:
     - mkdir -p target/listenmesh-windows
     - cargo xwin build --workspace --all-targets --locked --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics > target/listenmesh-windows/cargo-artifacts.jsonl
     - python3.11 -B tools/windows/package_tests.py target/listenmesh-windows/cargo-artifacts.jsonl target/listenmesh-windows/windows-tests.zip "$CI_COMMIT_SHA"
+    - cargo xwin build --release --locked -p lmp-cli --target x86_64-pc-windows-msvc --target-dir target/cli-windows-build
+    - python3.11 -B tools/package_cli.py target/cli-windows-build/x86_64-pc-windows-msvc/release target/listenmesh-cli-windows x86_64-pc-windows-msvc "$CI_COMMIT_SHA"
   artifacts:
     name: "listenmesh-windows-$CI_COMMIT_SHORT_SHA"
     paths:
       - target/listenmesh-windows/windows-tests.zip
+      - target/listenmesh-cli-windows/
     expire_in: 14 days
 
 windows-tests:

@@ -36,6 +36,15 @@ README example against the exact archive through a temporary registry. The
 artifact includes the archive, SHA-256 checksum, source commit, and test logs.
 Use the GitLab artifact from the same commit as the GitHub release tag.
 
+The `linux-build` and `windows-build` jobs also produce x86-64 CLI release
+candidates. The Linux tarball contains `lmp` and `lmp-conformance`. The Windows
+ZIP contains `lmp.exe`. Each includes both licenses and a `manifest.json` with
+the build target, full source commit and file checksums. Verify the archive's
+companion `.sha256` and match the manifest commit to the GitHub release tag
+before uploading the archive and checksum together. The Linux job also runs
+the QUIC interoperability scenarios with the programs extracted from its
+release archive.
+
 GitLab's `windows-build` job cross-compiles the x64 MSVC workspace on Rocky
 and packages the test executables with a commit-bound SHA-256 manifest.
 Set `LISTENMESH_WINDOWS_NATIVE=1` on a pipeline with a `listenmesh-windows`
