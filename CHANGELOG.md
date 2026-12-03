@@ -107,3 +107,5 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   degenerate inverse would overflow the intermediate sum.
 - Clamp applied clock skew to ±500 ppm and reject timelines with invalid
   playback rates.
+- Rebalancing releases the catalog write lock even when a concurrent child
+  process inherited a descriptor for the lock file.

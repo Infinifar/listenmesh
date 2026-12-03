@@ -19,6 +19,15 @@ const HEADER: &str = "# listenmesh generation ";
 const GENERATION_PREFIX: &str = "generation-";
 const STAGING_PREFIX: &str = ".staging-";
 
+struct CatalogWriteLease(File);
+
+impl Drop for CatalogWriteLease {
+    fn drop(&mut self) {
+        // Closing this handle can leave the lock live in a child until exec.
+        let _ = fs4::FileExt::unlock(&self.0);
+    }
+}
+
 struct Layout {
     generation: String,
     topology: Topology,
@@ -142,7 +151,7 @@ pub struct RebalanceReport {
 /// or the new generation cannot be written or published.
 pub fn rebalance(root: &Path, topology: &Topology) -> Result<RebalanceReport, StorageError> {
     let root = private_directory(root)?;
-    let _catalog = lock_file(root.join(CATALOG_LOCK), false)?;
+    let _catalog = CatalogWriteLease(lock_file(root.join(CATALOG_LOCK), false)?);
     let old = Layout::read(&root)?;
     if old.is_none() {
         check_new_catalog(&root)?;
@@ -226,6 +235,29 @@ pub fn rebalance(root: &Path, topology: &Topology) -> Result<RebalanceReport, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn catalog_write_lease_releases_while_a_duplicate_is_still_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(CATALOG_LOCK);
+        let writing = CatalogWriteLease(lock_file(path.clone(), false)?);
+        let inherited = writing.0.try_clone()?;
+        assert!(matches!(
+            lock_file(path.clone(), true),
+            Err(StorageError::Lock {
+                source: fs4::TryLockError::WouldBlock,
+                ..
+            })
+        ));
+
+        drop(writing);
+
+        let _reading = lock_file(path, true)?;
+        drop(inherited);
+        Ok(())
+    }
 
     #[test]
     fn a_missing_source_database_leaves_the_previous_generation_published()
