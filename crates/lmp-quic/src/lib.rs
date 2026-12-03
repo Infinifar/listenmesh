@@ -5,11 +5,12 @@ mod endpoint;
 mod frame;
 mod membership;
 mod probe;
+mod receive_sockets;
 mod routing;
 
 pub use endpoint::{
     ALPN, EndpointError, client_endpoint, has_lmp_alpn, server_endpoint,
-    server_endpoint_with_udp_recv_buffer,
+    server_endpoint_with_udp_recv_buffer, server_endpoint_with_udp_recv_sockets,
 };
 pub use frame::{
     FrameError, FrameReader, read_frame, read_stream_frame, write_frame, write_shared_frame,

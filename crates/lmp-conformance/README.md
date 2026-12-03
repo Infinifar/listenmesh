@@ -131,7 +131,9 @@ Filled rooms stay connected while the other rooms join. The runner measures
 intents once every room is full.
 
 For overload comparisons, record the node's `--udp-recv-buffer` request and its
-reported `udp_recv_buffer_bytes` value alongside the generator settings.
+reported `udp_recv_buffer_bytes` value alongside the generator settings. On
+Linux, `--udp-recv-sockets` controls how many receive queues feed the endpoint.
+Record that count and sum drop counters across the node's sockets.
 
 For M4, give each load generator a disjoint range of the 5,000 room numbers
 using `--first-room` and the positional room count. Pass `--total-rooms 5000`

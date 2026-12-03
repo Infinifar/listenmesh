@@ -50,6 +50,7 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 - Native multi-room nodes, consistent-hash placement, offline shard migration,
   and automatic CLI reconnection through an updated routing table.
 - Sharded nodes can request a UDP receive buffer and report the installed size.
+- On Linux a node can read several UDP receive queues through one QUIC endpoint.
 - `serve-web` with WebTransport and WebSocket on a persistent browser room,
   transport-aware clock weighting, and a browser demo for matching local audio.
 - Language-neutral wire vectors with rejection cases, a standalone Python codec,

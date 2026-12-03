@@ -336,18 +336,30 @@ async fn rooms_recover_after_a_node_crash_and_move_to_the_new_owner() -> TestRes
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_reports_its_configured_udp_buffer_and_serves_a_room() -> TestResult {
+    node_serves_a_room_with_udp_buffer(None).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_serves_one_room_from_multiple_udp_receive_sockets() -> TestResult {
+    node_serves_a_room_with_udp_buffer(Some(4)).await
+}
+
+async fn node_serves_a_room_with_udp_buffer(socket_count: Option<u8>) -> TestResult {
     let cluster = Cluster::new()?;
     success(cluster.rebalance(false).await?)?;
     let requested = 65_536;
     let reference = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     reference.set_recv_buffer_size(requested)?;
     let expected = reference.recv_buffer_size()?;
+    let requested = requested.to_string();
+    let count = socket_count.map(|count| count.to_string());
+    let mut options = vec!["--udp-recv-buffer", &requested];
+    if let Some(count) = &count {
+        options.extend(["--udp-recv-sockets", count]);
+    }
     let (mut server, report) = cluster
-        .start_with_report(
-            "alpha",
-            cluster.alpha,
-            &["--udp-recv-buffer", &requested.to_string()],
-        )
+        .start_with_report("alpha", cluster.alpha, &options)
         .await?;
     let applied: usize = report
         .split_whitespace()
@@ -355,17 +367,22 @@ async fn node_reports_its_configured_udp_buffer_and_serves_a_room() -> TestResul
         .ok_or("missing UDP receive buffer in node report")?
         .parse()?;
     assert_eq!(applied, expected, "{report}");
+    if let Some(count) = socket_count {
+        let expected = format!("udp_recv_sockets={count}");
+        assert!(report.split_whitespace().any(|field| field == expected));
+    }
 
-    let endpoint = endpoint(&cluster.certificate("alpha")).await?;
-    let mut client = QuicSession::connect(
-        &endpoint,
-        cluster.alpha,
-        NAME,
-        RoomId("buffered".into()),
-        ClientId([12; 16]),
-    )
-    .await?;
+    let room = RoomId("buffered".into());
+    let host = endpoint(&cluster.certificate("alpha")).await?;
+    let mut client =
+        QuicSession::connect(&host, cluster.alpha, NAME, room.clone(), ClientId([12; 16])).await?;
     fill(&mut client, "buffered", 1).await?;
+    let guest = endpoint(&cluster.certificate("alpha")).await?;
+    let guest = QuicSession::connect(&guest, cluster.alpha, NAME, room, ClientId([13; 16])).await?;
+    let snapshot = guest
+        .snapshot()
+        .ok_or("guest is missing its room snapshot")?;
+    assert_eq!(snapshot.queue.len(), 1);
     stop(&mut server).await?;
     Ok(())
 }

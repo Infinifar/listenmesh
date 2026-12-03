@@ -301,6 +301,14 @@ for 1,500 intents. P99 was 4.277 ms, maximum latency was 38.762 ms, and peak
 cgroup memory was 9.669 GiB. Socket sampling recorded 62,757 UDP drops on the
 node's socket and zero across the 256 generator sockets.
 
+Linux nodes can use several UDP receive sockets on one QUIC endpoint. With
+100,000 connections and the same release binaries on Rocky, going from one
+socket to four reduced sampled node UDP drops from 51,115 to 13,509. P99 was
+4.522 ms with one socket and 4.196 ms with four. A second four-socket run
+recorded 6,012 drops, all sampled during admission, and 3.105 ms P99. All three
+runs collected 300,000 member receipts and exited normally. The reported
+receive buffer was 425,984 bytes per socket.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

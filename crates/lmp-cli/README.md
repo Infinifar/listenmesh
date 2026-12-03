@@ -117,9 +117,14 @@ mkdir -p ./pins
 ```
 
 Use `serve-node --udp-recv-buffer <bytes>` to request a kernel receive buffer
-for that node's UDP socket. The startup line reports the installed size as
+per UDP socket. The startup line reports the smallest installed size as
 `udp_recv_buffer_bytes`. The operating system can cap the request and count
 buffer overhead in the reported value.
+
+On Linux, `serve-node --udp-recv-sockets 4` opens four UDP sockets on the
+node's listen address and reports `udp_recv_sockets=4`. The kernel distributes
+incoming datagrams across their receive queues. All four sockets feed the
+same QUIC endpoint and room actors. The default is one socket.
 
 Give clients the routing file and certificate pins over a trusted channel.
 `join-cluster` takes the same playback options as `join` and reloads the routing

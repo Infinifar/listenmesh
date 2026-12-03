@@ -80,7 +80,19 @@ pub(crate) async fn node_command(mut args: impl Iterator<Item = String>) -> AppR
     })
     .await?
     .map_err(|error| -> Box<dyn Error> { error })?;
-    let (endpoint, buffer_status) = if let Some(requested) = options.udp_recv_buffer {
+    let (endpoint, buffer_status) = if let Some(count) = options.udp_recv_sockets {
+        let (endpoint, effective) = lmp_quic::server_endpoint_with_udp_recv_sockets(
+            address,
+            identity.certificate.clone(),
+            identity.key.into(),
+            count,
+            options.udp_recv_buffer,
+        )?;
+        (
+            endpoint,
+            format!(" udp_recv_buffer_bytes={effective} udp_recv_sockets={count}"),
+        )
+    } else if let Some(requested) = options.udp_recv_buffer {
         let (endpoint, effective) = lmp_quic::server_endpoint_with_udp_recv_buffer(
             address,
             identity.certificate.clone(),

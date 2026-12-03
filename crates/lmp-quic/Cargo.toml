@@ -16,7 +16,7 @@ publish = false
 bytes.workspace = true
 lmp-core.workspace = true
 quinn.workspace = true
-socket2.workspace = true
+socket2 = { workspace = true, features = ["all"] }
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }

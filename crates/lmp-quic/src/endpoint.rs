@@ -1,6 +1,6 @@
 use std::io;
-use std::net::SocketAddr;
-use std::num::NonZeroUsize;
+use std::net::{SocketAddr, UdpSocket};
+use std::num::{NonZeroU8, NonZeroUsize};
 use std::sync::Arc;
 
 use quinn::crypto::rustls::{
@@ -9,6 +9,8 @@ use quinn::crypto::rustls::{
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use quinn::{Connection, Endpoint, EndpointConfig, ServerConfig, TransportConfig, rustls};
 use socket2::{Domain, Protocol, Socket, Type};
+
+use crate::receive_sockets::ReceiveSockets;
 
 /// ALPN identifier for LMP wire version 0 with padded QUIC probes.
 pub const ALPN: &[u8] = b"lmp/0.1";
@@ -81,8 +83,29 @@ pub fn server_endpoint_with_udp_recv_buffer(
     key: PrivateKeyDer<'static>,
     requested: NonZeroUsize,
 ) -> Result<(Endpoint, usize), EndpointError> {
-    let requested = requested.get();
-    if i32::try_from(requested).is_err() {
+    server_endpoint_with_udp_recv_sockets(bind, cert, key, NonZeroU8::MIN, Some(requested))
+}
+
+/// Binds one QUIC endpoint with the specified number of UDP receive sockets.
+///
+/// Linux distributes incoming datagrams across sockets bound to the same
+/// address. The endpoint owns all connections regardless of the receiving socket.
+/// Returns the smallest receive buffer actually allocated to any of its sockets.
+/// With no requested buffer size, each socket uses the system default.
+/// # Errors
+/// Returns an error if the credentials or buffers are invalid, binding fails,
+/// or more than one socket is requested on a platform other than Linux.
+pub fn server_endpoint_with_udp_recv_sockets(
+    bind: SocketAddr,
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    count: NonZeroU8,
+    requested: Option<NonZeroUsize>,
+) -> Result<(Endpoint, usize), EndpointError> {
+    let requested = requested.map(NonZeroUsize::get);
+    if let Some(requested) = requested
+        && i32::try_from(requested).is_err()
+    {
         return Err(EndpointError::UdpReceiveBuffer {
             requested,
             source: io::Error::new(
@@ -94,19 +117,55 @@ pub fn server_endpoint_with_udp_recv_buffer(
     let config = server_config(cert, key)?;
     let runtime =
         quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
-    let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
-    let effective = socket
-        .set_recv_buffer_size(requested)
-        .and_then(|()| socket.recv_buffer_size())
-        .map_err(|source| EndpointError::UdpReceiveBuffer { requested, source })?;
-    socket.bind(&bind.into())?;
-    let endpoint = Endpoint::new(
-        EndpointConfig::default(),
-        Some(config),
-        socket.into(),
-        runtime,
-    )?;
+    let shared = count > NonZeroU8::MIN;
+    let (primary, mut effective) = bind_receive_socket(bind, requested, shared)?;
+    let endpoint = if shared {
+        let address = primary.local_addr()?;
+        let primary = runtime.wrap_udp_socket(primary)?;
+        let mut others = Vec::with_capacity(usize::from(count.get() - 1));
+        for _ in 1..count.get() {
+            let (socket, size) = bind_receive_socket(address, requested, true)?;
+            effective = effective.min(size);
+            others.push(runtime.wrap_udp_socket(socket)?);
+        }
+        Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(config),
+            Arc::new(ReceiveSockets::new(primary, others)),
+            runtime,
+        )?
+    } else {
+        Endpoint::new(EndpointConfig::default(), Some(config), primary, runtime)?
+    };
     Ok((endpoint, effective))
+}
+
+fn bind_receive_socket(
+    bind: SocketAddr,
+    requested: Option<usize>,
+    shared: bool,
+) -> Result<(UdpSocket, usize), EndpointError> {
+    let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+    if shared {
+        #[cfg(target_os = "linux")]
+        socket.set_reuse_port(true)?;
+        #[cfg(not(target_os = "linux"))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "multiple UDP receive sockets require Linux",
+        )
+        .into());
+    }
+    let effective = if let Some(requested) = requested {
+        socket
+            .set_recv_buffer_size(requested)
+            .and_then(|()| socket.recv_buffer_size())
+            .map_err(|source| EndpointError::UdpReceiveBuffer { requested, source })?
+    } else {
+        socket.recv_buffer_size()?
+    };
+    socket.bind(&bind.into())?;
+    Ok((socket.into(), effective))
 }
 
 fn server_config(
