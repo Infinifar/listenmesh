@@ -258,6 +258,13 @@ and all processes exited normally. A 272-room run filled all 54,400 connections
 and reached the host memory guard before measurement. A 288-room run reached
 the same guard during admission.
 
+With compact clock samples and a stack workspace for default windows, the
+generator's sampled live heap fell by 121.82 MiB at 38,400 connections. Both
+runs used the same node binary and collected all 115,200 receipts. P99 was
+3.253 ms in the baseline run and 4.383 ms after the change. A later 256-room
+run filled all 51,200 connections and reached the local memory guard before
+the first scheduled intent.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

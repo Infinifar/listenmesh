@@ -81,6 +81,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   jitter or repeated losses.
 - Native and browser peers use separately sized tasks. Clock estimation ranks
   indices into the observation window to reduce per-session heap use.
+- Clock estimation stores transport tags separately and ranks the retained
+  samples using stack workspace for default-sized windows.
 - Native QUIC send buffers share the room's encoded control frames during
   normal broadcasts and planned restarts.
 - Native QUIC servers send one datagram per transmit to limit per-connection
