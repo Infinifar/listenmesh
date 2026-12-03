@@ -11,15 +11,15 @@ use std::time::Duration;
 use audioadapter_buffers::direct::InterleavedSlice;
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{
-    BufferSize, Device, FromSample, OutputCallbackInfo, SampleFormat, SizedSample, Stream,
-    StreamConfig, SupportedBufferSize,
+    BufferSize, Device, DeviceId, FromSample, OutputCallbackInfo, SampleFormat, SizedSample,
+    Stream, StreamConfig, SupportedBufferSize,
 };
 use lmp_client::quic::QuicSession;
 use lmp_client::session::DriftMeasurement;
 use lmp_client::timeline::{PlaybackPoint, PlaybackSchedule};
 use lmp_core::clock::MonotonicClock;
 use lmp_core::drift::{Correction, DriftController, DriftThresholds};
-use lmp_core::message::{Content, Fingerprint, PlaybackState, SetReady};
+use lmp_core::message::{Content, PlaybackState, SetReady};
 use lmp_core::time::{PosMs, Rate, Rev};
 use rubato::{
     Adjustable as _, Async, FixedAsync, Resampler as _, SincInterpolationParameters,
@@ -107,33 +107,70 @@ impl CallbackTiming {
     }
 }
 
+#[derive(Default)]
+struct StreamState {
+    closing: AtomicBool,
+    failed: AtomicBool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct StreamEvents {
+    pub xruns: u64,
+    pub realtime_denied: bool,
+}
+
 struct StreamErrors {
-    failed: Arc<AtomicBool>,
-    xruns: u64,
-    final_count: Option<oneshot::Sender<u64>>,
+    state: Arc<StreamState>,
+    events: StreamEvents,
+    final_events: Option<oneshot::Sender<StreamEvents>>,
 }
 
 impl StreamErrors {
     fn record(&mut self, kind: cpal::ErrorKind) {
-        if kind == cpal::ErrorKind::Xrun {
-            self.xruns = self.xruns.saturating_add(1);
-        } else {
-            self.failed.store(true, Ordering::Relaxed);
+        match kind {
+            cpal::ErrorKind::Xrun => self.events.xruns = self.events.xruns.saturating_add(1),
+            cpal::ErrorKind::RealtimeDenied => self.events.realtime_denied = true,
+            // An explicitly selected PipeWire device reports its disconnect during Stream::drop.
+            cpal::ErrorKind::DeviceNotAvailable if self.state.closing.load(Ordering::Acquire) => {}
+            _ => self.state.failed.store(true, Ordering::Relaxed),
         }
     }
 }
 
 impl Drop for StreamErrors {
     fn drop(&mut self) {
-        if let Some(sender) = self.final_count.take() {
-            let _ = sender.send(self.xruns);
+        if let Some(sender) = self.final_events.take() {
+            let _ = sender.send(self.events);
         }
     }
 }
 
+#[derive(Default)]
 pub(super) struct AudioSummary {
     pub resampling: ResamplingStats,
     pub timing: CallbackTiming,
+}
+
+struct FinalAudioReport {
+    sender: Option<oneshot::Sender<AudioSummary>>,
+    summary: AudioSummary,
+}
+
+impl FinalAudioReport {
+    fn new(sender: oneshot::Sender<AudioSummary>) -> Self {
+        Self {
+            sender: Some(sender),
+            summary: AudioSummary::default(),
+        }
+    }
+}
+
+impl Drop for FinalAudioReport {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(std::mem::take(&mut self.summary));
+        }
+    }
 }
 
 pub(super) struct Audio {
@@ -141,22 +178,28 @@ pub(super) struct Audio {
     schedule: Input<Option<PlaybackSchedule>>,
     reports: Output<AudioReport>,
     final_report: oneshot::Receiver<AudioSummary>,
-    final_xruns: oneshot::Receiver<u64>,
-    failed: Arc<AtomicBool>,
-    fingerprint: Fingerprint,
-    duration: PosMs,
+    final_events: oneshot::Receiver<StreamEvents>,
+    state: Arc<StreamState>,
+    // Keep the decoded samples alive until they can be freed off the audio thread.
+    pcm: Arc<Pcm>,
 }
 
 impl Audio {
     pub(super) fn open(
         pcm: Pcm,
         clock: MonotonicClock,
+        output_device: Option<&DeviceId>,
         output_offset_ms: i32,
         output_buffer_ms: Option<NonZeroU32>,
     ) -> AppResult<Self> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or("no default audio output device")?;
+        let device = match output_device {
+            Some(id) => cpal::host_from_id(id.host())?
+                .device_by_id(id)
+                .ok_or_else(|| format!("audio output device {id} not found"))?,
+            None => cpal::default_host()
+                .default_output_device()
+                .ok_or("no default audio output device")?,
+        };
         let supported = device.default_output_config()?;
         let mut config = supported.config();
         config.buffer_size = output_buffer_size(
@@ -167,21 +210,20 @@ impl Audio {
         let (schedule, updates) = triple_buffer(&None);
         let (publish, reports) = triple_buffer(&AudioReport::default());
         let (complete, final_report) = oneshot::channel();
-        let failed = Arc::new(AtomicBool::new(false));
-        let fingerprint = pcm.fingerprint.clone();
-        let duration = pcm.duration();
-        let renderer = Renderer::new(pcm, config.sample_rate)?;
+        let state = Arc::new(StreamState::default());
+        let pcm = Arc::new(pcm);
+        let renderer = Renderer::new(Arc::clone(&pcm), config.sample_rate)?;
         let callback = Callback {
             clock,
             output_offset_ns: i64::from(output_offset_ms) * 1_000_000,
             updates,
             reports: publish,
-            final_report: Some(complete),
-            failed: Arc::clone(&failed),
+            state: Arc::clone(&state),
             timing: CallbackTiming::default(),
             renderer,
+            final_report: FinalAudioReport::new(complete),
         };
-        let (stream, final_xruns) = match supported.sample_format() {
+        let (stream, final_events) = match supported.sample_format() {
             SampleFormat::F32 => callback.open::<f32>(&device, config),
             SampleFormat::F64 => callback.open::<f64>(&device, config),
             SampleFormat::I16 => callback.open::<i16>(&device, config),
@@ -196,10 +238,9 @@ impl Audio {
             schedule,
             reports,
             final_report,
-            final_xruns,
-            failed,
-            fingerprint,
-            duration,
+            final_events,
+            state,
+            pcm,
         })
     }
 
@@ -207,13 +248,13 @@ impl Audio {
         Content {
             provider: "local".into(),
             id,
-            duration_hint: Some(self.duration.0),
-            fingerprint: Some(self.fingerprint.clone()),
+            duration_hint: Some(self.pcm.duration().0),
+            fingerprint: Some(self.pcm.fingerprint.clone()),
         }
     }
 
     pub(super) fn update(&mut self, session: &QuicSession) -> AppResult<bool> {
-        if self.failed.load(Ordering::Relaxed) {
+        if self.state.failed.load(Ordering::Relaxed) {
             return Err("audio output or resampling failed".into());
         }
         let matches_track = session
@@ -221,7 +262,7 @@ impl Audio {
             .and_then(|snapshot| snapshot.queue.first())
             .is_some_and(|entry| {
                 entry.content.provider == "local"
-                    && entry.content.fingerprint.as_ref() == Some(&self.fingerprint)
+                    && entry.content.fingerprint.as_ref() == Some(&self.pcm.fingerprint)
             });
         self.schedule.write(if matches_track {
             session.playback_schedule()
@@ -232,10 +273,11 @@ impl Audio {
     }
 
     pub(super) fn readiness(&self, target: PosMs) -> SetReady {
-        let ready = target <= self.duration;
+        let duration = self.pcm.duration();
+        let ready = target <= duration;
         SetReady {
             ready,
-            buffered_until: ready.then_some(self.duration),
+            buffered_until: ready.then_some(duration),
         }
     }
 
@@ -243,15 +285,16 @@ impl Audio {
         *self.reports.read()
     }
 
-    pub(super) async fn finish(self) -> AppResult<(AudioSummary, u64)> {
+    pub(super) async fn finish(self) -> AppResult<(AudioSummary, StreamEvents)> {
+        self.state.closing.store(true, Ordering::Release);
         drop(self.stream);
         let final_report = self.final_report.await?;
         // An audio backend may deliver errors from a separate listener.
-        let xruns = self.final_xruns.await?;
-        if self.failed.load(Ordering::Relaxed) {
+        let events = self.final_events.await?;
+        if self.state.failed.load(Ordering::Relaxed) {
             return Err("audio output or resampling failed".into());
         }
-        Ok((final_report, xruns))
+        Ok((final_report, events))
     }
 }
 
@@ -277,10 +320,11 @@ struct Callback {
     output_offset_ns: i64,
     updates: Output<Option<PlaybackSchedule>>,
     reports: Input<AudioReport>,
-    final_report: Option<oneshot::Sender<AudioSummary>>,
-    failed: Arc<AtomicBool>,
+    state: Arc<StreamState>,
     timing: CallbackTiming,
     renderer: Renderer,
+    // Field order ensures the renderer releases its PCM reference before notifying Audio.
+    final_report: FinalAudioReport,
 }
 
 impl Callback {
@@ -288,16 +332,16 @@ impl Callback {
         mut self,
         device: &Device,
         config: StreamConfig,
-    ) -> Result<(Stream, oneshot::Receiver<u64>), cpal::Error>
+    ) -> Result<(Stream, oneshot::Receiver<StreamEvents>), cpal::Error>
     where
         T: SizedSample + FromSample<f32>,
     {
         let channels = usize::from(config.channels);
-        let (complete, final_xruns) = oneshot::channel();
+        let (complete, final_events) = oneshot::channel();
         let mut errors = StreamErrors {
-            failed: Arc::clone(&self.failed),
-            xruns: 0,
-            final_count: Some(complete),
+            state: Arc::clone(&self.state),
+            events: StreamEvents::default(),
+            final_events: Some(complete),
         };
         let stream = device.build_output_stream(
             config,
@@ -305,7 +349,7 @@ impl Callback {
             move |error| errors.record(error.kind()),
             None,
         )?;
-        Ok((stream, final_xruns))
+        Ok((stream, final_events))
     }
 
     fn render<T: SizedSample + FromSample<f32>>(
@@ -338,7 +382,7 @@ impl Callback {
             }
             Err(()) => {
                 out.fill(T::EQUILIBRIUM);
-                self.failed.store(true, Ordering::Relaxed);
+                self.state.failed.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -346,13 +390,10 @@ impl Callback {
 
 impl Drop for Callback {
     fn drop(&mut self) {
-        // Some backends can briefly retain the callback after stream drop.
-        if let Some(sender) = self.final_report.take() {
-            let _ = sender.send(AudioSummary {
-                resampling: self.renderer.resampling,
-                timing: std::mem::take(&mut self.timing),
-            });
-        }
+        self.final_report.summary = AudioSummary {
+            resampling: self.renderer.resampling,
+            timing: std::mem::take(&mut self.timing),
+        };
     }
 }
 
@@ -363,7 +404,7 @@ fn presentation_time(now: u64, reported_delay: Duration, offset_ns: i64) -> u64 
 }
 
 struct Renderer {
-    pcm: Pcm,
+    pcm: Arc<Pcm>,
     output_rate: u32,
     active: Option<Rev>,
     drift: DriftController,
@@ -382,7 +423,7 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn new(pcm: Pcm, output_rate: u32) -> AppResult<Self> {
+    fn new(pcm: Arc<Pcm>, output_rate: u32) -> AppResult<Self> {
         let resampler = Async::new_sinc(
             f64::from(output_rate) / f64::from(pcm.rate),
             1.006,
@@ -587,7 +628,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lmp_core::message::Timeline;
+    use lmp_core::message::{Fingerprint, Timeline};
     use lmp_core::time::HostTime;
 
     #[test]
@@ -650,32 +691,74 @@ mod tests {
     }
 
     #[test]
-    fn output_xruns_are_counted_and_other_stream_errors_remain_fatal() {
-        let (complete, mut final_xruns) = oneshot::channel();
-        let failed = Arc::new(AtomicBool::new(false));
+    fn output_xruns_are_reported_and_disconnect_during_playback_is_fatal() {
+        let (complete, mut final_events) = oneshot::channel();
+        let state = Arc::new(StreamState::default());
         let mut errors = StreamErrors {
-            failed: Arc::clone(&failed),
-            xruns: 0,
-            final_count: Some(complete),
+            state: Arc::clone(&state),
+            events: StreamEvents::default(),
+            final_events: Some(complete),
         };
         errors.record(cpal::ErrorKind::Xrun);
         errors.record(cpal::ErrorKind::Xrun);
-        assert!(!failed.load(Ordering::Relaxed));
+        assert!(!state.failed.load(Ordering::Relaxed));
 
         errors.record(cpal::ErrorKind::DeviceNotAvailable);
-        assert!(failed.load(Ordering::Relaxed));
+        state.closing.store(true, Ordering::Release);
+        errors.record(cpal::ErrorKind::DeviceNotAvailable);
+        assert!(state.failed.load(Ordering::Relaxed));
         assert!(matches!(
-            final_xruns.try_recv(),
+            final_events.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
         drop(errors);
-        assert_eq!(final_xruns.try_recv().ok(), Some(2));
+        assert_eq!(
+            final_events.try_recv().ok().map(|events| events.xruns),
+            Some(2)
+        );
     }
 
-    fn fixture() -> Pcm {
+    #[test]
+    fn denial_of_realtime_scheduling_allows_playback() {
+        let (complete, mut final_events) = oneshot::channel();
+        let state = Arc::new(StreamState::default());
+        let mut errors = StreamErrors {
+            state: Arc::clone(&state),
+            events: StreamEvents::default(),
+            final_events: Some(complete),
+        };
+        errors.record(cpal::ErrorKind::RealtimeDenied);
+        assert!(!state.failed.load(Ordering::Relaxed));
+        drop(errors);
+        assert_eq!(
+            final_events
+                .try_recv()
+                .ok()
+                .map(|events| events.realtime_denied),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn closing_a_stream_allows_its_device_disconnect() {
+        let state = Arc::new(StreamState::default());
+        state.closing.store(true, Ordering::Release);
+        let mut errors = StreamErrors {
+            state: Arc::clone(&state),
+            events: StreamEvents::default(),
+            final_events: None,
+        };
+        errors.record(cpal::ErrorKind::DeviceNotAvailable);
+        assert!(!state.failed.load(Ordering::Relaxed));
+
+        errors.record(cpal::ErrorKind::StreamInvalidated);
+        assert!(state.failed.load(Ordering::Relaxed));
+    }
+
+    fn fixture() -> Arc<Pcm> {
         let mut samples = vec![-0.25; 22_050];
         samples.resize(44_100, 0.25);
-        Pcm {
+        Arc::new(Pcm {
             samples,
             channels: 1,
             rate: 44_100,
@@ -684,7 +767,7 @@ mod tests {
                 algorithm: "sha256".into(),
                 value: vec![],
             },
-        }
+        })
     }
 
     fn point(rev: u64, state: PlaybackState, at_ms: u64) -> PlaybackPoint {
@@ -814,10 +897,10 @@ mod tests {
             output_offset_ns: 0,
             updates,
             reports,
-            final_report: Some(complete),
-            failed: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(StreamState::default()),
             timing: CallbackTiming::default(),
             renderer: Renderer::new(fixture(), 48_000)?,
+            final_report: FinalAudioReport::new(complete),
         };
         callback.renderer.restart(PosMs(600));
         callback

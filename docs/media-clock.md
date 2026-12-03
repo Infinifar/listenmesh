@@ -199,3 +199,20 @@ The guest's marker 1409 decoded as another copy of 385, and marker 1416 was
 missing. The longest low-level intervals were 10.667 ms on the host and
 74.667 ms on the guest. The players reported one and 15 CPAL underruns,
 respectively.
+
+With native PipeWire and a 10 ms buffer request on both players, a third
+30-minute loopback run recorded all 60 canaries below 15 ms. An interim
+waveform check found a 5.604 ms low-level interval with two aligned
+256-frame zero runs in both channels. Both players received `SIGXCPU`
+during teardown, and the harness discarded the primary capture. A second
+recorder retained 911 paired markers from the later part of the run with
+0.146 ms P95 and a 0.375 ms longest low-level interval on either channel.
+
+The teardown failure reproduced in a short run with a 2,500-second WAV.
+Both real-time callbacks were releasing the decoded PCM at exit. Holding
+the PCM on the control side until the callback has been released let both
+players close and report their statistics with the same 5,333 µs real-time
+CPU limit. A two-minute rerun with the fix recorded all 120 marker pairs
+at 0.167 ms P95, a longest low-level interval of 0.375 ms on both channels,
+and zero CPAL underruns. The full continuity check and two-machine
+listening test are pending.

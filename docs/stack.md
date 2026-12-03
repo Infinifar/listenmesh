@@ -9,7 +9,7 @@ transport, storage) require an ADR ([CONTRIBUTING](../CONTRIBUTING.md#adr-proces
 | Item | Choice |
 |---|---|
 | Edition | Rust 2024 |
-| Development toolchain | pinned in [`rust-toolchain.toml`](../rust-toolchain.toml) (1.99.1) |
+| Development toolchain | pinned in [`rust-toolchain.toml`](../rust-toolchain.toml) |
 | MSRV | 1.88 (`workspace.package.rust-version`; driven by `quanta` 0.13 ≥ 1.87 and `proptest` 1.12 ≥ 1.88), checked in CI |
 | Safety | `#![forbid(unsafe_code)]` in every crate; `unwrap`/`expect` denied in library code |
 
@@ -91,7 +91,7 @@ The `lmp-core` crate owns the wire types, codec and timing algorithms.
 
 | Crate | Version | Role |
 |---|---|---|
-| [cpal](https://docs.rs/cpal/0.18.2/cpal/) | 0.18 | Output stream and device timing. Uses ALSA on Linux, Core Audio on macOS and WASAPI on Windows. |
+| [cpal](https://docs.rs/cpal/0.18.2/cpal/) | 0.18 | Output stream and device timing. Uses ALSA on Linux, Core Audio on macOS and WASAPI on Windows. The optional CLI feature `pipewire-audio` enables native PipeWire and RTKit scheduling on Linux. |
 | [hound](https://docs.rs/hound/3.5.1/hound/) | 3.5 | PCM WAV parsing. |
 | [ring](https://docs.rs/ring/0.17.14/ring/digest/) | 0.17 | SHA-256 for matching local copies. Already used through the QUIC TLS stack. |
 | [rubato](https://docs.rs/rubato/5.1.0/rubato/) | 5.1 | Asynchronous sinc resampling with bounded ratio changes. |

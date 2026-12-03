@@ -80,6 +80,14 @@ the buffer size to the backend when the range is unknown. The device may
 round the request. A larger buffer can absorb longer write delays and may
 increase output latency.
 
+On Linux, build with `cargo build -p lmp-cli --features pipewire-audio` to
+prefer native PipeWire when the session server is available. The build needs
+the PipeWire and D-Bus development packages and libclang alongside ALSA.
+Use `--audio track.wav --output-device pipewire:<node.name>` to select a
+specific sink. Find its `node.name` with `wpctl status -n`. The backend can
+request real-time playback scheduling via RTKit. If the request is denied,
+playback continues and the exit summary shows `realtime_denied=true`.
+
 ## Restart a room
 
 Use a fixed listening address and a private state directory when starting the

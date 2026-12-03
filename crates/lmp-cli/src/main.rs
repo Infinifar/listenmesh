@@ -52,7 +52,8 @@ const USAGE: &str = "Usage:
                 [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
   lmp join <server-addr> <room> <tls-name> <certificate.der>
            [--join-token-file <path>] [--reclaim-host]
-           [--audio <path>] [--output-offset-ms <signed-ms>] [--output-buffer-ms <ms>]
+           [--audio <path>] [--output-device <host:device>]
+           [--output-offset-ms <signed-ms>] [--output-buffer-ms <ms>]
            [--track <local-id>] [--seek-after <seconds> <position-ms>]
            [--pause-after <seconds>] [--resume-after <seconds>] [--seconds <seconds>]
   lmp join-cluster <routing-file> <room> <tls-name> <certificate-dir> [join options]
@@ -60,6 +61,7 @@ const USAGE: &str = "Usage:
 The first client becomes host. --track adds a local content reference and starts
 its room timeline. --audio plays a matching local PCM WAV, FLAC or MP3 file.
 --wav is an alias for --audio.
+--output-device selects a specific CPAL output device.
 --output-offset-ms adds a measured residual delay to the device prediction.
 --output-buffer-ms requests an audio callback buffer duration.
 A join token file contains exactly 32 raw bytes.
@@ -165,6 +167,7 @@ struct JoinOptions {
     audio: Option<PathBuf>,
     join_token_file: Option<PathBuf>,
     reclaim_host: bool,
+    output_device: Option<cpal::DeviceId>,
     output_offset_ms: Option<i32>,
     output_buffer_ms: Option<NonZeroU32>,
     track: Option<String>,
@@ -202,6 +205,9 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
             "--audio" | "--wav" => options.audio = Some(value(&mut args, &arg)?.into()),
             "--join-token-file" => options.join_token_file = Some(value(&mut args, &arg)?.into()),
             "--reclaim-host" => options.reclaim_host = true,
+            "--output-device" => {
+                options.output_device = Some(value(&mut args, &arg)?.parse()?);
+            }
             "--output-offset-ms" => {
                 options.output_offset_ms = Some(value(&mut args, &arg)?.parse()?);
             }
@@ -226,6 +232,9 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
             || options.seek.is_some())
     {
         return Err("--pause-after, --resume-after and --seek-after require --track".into());
+    }
+    if options.audio.is_none() && options.output_device.is_some() {
+        return Err("--output-device requires --audio".into());
     }
     if options.audio.is_none() && options.output_offset_ms.is_some() {
         return Err("--output-offset-ms requires --audio".into());
@@ -530,6 +539,7 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
             Audio::open(
                 pcm,
                 client.clock(),
+                options.output_device.as_ref(),
                 options.output_offset_ms.unwrap_or_default(),
                 options.output_buffer_ms,
             )
@@ -725,13 +735,17 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
         }
     }
     if let Some(audio) = audio {
-        let (summary, xruns) = audio.finish().await?;
+        let (summary, events) = audio.finish().await?;
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "audio_summary {}", summary.resampling)?;
         writeln!(
             stdout,
-            "audio_timing playing_callbacks={} output_xruns={xruns} max_callback_excess_ns={} max_callback_excess_at_ns={}",
-            summary.timing.callbacks, summary.timing.max_excess_ns, summary.timing.max_excess_at_ns,
+            "audio_timing playing_callbacks={} output_xruns={} max_callback_excess_ns={} max_callback_excess_at_ns={} realtime_denied={}",
+            summary.timing.callbacks,
+            events.xruns,
+            summary.timing.max_excess_ns,
+            summary.timing.max_excess_at_ns,
+            events.realtime_denied,
         )?;
     }
     drop(client);
@@ -820,6 +834,30 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{AppResult, join_options};
+
+    #[test]
+    fn output_device_can_be_selected_for_audio_playback() -> AppResult {
+        let host = *cpal::ALL_HOSTS.first().ok_or("missing audio backend")?;
+        let id = cpal::DeviceId::new(host, "test:device");
+        let options = join_options(
+            [
+                "--audio".into(),
+                "track.wav".into(),
+                "--output-device".into(),
+                id.to_string(),
+            ]
+            .into_iter(),
+        )?;
+        let missing_audio = join_options(["--output-device".into(), id.to_string()].into_iter())
+            .err()
+            .ok_or("output device was accepted without audio")?;
+        assert_eq!(
+            missing_audio.to_string(),
+            "--output-device requires --audio"
+        );
+        assert_eq!(options.output_device, Some(id));
+        Ok(())
+    }
 
     #[test]
     fn output_buffer_requires_audio_and_a_positive_duration() -> AppResult {

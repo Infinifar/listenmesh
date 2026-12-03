@@ -44,7 +44,7 @@ jobs:
           toolchain: ${{ env.PINNED_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libdbus-1-dev libclang-dev
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
@@ -141,7 +141,7 @@ jobs:
         with:
           toolchain: ${{ env.MSRV }}
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libdbus-1-dev libclang-dev
       # `+toolchain` overrides rust-toolchain.toml.
       - run: cargo +${{ env.MSRV }} check --workspace --all-targets --all-features --locked
       - run: cargo +${{ env.MSRV }} test --workspace --all-features --locked
