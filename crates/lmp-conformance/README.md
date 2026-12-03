@@ -133,21 +133,27 @@ For overload comparisons, record the node's `--udp-recv-buffer` request and its
 reported `udp_recv_buffer_bytes` value alongside the generator settings.
 
 For M4, give each load generator a disjoint range of the 5,000 room numbers
-using `--first-room` and the positional room count. Use 200 members per room,
-the same node address and certificate, and the same `--start-at` Unix second
-from synchronized generator clocks. Allow enough lead time to join all
-members. Distribute the generators across source IPs and keep their combined
-`--parallel-joins` at or below the node's 128 pending handshakes. Each generator
-uses the agreed start time as the room namespace. A run without `--start-at`
-uses a fresh namespace and starts after its own joins complete.
+using `--first-room` and the positional room count. Pass `--total-rooms 5000`
+to every generator. The room numbers start at zero, and each generator uses
+those global room numbers to schedule intents evenly across each round. The
+slot for a room is the same for any partition of the generators. Use 200
+members per room, the same node address and certificate, and the same
+`--start-at` Unix second from synchronized generator clocks. Allow enough lead
+time to join all members. Distribute the generators across source IPs and keep
+their combined `--parallel-joins` at or below the node's 128 pending handshakes.
+Each generator uses the agreed start time as the room namespace. A run without
+`--start-at` uses a fresh namespace and starts after its own joins complete.
 
 ```sh
-python3 -B crates/lmp-conformance/capacity_report.py --start-at "$start" \
+python3 -B crates/lmp-conformance/capacity_report.py --start-at "$start" --total-rooms 5000 \
   results/worker-*.csv
 ```
 
 The verifier pools the raw latencies and checks the node, common schedule,
-member counts and exact room/round coverage. Its defaults require 5,000 rooms
-numbered from zero, at least 200 members per room and three complete rounds.
+member counts and exact room/round coverage. `--total-rooms` requires the
+distributed CSV fields and checks the scheduled issue time of each observation.
+The defaults require 5,000 rooms numbered from zero, at least 200 members per
+room and three complete rounds. For historical CSVs, use the verifier with
+the room range and membership from that run.
 
 Licensed under either of MIT or Apache-2.0 at your option.

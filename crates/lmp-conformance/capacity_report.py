@@ -11,18 +11,26 @@ COLUMNS = [
     "node", "certificate_sha256", "start_unix_ns", "round_ms", "members",
     "room", "round", "latency_ns",
 ]
+GLOBAL_COLUMNS = [*COLUMNS, "total_rooms", "scheduled_unix_ns"]
 TARGET_NS = 50_000_000
+MAX_U32 = (1 << 32) - 1
 
 
-def measure(paths, first_room, rooms, members, rounds, start_at):
+def measure(paths, first_room, rooms, members, rounds, start_at, *, total_rooms=None):
+    end_room = first_room + rooms
+    if total_rooms is not None and not end_room <= total_rooms <= MAX_U32:
+        raise ValueError("requested range or total room count is invalid")
     schedule = None
     member_counts = {}
     observations = {}
     for path in paths:
         with path.open(encoding="utf-8", newline="") as source:
             reader = csv.DictReader(source)
-            if reader.fieldnames != COLUMNS:
+            global_schedule = reader.fieldnames == GLOBAL_COLUMNS
+            if not global_schedule and reader.fieldnames != COLUMNS:
                 raise ValueError(f"unexpected columns in {path}")
+            if total_rooms is not None and not global_schedule:
+                raise ValueError(f"missing global schedule in {path}")
             for row in reader:
                 at = f"{path}:{reader.line_num}"
                 if None in row or None in row.values():
@@ -35,11 +43,24 @@ def measure(paths, first_room, rooms, members, rounds, start_at):
                     raise ValueError(f"invalid node or schedule at {at}")
                 if start_at is not None and start != start_at * 1_000_000_000:
                     raise ValueError(f"sample differs from the requested start time at {at}")
-                if count < members or not first_room <= room < first_room + rooms:
+                if count < members or not first_room <= room < end_room:
                     raise ValueError(f"unexpected room or insufficient members at {at}")
                 if not 0 <= cycle < rounds or latency < 0:
                     raise ValueError(f"invalid round or latency at {at}")
-                current_schedule = (node, pin, start, interval)
+                planned_rooms = None
+                if global_schedule:
+                    planned_rooms = int(row["total_rooms"])
+                    if not end_room <= planned_rooms <= MAX_U32 or (
+                        total_rooms is not None and planned_rooms != total_rooms
+                    ):
+                        raise ValueError(f"unexpected total room count at {at}")
+                    start_seconds, subsecond_ns = divmod(start, 1_000_000_000)
+                    if subsecond_ns or start_seconds >= (1 << 64) or max(interval, rounds) > MAX_U32:
+                        raise ValueError(f"invalid global schedule at {at}")
+                    offset_ms = cycle * interval + room * interval // planned_rooms
+                    if int(row["scheduled_unix_ns"]) != start + offset_ms * 1_000_000:
+                        raise ValueError(f"incorrect scheduled issue time at {at}")
+                current_schedule = (node, pin, start, interval, planned_rooms)
                 if schedule is None:
                     schedule = current_schedule
                 if schedule != current_schedule or member_counts.setdefault(room, count) != count:
@@ -68,6 +89,7 @@ def main():
     parser.add_argument("samples", type=Path, nargs="+")
     parser.add_argument("--first-room", type=int, default=0)
     parser.add_argument("--rooms", type=int, default=5_000)
+    parser.add_argument("--total-rooms", type=int, help="require the global schedule for this many rooms")
     parser.add_argument("--members", type=int, default=200)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--start-at", type=int, help="expected common Unix start in seconds")
@@ -75,7 +97,10 @@ def main():
     if min(args.rooms, args.members, args.rounds) < 1 or args.first_room < 0:
         parser.error("invalid room range, membership or round count")
     try:
-        passed = measure(args.samples, args.first_room, args.rooms, args.members, args.rounds, args.start_at)
+        passed = measure(
+            args.samples, args.first_room, args.rooms, args.members, args.rounds, args.start_at,
+            total_rooms=args.total_rooms,
+        )
     except (TypeError, ValueError, OSError, csv.Error) as error:
         parser.error(str(error))
     return 0 if passed else 1

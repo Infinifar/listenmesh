@@ -215,6 +215,14 @@ at the same room count hit the local memory limit during measurement.
 A 284-room run hit a Welcome timeout during admission. A repeat using four
 parallel joins and 16 concurrent room fills completed at 7.654 ms P99 with all
 170,400 receipts. The node and generator exited normally.
+
+Four generator processes used a common global slot plan on one node. With
+192 rooms and 200 members each, the verifier pooled 576 intents at 4.902 ms
+P99. With 5,000 rooms and two members each, it verified all 15,000 scheduled
+intents at 4.938 ms P99. Two generators completed 240 rooms with 200 members
+each and produced 144,000 receipts at 4.797 ms P99. At 284 rooms with 200
+members each, the four-generator attempt hit the client silence limit during
+admission and the two-generator attempt reached the local memory guard.
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

@@ -67,6 +67,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 - Clients can opt into compact admission notifications for established room members.
 - Capacity runs can cap parallel room fills and surface disconnected clients
   while a room is still admitting its members.
+- Distributed capacity runs schedule intents by global room number and can
+  verify each slot when pooling results from separate generators.
 - Established native clients cap adaptive clock probing at 2 Hz during recent
   jitter or repeated losses.
 - Native and browser peers use separately sized tasks. Clock estimation ranks

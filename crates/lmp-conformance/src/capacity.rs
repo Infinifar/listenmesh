@@ -24,8 +24,11 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use crate::scenario::{Result, progress, require};
 
 const USAGE: &str = "Usage: lmp-conformance capacity ADDRESS TLS_NAME CERT_DER TOKEN ROOMS MEMBERS
-    [--first-room N] [--parallel-rooms N] [--parallel-joins N] [--loopback-sources N]
+    [--first-room N] [--total-rooms N] [--parallel-rooms N] [--parallel-joins N]
+    [--loopback-sources N]
     [--rounds N] [--round-ms N] [--start-at UNIX_SECONDS] [--samples CSV]";
+const SAMPLE_COLUMNS: &str =
+    "node,certificate_sha256,start_unix_ns,round_ms,members,room,round,latency_ns";
 const TARGET: Duration = Duration::from_millis(50);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 const LIVENESS_TAIL: Duration = Duration::from_secs(5);
@@ -41,6 +44,7 @@ struct Config {
     rooms: u32,
     members: usize,
     first_room: u64,
+    total_rooms: Option<u32>,
     parallel_rooms: usize,
     parallel_joins: usize,
     loopback_sources: u8,
@@ -77,6 +81,7 @@ impl Config {
             rooms: string(rooms)?.parse()?,
             members: string(members)?.parse()?,
             first_room: 0,
+            total_rooms: None,
             parallel_rooms: usize::MAX,
             parallel_joins: 48,
             loopback_sources: 0,
@@ -91,6 +96,7 @@ impl Config {
             };
             match name.to_str() {
                 Some("--first-room") => config.first_room = string(value)?.parse()?,
+                Some("--total-rooms") => config.total_rooms = Some(string(value)?.parse()?),
                 Some("--parallel-rooms") => config.parallel_rooms = string(value)?.parse()?,
                 Some("--parallel-joins") => config.parallel_joins = string(value)?.parse()?,
                 Some("--loopback-sources") => config.loopback_sources = string(value)?.parse()?,
@@ -105,13 +111,20 @@ impl Config {
             config.rooms > 0 && config.members > 0 && config.members <= Semaphore::MAX_PERMITS,
             "rooms and members must be positive and fit the runner's counters",
         )?;
-        require(
-            config
-                .first_room
-                .checked_add(u64::from(config.rooms))
-                .is_some(),
-            "room range overflows",
-        )?;
+        let end_room = config
+            .first_room
+            .checked_add(u64::from(config.rooms))
+            .ok_or("room range overflows")?;
+        if let Some(total) = config.total_rooms {
+            require(
+                config.start_at.is_some(),
+                "--total-rooms requires --start-at",
+            )?;
+            require(
+                end_room <= u64::from(total),
+                "room range exceeds --total-rooms",
+            )?;
+        }
         require(
             config.parallel_joins > 0 && config.parallel_joins <= Semaphore::MAX_PERMITS,
             "invalid parallel join count",
@@ -333,7 +346,6 @@ fn peer_stopped(
 
 struct Room {
     number: u64,
-    index: u32,
     members: usize,
     rev: Rev,
     commands: mpsc::Sender<PlayAction>,
@@ -422,7 +434,6 @@ impl Room {
         }
         Ok(Self {
             number,
-            index,
             members: count,
             rev,
             commands,
@@ -476,14 +487,11 @@ impl Room {
     }
 
     async fn measure(mut self, schedule: Schedule) -> Result<(u64, Vec<Duration>)> {
-        let offset =
-            u64::from(schedule.round_ms) * u64::from(self.index) / u64::from(schedule.rooms);
-        let first = schedule.start + Duration::from_millis(offset);
         let interval = Duration::from_millis(u64::from(schedule.round_ms));
         let mut seen = vec![false; self.members];
         let mut samples = Vec::with_capacity(usize::try_from(schedule.rounds)?);
         for round in 0..schedule.rounds {
-            let issued_at = first + interval * round;
+            let issued_at = schedule.start + schedule.issue_offset(self.number, round);
             self.stay_connected(issued_at).await?;
             let deadline = issued_at + interval.min(SAMPLE_TIMEOUT);
             match timeout_at(deadline, self.measure_intent(round, issued_at, &mut seen)).await {
@@ -508,6 +516,7 @@ struct Schedule {
     start: Instant,
     end: Instant,
     start_unix_ns: u128,
+    first_room: u64,
     rooms: u32,
     rounds: u32,
     round_ms: u32,
@@ -543,10 +552,18 @@ impl Schedule {
             start,
             end,
             start_unix_ns: wall_start.duration_since(UNIX_EPOCH)?.as_nanos(),
-            rooms: config.rooms,
+            first_room: config.total_rooms.map_or(config.first_room, |_| 0),
+            rooms: config.total_rooms.unwrap_or(config.rooms),
             rounds: config.rounds,
             round_ms: config.round_ms,
         })
+    }
+
+    fn issue_offset(self, room: u64, round: u32) -> Duration {
+        let index = room - self.first_room;
+        let interval = u64::from(self.round_ms);
+        let slot = interval * index / u64::from(self.rooms);
+        Duration::from_millis(interval * u64::from(round) + slot)
     }
 }
 
@@ -562,10 +579,12 @@ fn write_samples(
         .unwrap_or(Path::new("."));
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     let mut file = BufWriter::new(staged.as_file_mut());
-    writeln!(
-        file,
-        "node,certificate_sha256,start_unix_ns,round_ms,members,room,round,latency_ns"
-    )?;
+    let total_rooms = load.config.total_rooms;
+    if total_rooms.is_some() {
+        writeln!(file, "{SAMPLE_COLUMNS},total_rooms,scheduled_unix_ns")?;
+    } else {
+        writeln!(file, "{SAMPLE_COLUMNS}")?;
+    }
     let metadata = format!(
         "{},{},{},{},{}",
         load.config.address,
@@ -576,7 +595,14 @@ fn write_samples(
     );
     for (room, times) in samples {
         for (round, sample) in times.iter().enumerate() {
-            writeln!(file, "{metadata},{room},{round},{}", sample.as_nanos())?;
+            write!(file, "{metadata},{room},{round},{}", sample.as_nanos())?;
+            if let Some(total) = total_rooms {
+                let round = u32::try_from(round)?;
+                let scheduled =
+                    schedule.start_unix_ns + schedule.issue_offset(*room, round).as_nanos();
+                write!(file, ",{total},{scheduled}")?;
+            }
+            writeln!(file)?;
         }
     }
     file.flush()?;

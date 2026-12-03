@@ -76,6 +76,7 @@ jobs:
         with:
           fetch-depth: 0
       - run: python3 -B crates/lmp-conformance/validate.py
+      - run: python3 -B crates/lmp-conformance/test_capacity_report.py
       - name: Check wire changes against the protocol specification
         if: github.event_name != 'workflow_dispatch'
         env:
