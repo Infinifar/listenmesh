@@ -214,5 +214,12 @@ the PCM on the control side until the callback has been released let both
 players close and report their statistics with the same 5,333 µs real-time
 CPU limit. A two-minute rerun with the fix recorded all 120 marker pairs
 at 0.167 ms P95, a longest low-level interval of 0.375 ms on both channels,
-and zero CPAL underruns. The full continuity check and two-machine
-listening test are pending.
+and zero CPAL underruns.
+
+In a later 30-minute run with the fix, PulseAudio and native PipeWire
+recorders captured the same virtual monitor from before playback started.
+Both players closed normally, and all 60 canaries were below 15 ms. Each
+recording contained all 1,800 marker pairs at 0.167 ms P95. After alignment,
+both recordings contained the same 256 consecutive zero frames on both
+channels. The 5.333 ms gap exceeded the continuity limit. The two-machine
+listening test is pending.

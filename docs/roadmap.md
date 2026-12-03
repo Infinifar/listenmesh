@@ -53,7 +53,11 @@ configured membership cap still fits the wire limit. If a guest joins with a
 future timeline in its snapshot, it waits for that anchor before rendering.
 The audio demo preloads a matching local WAV, schedules rendering against CPAL's
 predicted output times, and uses rubato to apply the drift controller's bounded
-rate corrections. The two-machine analog exit test is pending.
+rate corrections. A 10-minute Tailscale run between two Linux machines
+exercised late join, pause, resume and forward seek. Both local digital
+recordings contained all 612 expected shared markers. The longest low-level
+interval in the checked playback ranges was 0.375 ms on each machine.
+The two-machine exit test with a shared analog recorder is pending.
 See the [CLI demo](../crates/lmp-cli/README.md) for launching separate processes.
 
 Acceptance criteria:
@@ -188,7 +192,9 @@ and playback checks against a library built with Rust 1.100.1. Android
 libraries build for arm64-v8a and x86_64.
 
 [`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
-package. Publication to crates.io is pending.
+package. The unpacked archive passes 49 tests outside the workspace, and a
+fresh consumer builds against it with an empty Cargo cache. Publication to
+crates.io is pending.
 
 The [capacity runner](../crates/lmp-conformance/README.md#measure-capacity-on-one-node)
 drives real QUIC client sessions and checks every member's applied timeline.
