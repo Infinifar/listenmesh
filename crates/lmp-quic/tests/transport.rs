@@ -2,11 +2,13 @@
 
 use std::error::Error;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use lmp_core::codec::MAX_MESSAGE_SIZE;
 use lmp_quic::{
     FrameError, client_endpoint, has_lmp_alpn, read_frame, server_endpoint, write_frame,
+    write_shared_frame,
 };
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use quinn::{Connection, Endpoint, ReadExactError};
@@ -69,6 +71,41 @@ async fn one_stream_carries_multiple_frames_and_datagrams_stay_separate()
             Some(b"last".as_slice())
         );
         assert_eq!(read_frame(&mut recv).await?, None);
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn control_send_buffer_retains_the_shared_frame() -> Result<(), Box<dyn Error>> {
+    let (client, server) = loopback_pair().await?;
+    tokio::time::timeout(TIMEOUT, async {
+        let (mut send, _) = client.open_bi().await?;
+        assert!(matches!(
+            write_shared_frame(&mut send, Arc::from([])).await,
+            Err(FrameError::Empty)
+        ));
+        assert!(matches!(
+            write_shared_frame(&mut send, vec![7; MAX_MESSAGE_SIZE + 1].into()).await,
+            Err(FrameError::TooLarge { .. })
+        ));
+
+        let payload: Arc<[u8]> = vec![13; MAX_MESSAGE_SIZE].into();
+        write_shared_frame(&mut send, Arc::clone(&payload)).await?;
+        // The current-thread runtime cannot drive the peer until this task yields.
+        assert_eq!(Arc::strong_count(&payload), 2);
+        write_frame(&mut send, b"last").await?;
+        send.finish()?;
+
+        let (_, mut recv) = server.accept_bi().await?;
+        assert_eq!(read_frame(&mut recv).await?.as_deref(), Some(&*payload));
+        assert_eq!(
+            read_frame(&mut recv).await?.as_deref(),
+            Some(b"last".as_slice())
+        );
+        assert_eq!(read_frame(&mut recv).await?, None);
+        assert_eq!(send.stopped().await?, None);
+        assert_eq!(Arc::strong_count(&payload), 1);
         Ok(())
     })
     .await?

@@ -11,7 +11,9 @@ pub use endpoint::{
     ALPN, EndpointError, client_endpoint, has_lmp_alpn, server_endpoint,
     server_endpoint_with_udp_recv_buffer,
 };
-pub use frame::{FrameError, read_frame, read_stream_frame, write_frame, write_stream_frame};
+pub use frame::{
+    FrameError, read_frame, read_stream_frame, write_frame, write_shared_frame, write_stream_frame,
+};
 pub use membership::{
     MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESUME_EXPIRED_CLOSE_CODE,
     SUPERSEDED_CLOSE_CODE,

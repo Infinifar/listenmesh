@@ -18,7 +18,7 @@ use lmp_quic::{
     ADMISSION_RATE_LIMITED_CLOSE_CODE, CONTROL_RATE_LIMITED_CLOSE_CODE, DEFAULT_RESTART_RETRY_MS,
     MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESTART_CLOSE_CODE,
     RESUME_EXPIRED_CLOSE_CODE, ROOM_ROUTE_EXTENSION, SUPERSEDED_CLOSE_CODE, decode_probe_datagram,
-    decode_room_route, has_lmp_alpn, read_frame, write_frame,
+    decode_room_route, has_lmp_alpn, read_frame, write_shared_frame,
 };
 use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream, VarInt};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -1022,7 +1022,7 @@ async fn write_control(
             return;
         };
         if !matches!(
-            timeout(CONTROL_WRITE_TIMEOUT, write_frame(&mut send, &frame)).await,
+            timeout(CONTROL_WRITE_TIMEOUT, write_shared_frame(&mut send, frame)).await,
             Ok(Ok(()))
         ) {
             return;
@@ -1032,7 +1032,7 @@ async fn write_control(
 
 async fn finish_control(send: &mut SendStream, frames: RestartFrames) {
     for frame in frames {
-        if write_frame(send, &frame).await.is_err() {
+        if write_shared_frame(send, frame).await.is_err() {
             return;
         }
     }

@@ -71,6 +71,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   jitter or repeated losses.
 - Native and browser peers use separately sized tasks. Clock estimation ranks
   indices into the observation window to reduce per-session heap use.
+- Native QUIC send buffers share the room's encoded control frames during
+  normal broadcasts and planned restarts.
 
 ### Fixed
 

@@ -31,6 +31,7 @@ No async runtime is used in M0.
 | Crate | Version | Role |
 |---|---|---|
 | [quinn](https://docs.rs/quinn/0.11.12/quinn/) | 0.11 | QUIC streams and datagrams with rustls and ring. |
+| [bytes](https://docs.rs/bytes/1.12.1/bytes/) | 1.9+ | Shares encoded room broadcasts with Quinn's send buffers. Quinn already uses this crate. |
 | [socket2](https://docs.rs/socket2/0.6.5/socket2/) | 0.6 | Requests and reads the kernel UDP receive buffer size when native node operators configure it. Quinn already uses this crate. |
 | [tokio](https://docs.rs/tokio/1.54.1/tokio/) | 1.x | Transport tasks, timers and bounded channels. |
 | [rcgen](https://docs.rs/rcgen/0.13.2/rcgen/) | 0.13 | Ephemeral LAN demo certificates and test certificates. |

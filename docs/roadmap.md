@@ -200,6 +200,12 @@ completed 256 rooms with 200 members each and measured 7.042 ms and 7.129 ms
 P99. Each run sent 768 intents, collected all 153,600 member receipts, and
 exited normally. At 264 rooms with 200 members each, all 792 intents completed
 at 20.799 ms P99. The harness hit its local memory limit during client shutdown.
+Sharing encoded control payloads with Quinn's send buffers reduced the sampled
+growth in node live heap at disconnect from 185 MiB to 56 MiB at 38,400
+connections. The following unprofiled 264-room run completed at 16.485 ms P99.
+A 272-room run connected 54,400 members, collected all 163,200 receipts for 816
+intents, and measured 11.915 ms P99. The node and generator exited normally in
+both runs.
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

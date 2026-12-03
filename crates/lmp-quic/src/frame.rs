@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use bytes::Bytes;
 use lmp_core::codec::MAX_MESSAGE_SIZE;
 use quinn::{ReadExactError, RecvStream, SendStream, WriteError};
 use tokio::io::{self, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -92,6 +95,24 @@ pub async fn write_frame(stream: &mut SendStream, payload: &[u8]) -> Result<(), 
     let (prefix, width) = checked_prefix(payload.len())?;
     stream.write_all(&prefix[4 - width..]).await?;
     stream.write_all(payload).await?;
+    Ok(())
+}
+
+/// Writes a control frame while sharing its payload with the QUIC send buffer.
+/// A cancelled write may have sent part of a frame. Close the stream if the
+/// write is cancelled.
+/// # Errors
+/// Returns the same errors as [`write_frame`].
+pub async fn write_shared_frame(
+    stream: &mut SendStream,
+    payload: Arc<[u8]>,
+) -> Result<(), FrameError> {
+    let (prefix, width) = checked_prefix(payload.len())?;
+    let mut chunks = [
+        Bytes::copy_from_slice(&prefix[4 - width..]),
+        Bytes::from_owner(payload),
+    ];
+    stream.write_all_chunks(&mut chunks).await?;
     Ok(())
 }
 

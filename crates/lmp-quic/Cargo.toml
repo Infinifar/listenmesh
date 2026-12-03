@@ -13,6 +13,7 @@ categories.workspace = true
 publish = false
 
 [dependencies]
+bytes.workspace = true
 lmp-core.workspace = true
 quinn.workspace = true
 socket2.workspace = true
