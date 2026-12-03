@@ -38,12 +38,14 @@ document in the room can reconnect with its existing member ID and secret.
 ## Loopback verification
 
 The browser test launches Chromium, generates an isolated TLS identity and
-tests both transports in one room. It runs the WebSocket client through a
-TCP-only local forwarder, checks restart code 1012 and confirms both members
-can rejoin through WebSocket. It also checks WebSocket recovery from a dropped
-and a silent TCP link. A separate case drops only a playing guest's UDP path
-and checks that it recovers the same membership and timeline over WebSocket
-within 10 seconds while the host stays connected.
+tests both transports in one room. The Linux CI job runs these protocol checks
+with the runner's Chrome and the locked Playwright dependency. It runs the
+WebSocket client through a TCP-only local forwarder, checks restart code 1012
+and confirms both members can rejoin through WebSocket. It also checks
+WebSocket recovery from a dropped and a silent TCP link. A separate case
+drops only a playing guest's UDP path and checks that it recovers the same
+membership and timeline over WebSocket within 10 seconds while the host
+stays connected.
 
 `--audio` uses the demo page in two Chromium processes and records their
 outputs in one stereo PipeWire capture. It checks late join, pause and resume,
@@ -54,7 +56,8 @@ removes its temporary audio sinks after capture.
 
 ```sh
 browser_test_dir=$(mktemp -d)
-npm install --prefix "$browser_test_dir" playwright-core
+cp tools/browser-tests/package.json tools/browser-tests/package-lock.json "$browser_test_dir/"
+npm ci --prefix "$browser_test_dir" --include=dev --ignore-scripts --no-audit --no-fund
 PLAYWRIGHT_MODULE="$browser_test_dir/node_modules/playwright-core/index.mjs" \
   CHROME_BIN=/usr/bin/google-chrome-stable node tools/m4_browser.mjs --audio
 ```

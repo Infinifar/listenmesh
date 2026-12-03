@@ -67,6 +67,16 @@ jobs:
       - name: QUIC interoperability scenarios
         if: runner.os == 'Linux'
         run: target/debug/lmp-conformance target/debug/lmp target/debug/lmp
+      - name: Chromium room interoperability
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          browser_dir=$(mktemp -d "$RUNNER_TEMP/listenmesh-browser.XXXXXX")
+          cp tools/browser-tests/package.json tools/browser-tests/package-lock.json "$browser_dir/"
+          npm ci --prefix "$browser_dir" --include=dev --ignore-scripts --no-audit --no-fund
+          chrome=$(command -v google-chrome-stable || command -v google-chrome)
+          CHROME_BIN="$chrome" PLAYWRIGHT_MODULE="$browser_dir/node_modules/playwright-core/index.mjs" \
+            node tools/m4_browser.mjs
 
   wire:
     name: Wire conformance

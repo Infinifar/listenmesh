@@ -220,6 +220,8 @@ timeline and clock estimate through WebSocket in about 8.5 seconds. A separate
 PipeWire capture of the demo pages paired all 24 expected markers across
 fallback, pause, resume and seek, with 8.812 ms maximum skew. The longest
 low-level interval during the continuous playback window was 0.375 ms.
+The Linux CI workflow includes the Chromium connection scenarios with a
+locked Playwright dependency.
 
 The [conformance harness](../crates/lmp-conformance/README.md) checks the
 canonical wire bytes with an independent Python codec. The browser codec uses
