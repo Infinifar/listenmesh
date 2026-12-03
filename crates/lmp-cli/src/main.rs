@@ -23,6 +23,7 @@ use lmp_server::quic::{serve, serve_persistent_with_policy};
 use lmp_server::room::RoomConfig;
 use lmp_server::storage::{RoomStore, ServerIdentity, WriteBehindConfig};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+use metrics_util::MetricKindMask;
 use quinn::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
@@ -259,6 +260,10 @@ fn export_metrics(addr: SocketAddr) -> AppResult {
         .collect::<Vec<_>>();
     PrometheusBuilder::new()
         .with_http_listener(addr)
+        .idle_timeout(
+            MetricKindMask::GAUGE | MetricKindMask::HISTOGRAM,
+            Some(Duration::from_secs(60 * 60)),
+        )
         .set_buckets_for_metric(Matcher::Full(DRIFT_METRIC.into()), &signed)?
         .set_buckets_for_metric(Matcher::Full(ABS_DRIFT_METRIC.into()), &absolute)?
         .install()?;

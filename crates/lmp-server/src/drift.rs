@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use lmp_core::message::{ClientId, Extension, ReportDrift, RoomId, Timeline};
 use lmp_core::time::{HostTime, Rev};
 use lmp_core::timeline::position_at;
-use metrics::{Gauge, Histogram, gauge, histogram};
+use metrics::{Label, gauge, histogram};
 
 /// Signed device position minus the expected position, in milliseconds.
 pub const DRIFT_METRIC: &str = "listenmesh_drift_ms";
@@ -44,29 +44,22 @@ pub(crate) struct DriftCanary {
     next_at: Option<HostTime>,
     request: Option<Request>,
     next_seq: u32,
-    signed: Histogram,
-    absolute: Histogram,
+    labels: [Label; 2],
     recent: BTreeMap<ClientId, Sample>,
-    median_signed: Gauge,
-    median_abs: Gauge,
-    sample_members: Gauge,
 }
 
 impl DriftCanary {
     pub(crate) fn new(room: &RoomId) -> Self {
-        let canary = Self {
+        Self {
             next_at: None,
             request: None,
             next_seq: 0,
-            signed: histogram!(DRIFT_METRIC, "room" => room.0.clone(), "profile" => "control-only"),
-            absolute: histogram!(ABS_DRIFT_METRIC, "room" => room.0.clone(), "profile" => "control-only"),
+            labels: [
+                Label::new("room", room.0.clone()),
+                Label::new("profile", "control-only"),
+            ],
             recent: BTreeMap::new(),
-            median_signed: gauge!(MEDIAN_DRIFT_METRIC, "room" => room.0.clone(), "profile" => "control-only"),
-            median_abs: gauge!(MEDIAN_ABS_DRIFT_METRIC, "room" => room.0.clone(), "profile" => "control-only"),
-            sample_members: gauge!(DRIFT_SAMPLE_MEMBERS_METRIC, "room" => room.0.clone(), "profile" => "control-only"),
-        };
-        canary.publish_medians();
-        canary
+        }
     }
 
     pub(crate) fn next_at(&self) -> Option<HostTime> {
@@ -144,8 +137,10 @@ impl DriftCanary {
         } else {
             magnitude
         };
-        self.absolute.record(f64::from(magnitude));
-        self.signed.record(f64::from(error_ms));
+        // Look up the series for each emission so it can be recreated after
+        // the exporter evicts idle metrics while this room is still active.
+        histogram!(ABS_DRIFT_METRIC, self.labels.iter()).record(f64::from(magnitude));
+        histogram!(DRIFT_METRIC, self.labels.iter()).record(f64::from(error_ms));
         self.expire_samples(now);
         // An identity contributes only its most recent measurement.
         self.recent.insert(
@@ -165,20 +160,22 @@ impl DriftCanary {
     }
 
     fn publish_medians(&self) {
-        self.sample_members.set(f64::from(
+        gauge!(DRIFT_SAMPLE_MEMBERS_METRIC, self.labels.iter()).set(f64::from(
             u32::try_from(self.recent.len()).unwrap_or(u32::MAX),
         ));
+        let signed = gauge!(MEDIAN_DRIFT_METRIC, self.labels.iter());
+        let absolute = gauge!(MEDIAN_ABS_DRIFT_METRIC, self.labels.iter());
         if self.recent.len() < MIN_MEDIAN_MEMBERS {
-            self.median_signed.set(f64::NAN);
-            self.median_abs.set(f64::NAN);
+            signed.set(f64::NAN);
+            absolute.set(f64::NAN);
             return;
         }
         let mut errors: Vec<_> = self.recent.values().map(|sample| sample.error_ms).collect();
-        self.median_signed.set(median(&mut errors));
+        signed.set(median(&mut errors));
         for error in &mut errors {
             *error = error.abs();
         }
-        self.median_abs.set(median(&mut errors));
+        absolute.set(median(&mut errors));
     }
 }
 
@@ -195,7 +192,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use lmp_core::time::{PosMs, Rate};
-    use metrics::{GaugeFn, HistogramFn};
+    use metrics::{
+        Counter, Gauge, GaugeFn, Histogram, HistogramFn, Key, KeyName, Metadata, Recorder,
+        SharedString, Unit,
+    };
 
     #[derive(Default)]
     struct Samples(Mutex<Vec<f64>>);
@@ -229,18 +229,51 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct DriftRecorder {
+        signed: Arc<Samples>,
+        absolute: Arc<Samples>,
+        median_signed: Arc<Latest>,
+        median_abs: Arc<Latest>,
+        sample_members: Arc<Latest>,
+    }
+
+    impl Recorder for DriftRecorder {
+        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+        fn register_counter(&self, _: &Key, _: &Metadata<'_>) -> Counter {
+            Counter::noop()
+        }
+
+        fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
+            match key.name() {
+                MEDIAN_DRIFT_METRIC => Gauge::from_arc(self.median_signed.clone()),
+                MEDIAN_ABS_DRIFT_METRIC => Gauge::from_arc(self.median_abs.clone()),
+                DRIFT_SAMPLE_MEMBERS_METRIC => Gauge::from_arc(self.sample_members.clone()),
+                _ => Gauge::noop(),
+            }
+        }
+
+        fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
+            match key.name() {
+                DRIFT_METRIC => Histogram::from_arc(self.signed.clone()),
+                ABS_DRIFT_METRIC => Histogram::from_arc(self.absolute.clone()),
+                _ => Histogram::noop(),
+            }
+        }
+    }
+
     #[test]
     #[allow(clippy::float_cmp)]
     fn room_medians_use_one_recent_sample_per_responder() -> Result<(), &'static str> {
-        let signed = Arc::new(Latest::default());
-        let absolute = Arc::new(Latest::default());
-        let count = Arc::new(Latest::default());
-        let mut canary = DriftCanary {
-            median_signed: Gauge::from_arc(signed.clone()),
-            median_abs: Gauge::from_arc(absolute.clone()),
-            sample_members: Gauge::from_arc(count.clone()),
-            ..DriftCanary::new(&RoomId("median-test".into()))
-        };
+        let recorder = DriftRecorder::default();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let signed = &recorder.median_signed;
+        let absolute = &recorder.median_abs;
+        let count = &recorder.sample_members;
+        let mut canary = DriftCanary::new(&RoomId("median-test".into()));
         let timeline = Timeline {
             base_host_time: HostTime(0),
             base_pos_ms: PosMs(0),
@@ -283,13 +316,11 @@ mod tests {
 
     #[test]
     fn records_one_plausible_reply_per_matching_request() -> Result<(), &'static str> {
-        let signed = Arc::new(Samples::default());
-        let absolute = Arc::new(Samples::default());
-        let mut canary = DriftCanary {
-            signed: Histogram::from_arc(signed.clone()),
-            absolute: Histogram::from_arc(absolute.clone()),
-            ..DriftCanary::new(&RoomId("test".into()))
-        };
+        let recorder = DriftRecorder::default();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let signed = &recorder.signed;
+        let absolute = &recorder.absolute;
+        let mut canary = DriftCanary::new(&RoomId("test".into()));
         let client = ClientId([1; 16]);
         let timeline = Timeline {
             base_host_time: HostTime(0),

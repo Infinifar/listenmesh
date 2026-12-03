@@ -120,6 +120,10 @@ sample. The reported expected position must match the room's active position
 over the request window, with one second of allowance for device timestamps on
 either side. The absolute error must be at most 1,000 ms.
 
+Each room's drift metrics appear after its first accepted report. During
+regular scrapes, the CLI exporter expires series with no observed update for
+one hour. A later report starts new histogram counters for an expired room.
+
 The server also exports `listenmesh_median_drift_ms` and
 `listenmesh_median_abs_drift_ms`. Each client contributes its latest
 sample from the five-minute window. Read the medians together with

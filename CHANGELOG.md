@@ -114,6 +114,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Fixed
 
+- Rooms without accepted drift reports leave no empty series in `/metrics`.
+  Regular scrapes expire idle per-room drift series.
 - `lmp-core`: saturate both clock mappings when an extreme offset or a
   degenerate inverse would overflow the intermediate sum.
 - Clamp applied clock skew to ±500 ppm and reject timelines with invalid

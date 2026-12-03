@@ -1350,6 +1350,7 @@ dependencies = [
  "lmp-quic",
  "lmp-server",
  "metrics-exporter-prometheus",
+ "metrics-util",
  "quinn",
  "rcgen",
  "redb",

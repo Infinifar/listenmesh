@@ -26,6 +26,7 @@ lmp-core.workspace = true
 lmp-quic.workspace = true
 lmp-server.workspace = true
 metrics-exporter-prometheus.workspace = true
+metrics-util.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
 ring.workspace = true

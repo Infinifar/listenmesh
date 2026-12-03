@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use std::error::Error;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -15,7 +15,8 @@ use lmp_core::message::{
 use lmp_quic::client_endpoint;
 use quinn::rustls::pki_types::CertificateDer;
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
@@ -391,8 +392,13 @@ async fn node_serves_a_room_with_udp_buffer(socket_count: Option<u8>) -> TestRes
 async fn an_empty_room_releases_its_actor_slot() -> TestResult {
     let cluster = Cluster::new()?;
     success(cluster.rebalance(false).await?)?;
+    let metrics = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let mut server = cluster
-        .start("alpha", cluster.alpha, &["--max-rooms", "1"])
+        .start(
+            "alpha",
+            cluster.alpha,
+            &["--max-rooms", "1", "--metrics-addr", &metrics.to_string()],
+        )
         .await?;
     let endpoint = endpoint(&cluster.certificate("alpha")).await?;
     let first = QuicSession::connect(
@@ -431,6 +437,21 @@ async fn an_empty_room_releases_its_actor_slot() -> TestResult {
     assert_eq!(
         second.snapshot().map(|room| room.room.0.as_str()),
         Some("second")
+    );
+    let scrape = timeout(TIMEOUT, async {
+        let mut stream = TcpStream::connect(metrics).await?;
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        Ok::<_, std::io::Error>(response)
+    })
+    .await??;
+    assert!(scrape.starts_with("HTTP/1.1 200 "), "{scrape}");
+    assert!(
+        !scrape.contains("room=\"first\"") && !scrape.contains("room=\"second\""),
+        "rooms without drift samples exported metrics:\n{scrape}"
     );
     stop(&mut server).await?;
     Ok(())

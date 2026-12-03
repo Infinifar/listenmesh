@@ -73,6 +73,7 @@ triple_buffer = "9.0.1"
 # Media decoding and diagnostics (M2).
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+metrics-util = { version = "0.20", default-features = false }
 symphonia = { version = "0.6.1", default-features = false, features = ["flac", "mp3", "id3v2"] }
 
 # Dev-only.
