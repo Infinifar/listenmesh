@@ -135,15 +135,34 @@ alongside the estimate. These samples measure device-to-timeline error. The
 acoustic capture measures the inter-device result.
 
 Generate a longer marker fixture and run the [LAN recording procedure](../crates/lmp-cli/README.md#measure-two-machines-on-a-lan)
-with continuous playback. Begin the steady-state measurement after both clients
-have joined and converged. The following example covers 1,800 shared one-second
-markers. Start the guest early enough to render marker 20 and run the host past
-marker 1819.
+with continuous playback. Save each player's stdout in a separate log. The
+following example measures 1,800 shared markers, from 41 through 1840. Start
+both players early enough for a canary to report before the window. Keep both
+players running until each log reports `rendered_ms` of at least 1841000. Stop
+them normally to save each stream's final `audio_summary`.
 
 ```sh
-python3 tools/m1_audio.py make-fixture marker-30m.wav --seconds 1840
-python3 tools/m1_audio.py compare capture.wav --expect 20:1819 --p95-limit-ms 15
+python3 -B tools/m1_audio.py make-fixture marker-30m.wav --seconds 1870
 ```
 
-Check both the diagnostic histogram and acoustic P95, and listen to the outputs
-for artifacts during slew. Record the output paths and applied calibration values.
+Keep the same room server process running. Scrape it immediately before and
+after the 30-minute steady-state window. The check uses the increase in the
+integer `le="14"` bucket to verify the strict 15 ms canary target. The paired
+recording is scored separately. The client logs must cover the full marker
+window and report cumulative slew extrema between −5,000 and +5,000 ppm. The
+extrema include the endpoints of every successful resampler ramp and survive
+seeks.
+
+```sh
+python3 -B tools/m2_check.py capture.wav --room demo --first-marker 41 \
+  --metrics-before metrics-before.txt --metrics-after metrics-after.txt \
+  --host-log host.log --guest-log guest.log
+```
+
+Listen to the outputs for artifacts during slew and record the output paths and
+applied calibration values alongside the numeric results.
+
+In a 30-minute local PipeWire run, the acoustic P95 was 0.667 ms across all
+1,800 paired markers. All 60 accepted canaries were below 15 ms and the measured
+slew range was −416 to +416 ppm on both players. The two-machine capture and
+listening check are pending.

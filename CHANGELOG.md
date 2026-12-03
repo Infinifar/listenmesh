@@ -73,6 +73,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   source addresses for runs across multiple hosts.
 - The recorded audio chaos test checks for dropouts between markers and verifies
   the playback alignment deadline after each failure.
+- The native audio client reports cumulative applied slew extrema. The M2 checker
+  verifies those extrema, canary histograms and paired recording markers.
 - Established native clients cap adaptive clock probing at 2 Hz during recent
   jitter or repeated losses.
 - Native and browser peers use separately sized tasks. Clock estimation ranks

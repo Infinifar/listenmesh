@@ -1,5 +1,6 @@
 //! Local PCM playback for the control-only LAN demo.
 
+use std::fmt;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -8,7 +9,9 @@ use std::time::Duration;
 
 use audioadapter_buffers::direct::InterleavedSlice;
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
-use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+use cpal::{
+    Device, FromSample, OutputCallbackInfo, SampleFormat, SizedSample, Stream, StreamConfig,
+};
 use lmp_client::quic::QuicSession;
 use lmp_client::session::DriftMeasurement;
 use lmp_client::timeline::{PlaybackPoint, PlaybackSchedule};
@@ -20,6 +23,7 @@ use rubato::{
     Adjustable as _, Async, FixedAsync, Resampler as _, SincInterpolationParameters,
     SincInterpolationType, WindowFunction,
 };
+use tokio::sync::oneshot;
 use triple_buffer::{Input, Output, triple_buffer};
 
 use crate::AppResult;
@@ -29,10 +33,55 @@ const BLOCK_FRAMES: usize = 256;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const DRIFT_INTERVAL_NS: u64 = 100_000_000;
 
+#[derive(Clone, Copy)]
+pub(super) struct ResamplingStats {
+    pub blocks: u64,
+    min_speed: f64,
+    max_speed: f64,
+}
+
+impl Default for ResamplingStats {
+    fn default() -> Self {
+        Self {
+            blocks: 0,
+            min_speed: 1.0,
+            max_speed: 1.0,
+        }
+    }
+}
+
+impl ResamplingStats {
+    fn record(&mut self, from_speed: f64, to_speed: f64) {
+        self.min_speed = self.min_speed.min(from_speed).min(to_speed);
+        self.max_speed = self.max_speed.max(from_speed).max(to_speed);
+        self.blocks = self.blocks.saturating_add(1);
+    }
+}
+
+impl fmt::Display for ResamplingStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ppm = |speed| (speed - 1.0) * f64::from(Rate::SCALE);
+        write!(
+            f,
+            "resampled_blocks={} slew_min_ppm={:.6} slew_max_ppm={:.6}",
+            self.blocks,
+            ppm(self.min_speed),
+            ppm(self.max_speed),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct AudioReport {
+    pub measurement: Option<DriftMeasurement>,
+    pub resampling: ResamplingStats,
+}
+
 pub(super) struct Audio {
-    _stream: Stream,
+    stream: Stream,
     schedule: Input<Option<PlaybackSchedule>>,
-    measurements: Output<Option<DriftMeasurement>>,
+    reports: Output<AudioReport>,
+    final_report: oneshot::Receiver<ResamplingStats>,
     failed: Arc<AtomicBool>,
     fingerprint: Fingerprint,
     duration: PosMs,
@@ -50,7 +99,8 @@ impl Audio {
                 cpal::BufferSize::Fixed((config.sample_rate / 100).clamp(min, max));
         }
         let (schedule, updates) = triple_buffer(&None);
-        let (reports, measurements) = triple_buffer(&None);
+        let (publish, reports) = triple_buffer(&AudioReport::default());
+        let (complete, final_report) = oneshot::channel();
         let failed = Arc::new(AtomicBool::new(false));
         let fingerprint = pcm.fingerprint.clone();
         let duration = pcm.duration();
@@ -59,7 +109,8 @@ impl Audio {
             clock,
             output_offset_ns: i64::from(output_offset_ms) * 1_000_000,
             updates,
-            reports,
+            reports: publish,
+            final_report: Some(complete),
             failed: Arc::clone(&failed),
             renderer,
         };
@@ -74,9 +125,10 @@ impl Audio {
         }?;
         stream.play()?;
         Ok(Self {
-            _stream: stream,
+            stream,
             schedule,
-            measurements,
+            reports,
+            final_report,
             failed,
             fingerprint,
             duration,
@@ -119,8 +171,17 @@ impl Audio {
         }
     }
 
-    pub(super) fn measurement(&mut self) -> Option<DriftMeasurement> {
-        *self.measurements.read()
+    pub(super) fn report(&mut self) -> AudioReport {
+        *self.reports.read()
+    }
+
+    pub(super) async fn finish(self) -> AppResult<ResamplingStats> {
+        drop(self.stream);
+        let final_report = self.final_report.await?;
+        if self.failed.load(Ordering::Relaxed) {
+            return Err("audio output or resampling failed".into());
+        }
+        Ok(final_report)
     }
 }
 
@@ -128,7 +189,8 @@ struct Callback {
     clock: MonotonicClock,
     output_offset_ns: i64,
     updates: Output<Option<PlaybackSchedule>>,
-    reports: Input<Option<DriftMeasurement>>,
+    reports: Input<AudioReport>,
+    final_report: Option<oneshot::Sender<ResamplingStats>>,
     failed: Arc<AtomicBool>,
     renderer: Renderer,
 }
@@ -142,24 +204,7 @@ impl Callback {
         let stream_failed = Arc::clone(&self.failed);
         device.build_output_stream(
             config,
-            move |out: &mut [T], info| {
-                let now = self.clock.now_ns();
-                let timestamp = info.timestamp();
-                let latency = timestamp
-                    .playback
-                    .saturating_duration_since(timestamp.callback);
-                let playback_at = presentation_time(now, latency, self.output_offset_ns);
-                let output = self
-                    .renderer
-                    .render(out, channels, playback_at, *self.updates.read());
-                match output {
-                    Ok(measurement) => self.reports.write(measurement),
-                    Err(()) => {
-                        out.fill(T::EQUILIBRIUM);
-                        self.failed.store(true, Ordering::Relaxed);
-                    }
-                }
-            },
+            move |out: &mut [T], info| self.render(out, channels, info),
             move |error| {
                 if error.kind() != cpal::ErrorKind::Xrun {
                     stream_failed.store(true, Ordering::Relaxed);
@@ -167,6 +212,42 @@ impl Callback {
             },
             None,
         )
+    }
+
+    fn render<T: SizedSample + FromSample<f32>>(
+        &mut self,
+        out: &mut [T],
+        channels: usize,
+        info: &OutputCallbackInfo,
+    ) {
+        let now = self.clock.now_ns();
+        let timestamp = info.timestamp();
+        let latency = timestamp
+            .playback
+            .saturating_duration_since(timestamp.callback);
+        let playback_at = presentation_time(now, latency, self.output_offset_ns);
+        let output = self
+            .renderer
+            .render(out, channels, playback_at, *self.updates.read());
+        match output {
+            Ok(measurement) => self.reports.write(AudioReport {
+                measurement,
+                resampling: self.renderer.resampling,
+            }),
+            Err(()) => {
+                out.fill(T::EQUILIBRIUM);
+                self.failed.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Drop for Callback {
+    fn drop(&mut self) {
+        // Some backends can briefly retain the callback after stream drop.
+        if let Some(sender) = self.final_report.take() {
+            let _ = sender.send(self.renderer.resampling);
+        }
     }
 }
 
@@ -184,6 +265,7 @@ struct Renderer {
     next_drift_at: u64,
     target_speed: f64,
     speed: f64,
+    resampling: ResamplingStats,
     resampler: Async<f32>,
     input: Vec<f32>,
     output: Vec<f32>,
@@ -220,6 +302,7 @@ impl Renderer {
             next_drift_at: 0,
             target_speed: 1.0,
             speed: 1.0,
+            resampling: ResamplingStats::default(),
             resampler,
             input,
             output,
@@ -386,6 +469,8 @@ impl Renderer {
         self.resampler
             .process_into_buffer(&input, &mut output, None)
             .map_err(|_| ())?;
+        // Rubato ramps between these speeds, so both endpoints bound the block.
+        self.resampling.record(from_speed, self.speed);
         self.output_offset = self.discard_frames.min(BLOCK_FRAMES);
         self.discard_frames -= self.output_offset;
         self.source_step = (from_speed + self.speed) * 0.5 * f64::from(self.pcm.rate)
@@ -526,6 +611,49 @@ mod tests {
             }
         }
         assert!((renderer.speed - 1.005).abs() < f64::EPSILON);
+
+        let measured = renderer.resampling;
+        assert!(measured.blocks >= 31);
+        assert!((measured.min_speed - 0.995).abs() < f64::EPSILON);
+        assert!((measured.max_speed - 1.005).abs() < f64::EPSILON);
+
+        renderer.restart(PosMs(600));
+        renderer
+            .write_audio(&mut out, 1)
+            .map_err(|()| "resampling after seek failed")?;
+        assert!(renderer.resampling.blocks > measured.blocks);
+        assert!((renderer.resampling.min_speed - measured.min_speed).abs() < f64::EPSILON);
+        assert!((renderer.resampling.max_speed - measured.max_speed).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn final_resampling_stats_arrive_when_the_callback_is_dropped() -> AppResult {
+        let (_schedule, updates) = triple_buffer(&None);
+        let (reports, _reader) = triple_buffer(&AudioReport::default());
+        let (complete, mut final_report) = oneshot::channel();
+        let mut callback = Callback {
+            clock: MonotonicClock::new(),
+            output_offset_ns: 0,
+            updates,
+            reports,
+            final_report: Some(complete),
+            failed: Arc::new(AtomicBool::new(false)),
+            renderer: Renderer::new(fixture(), 48_000)?,
+        };
+        callback.renderer.restart(PosMs(600));
+        callback
+            .renderer
+            .write_audio(&mut [0.0_f32; BLOCK_FRAMES], 1)
+            .map_err(|()| "resampling failed")?;
+        let blocks = callback.renderer.resampling.blocks;
+        assert!(blocks > 0);
+        assert!(matches!(
+            final_report.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(callback);
+        assert_eq!(final_report.await?.blocks, blocks);
         Ok(())
     }
 }

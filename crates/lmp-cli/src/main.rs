@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use lmp_client::quic::{QuicClientError, QuicSession};
-use lmp_client::session::{DriftMeasurement, Session, SessionDiagnostics};
+use lmp_client::session::{Session, SessionDiagnostics};
 use lmp_core::message::{
     ClientId, ClientMessage, Content, Intent, PlayAction, PlaybackState, RoomId, SetReady, Suggest,
 };
@@ -32,7 +32,7 @@ mod browser;
 mod cluster;
 mod media;
 
-use audio::Audio;
+use audio::{Audio, AudioReport};
 use media::Pcm;
 
 type AppResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -446,11 +446,7 @@ async fn rejoin_until_exit(
     }
 }
 
-fn print_position(
-    client: &mut QuicSession,
-    id: ClientId,
-    measurement: Option<DriftMeasurement>,
-) -> AppResult {
+fn print_position(client: &mut QuicSession, id: ClientId, audio: AudioReport) -> AppResult {
     let playhead = client.position();
     let snapshot = client.snapshot().ok_or("missing room state")?;
     let track = snapshot
@@ -473,12 +469,15 @@ fn print_position(
             snapshot.members.len()
         )?;
     }
-    if let Some(sample) = measurement {
+    if let Some(sample) = audio.measurement {
         write!(
             stdout,
             " rendered_ms={} expected_ms={} playback_at_ns={}",
             sample.rendered.0, sample.expected.0, sample.playback_at_ns,
         )?;
+    }
+    if audio.resampling.blocks != 0 {
+        write!(stdout, " {}", audio.resampling)?;
     }
     writeln!(stdout)?;
     Ok(())
@@ -595,7 +594,7 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
             );
         }
         if let Some(request) = client.take_drift_canary()
-            && let Some(sample) = audio.as_mut().and_then(Audio::measurement)
+            && let Some(sample) = audio.as_mut().and_then(|audio| audio.report().measurement)
         {
             client.reply_to_drift_canary(request, sample).await?;
         }
@@ -640,7 +639,9 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
         }
         tokio::select! {
             result = client.drive() => result?,
-            _ = status.tick() => print_position(&mut client, id, audio.as_mut().and_then(Audio::measurement))?,
+            _ = status.tick() => {
+                print_position(&mut client, id, audio.as_mut().map(Audio::report).unwrap_or_default())?;
+            }
             _ = wait_until(pause) => {
                 pause = None;
                 client.send(ClientMessage::Intent(Intent {
@@ -710,7 +711,10 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
             }
         }
     }
-    drop(audio);
+    if let Some(audio) = audio {
+        let stats = audio.finish().await?;
+        writeln!(io::stdout().lock(), "audio_summary {stats}")?;
+    }
     drop(client);
     active.endpoint.wait_idle().await;
     Ok(())
