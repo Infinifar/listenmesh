@@ -174,8 +174,10 @@ python3 -B crates/lmp-conformance/capacity_report.py --start-at "$start" --total
 The verifier pools the raw latencies and checks the node, common schedule,
 member counts and exact room/round coverage. `--total-rooms` requires the
 distributed CSV fields and checks the scheduled issue time of each observation.
-The defaults require 5,000 rooms numbered from zero, at least 200 members per
-room and three complete rounds. For historical CSVs, use the verifier with
-the room range and membership from that run.
+`--rooms` controls the range to verify and defaults to 5,000 starting from
+zero. For a complete 500-room distributed run, pass both `--rooms 500` and
+`--total-rooms 500` with that run's start time. The other defaults require at
+least 200 members per room and three complete rounds. For historical CSVs,
+use the room range and membership from that run.
 
 Licensed under either of MIT or Apache-2.0 at your option.

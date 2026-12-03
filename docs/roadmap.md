@@ -208,7 +208,9 @@ libraries build for arm64-v8a and x86_64.
 [`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
 package. The unpacked archive passes 49 tests outside the workspace on
 Rust 1.88 and 1.100.1. A fresh consumer builds against it with an empty
-Cargo cache. Publication to crates.io is pending.
+Cargo cache. `cargo publish --dry-run --locked -p lmp-core` packaged and
+verified the standalone archive with Rust 1.100.1. Publication to crates.io
+is pending.
 
 The [capacity runner](../crates/lmp-conformance/README.md#measure-capacity-on-one-node)
 drives real QUIC client sessions and checks every member's applied timeline.
@@ -334,6 +336,24 @@ admitted all 100,000 connections. The four generators collected 300,000
 member receipts for 1,500 intents. The pooled P99 was 12.457 ms, the maximum
 was 100.377 ms, and the cgroup peaked at 9.796 GiB. Node socket sampling recorded
 119,830 UDP drops, with 39,954 sampled within the 30-second measurement window.
+
+Four later 100,000-connection loopback runs kept the Rocky CPU assignment,
+load generator settings, and Rust 1.100.1 binaries fixed. They used four,
+eight, eight, then four receive sockets, each reporting a 425,984-byte buffer.
+Every run collected 300,000 member receipts for 1,500 intents and exited normally.
+
+| Receive sockets | P99 (ms) | Node drops before measurement | Node drops during measurement |
+| ---: | ---: | ---: | ---: |
+| 4 | 2.867 | 1,604 | 0 |
+| 8 | 3.120 | 950 | 0 |
+| 8 | 3.050 | 947 | 0 |
+| 4 | 3.106 | 1,057 | 724 |
+
+Socket counters were sampled every 250 ms. Across both trials per setting,
+eight sockets reduced the sampled node drops from 3,385 to 1,897. All 947
+drops in the second eight-socket trial occurred on one queue. The combined
+node and generator cgroup peaked between 9.855 and 9.860 GiB across the four
+runs.
 
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
