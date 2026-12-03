@@ -104,7 +104,7 @@ class M2RecordingTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
 
-    def capture(self, *, host_gap=False, seconds=6):
+    def capture(self, *, host_gap=False, guest_duplicate=False, seconds=6):
         fixture = self.directory / "fixture.wav"
         make_fixture(fixture, seconds, continuous=True)
         mono, rate = read_pcm(fixture, 1)
@@ -114,6 +114,8 @@ class M2RecordingTests(unittest.TestCase):
         if host_gap:
             frame = lead + rate * 27 // 10 + rate // 800
             host[frame:frame + 256] = array("h", [0]) * 256
+        if guest_duplicate:
+            guest[lead + 2 * rate:lead + 3 * rate] = mono[rate:2 * rate]
         stereo = array("h", [0]) * (2 * len(host))
         stereo[::2], stereo[1::2] = host, guest
         if sys.byteorder != "little":
@@ -138,6 +140,11 @@ class M2RecordingTests(unittest.TestCase):
 
     def test_continuity_checks_only_the_selected_playback_window(self):
         m2_check.check_recording(self.capture(), range(1, 5), 1800, check_continuity=True)
+
+    def test_duplicate_marker_reports_channel_and_both_recording_times(self):
+        path = self.capture(guest_duplicate=True)
+        with self.assertRaisesRegex(ValueError, r"right channel.*marker 1.*1\.35\d+ s.*2\.35\d+ s"):
+            m2_check.check_recording(path, range(1, 5), 1800)
 
     def test_continuity_requires_the_full_recorded_interval(self):
         path = self.capture(seconds=5)

@@ -91,7 +91,7 @@ def detect_markers(samples, rate, threshold):
         high = decode_tone(samples[i + high_start:i + high_end], rate) or 0
         marker = low + CODE_COUNT * (middle + CODE_COUNT * high)
         if marker in starts:
-            raise ValueError(f"marker {marker} occurs more than once in one channel")
+            raise ValueError(f"decoded marker {marker} at both {starts[marker] / rate:.6f} s and {i / rate:.6f} s")
         starts[marker] = i
         i += rate // 2
     return starts
@@ -130,8 +130,13 @@ def read_stereo_markers(path, threshold):
         raise ValueError("threshold must be between 1 and 32767")
     samples, rate = read_stereo(path)
     view = memoryview(samples)
-    left = detect_markers(view[::2], rate, threshold)
-    right = detect_markers(view[1::2], rate, threshold)
+    tracks = []
+    for lane, label in enumerate(("left", "right")):
+        try:
+            tracks.append(detect_markers(view[lane::2], rate, threshold))
+        except ValueError as error:
+            raise ValueError(f"{label} channel {error}") from error
+    left, right = tracks
     return samples, rate, left, right
 
 
