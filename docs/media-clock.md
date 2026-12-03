@@ -138,11 +138,12 @@ Generate a longer marker fixture and run the [LAN recording procedure](../crates
 with continuous playback. Save each player's stdout in a separate log. The
 following example measures 1,800 shared markers, from 41 through 1840. Start
 both players early enough for a canary to report before the window. Keep both
-players running until each log reports `rendered_ms` of at least 1841000. Stop
-them normally to save each stream's final `audio_summary`.
+players running until each log reports `rendered_ms` of at least 1842000 and
+record at least 30 minutes after the first measured marker on both channels.
+Stop the players normally to save each stream's final `audio_summary`.
 
 ```sh
-python3 -B tools/m1_audio.py make-fixture marker-30m.wav --seconds 1870
+python3 -B tools/m1_audio.py make-fixture marker-30m.wav --seconds 1870 --continuous
 ```
 
 Keep the same room server process running. Scrape it immediately before and
@@ -154,13 +155,17 @@ extrema include the endpoints of every successful resampler ramp and survive
 seeks.
 
 ```sh
-python3 -B tools/m2_check.py capture.wav --room demo --first-marker 41 \
+python3 -B tools/m2_check.py capture.wav --room demo --first-marker 41 --check-continuity \
   --metrics-before metrics-before.txt --metrics-after metrics-after.txt \
   --host-log host.log --guest-log guest.log
 ```
 
-Listen to the outputs for artifacts during slew and record the output paths and
-applied calibration values alongside the numeric results.
+The continuous fixture includes a quiet 200 Hz reference between markers.
+The continuity check reports each channel's longest interval below 128 in
+signed 16-bit sample amplitude. It fails when that interval reaches one
+reference period of 5 ms. Check the recorder gain so it captures the reference,
+listen for artifacts during slew, and record the output paths and applied
+calibration values alongside the numeric results.
 
 The `audio_timing` exit line counts playback callbacks and output underrun
 notifications received from CPAL over the life of the stream. The maximum
@@ -176,5 +181,6 @@ In a 30-minute run with two local PipeWire outputs, the recorded P95 was 0.667 m
 across all 1,800 paired markers. All 60 accepted canaries were below 15 ms and
 the applied slew range was −416 to +416 ppm on both players. The host channel
 had a single 256-frame gap (5.333 ms at 48 kHz). Pausing the host process in a
-separate controlled run reproduced that gap length. The cause of the original
-gap and the two-machine capture and listening check are pending.
+separate controlled run reproduced that gap length. The continuity check
+flags that interval in the original capture. The cause of the gap and the
+two-machine capture and listening check are pending.

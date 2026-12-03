@@ -19,7 +19,8 @@ import time
 import wave
 
 from m1_audio import (
-    SAMPLE_RATE, SKEW_LIMIT_MS, compare_markers, decode_tone, detect_markers, make_fixture, read_pcm, tone,
+    SAMPLE_RATE, SKEW_LIMIT_MS, compare_markers, decode_tone, detect_markers,
+    longest_quiet_run, make_fixture, read_pcm, tone,
 )
 
 
@@ -105,14 +106,7 @@ def event_cues(samples, rate):
 
 
 def verify_continuity(samples, rate, lane):
-    longest = 0
-    silent = 0
-    for sample in samples:
-        if abs(sample) < SILENCE_THRESHOLD:
-            silent += 1
-            longest = max(longest, silent)
-        else:
-            silent = 0
+    _, longest = longest_quiet_run(samples, SILENCE_THRESHOLD)
     milliseconds = longest * 1000 / rate
     if milliseconds >= SILENCE_LIMIT_MS:
         raise AssertionError(f"Player {lane} went silent for {milliseconds:.3f} ms")

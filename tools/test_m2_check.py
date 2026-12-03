@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 """Check the numeric gates for a saved M2 acceptance run."""
 
+from array import array
 from decimal import Decimal
 import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
+import wave
 
+import m2_check
+from m1_audio import SAMPLE_RATE, make_fixture, read_pcm
 from m2_check import canary_stats, resampling_stats
 
 
@@ -88,6 +96,59 @@ class M2CheckTests(unittest.TestCase):
             resampling_stats(log(*good_status, high=5001), 41)
         with self.assertRaisesRegex(ValueError, "rendered positions.*marker window"):
             resampling_stats(log(good_status[0], status(1_800_000, 345_000)), 41)
+
+
+class M2RecordingTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def capture(self, *, host_gap=False, seconds=6):
+        fixture = self.directory / "fixture.wav"
+        make_fixture(fixture, seconds, continuous=True)
+        mono, rate = read_pcm(fixture, 1)
+        lead = rate // 10
+        host = array("h", [0]) * lead + mono
+        guest = host[:]
+        if host_gap:
+            frame = lead + rate * 27 // 10 + rate // 800
+            host[frame:frame + 256] = array("h", [0]) * 256
+        stereo = array("h", [0]) * (2 * len(host))
+        stereo[::2], stereo[1::2] = host, guest
+        if sys.byteorder != "little":
+            stereo.byteswap()
+        path = self.directory / "capture.wav"
+        with wave.open(str(path), "wb") as wav:
+            wav.setparams((2, 2, rate, 0, "NONE", ""))
+            wav.writeframes(stereo.tobytes())
+        return path
+
+    def test_fixture_command_can_include_the_continuous_reference(self):
+        path = self.directory / "fixture.wav"
+        result = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).with_name("m1_audio.py")),
+             "make-fixture", str(path), "--seconds", "1", "--continuous"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        samples, rate = read_pcm(path, 1)
+        self.assertEqual(rate, SAMPLE_RATE)
+        self.assertGreater(max(samples[:rate // 4]), 128)
+
+    def test_continuity_checks_only_the_selected_playback_window(self):
+        m2_check.check_recording(self.capture(), range(1, 5), 1800, check_continuity=True)
+
+    def test_continuity_requires_the_full_recorded_interval(self):
+        path = self.capture(seconds=5)
+        with self.assertRaisesRegex(ValueError, "full continuity window"):
+            m2_check.check_recording(path, range(1, 5), 1800, check_continuity=True)
+
+    def test_continuity_rejects_the_observed_gap_with_perfect_marker_skew(self):
+        path = self.capture(host_gap=True)
+        m2_check.check_recording(path, range(1, 5), 1800)
+        with self.assertRaisesRegex(ValueError, "host.*5\\.333 ms"):
+            m2_check.check_recording(path, range(1, 5), 1800, check_continuity=True)
 
 
 if __name__ == "__main__":

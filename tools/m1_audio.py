@@ -10,6 +10,7 @@ import wave
 from pathlib import Path
 
 SAMPLE_RATE = 48_000
+PILOT_HZ = 200
 CODE_COUNT = 32
 MARKER_COUNT = CODE_COUNT**3
 BASE_HZ = 500
@@ -36,12 +37,12 @@ def make_fixture(path, seconds, *, continuous=False):
     tones = [tone(code) for code in range(CODE_COUNT)]
     background = bytes(2 * SAMPLE_RATE)
     if continuous:
-        period = SAMPLE_RATE // 200
+        period = SAMPLE_RATE // PILOT_HZ
         # Keep the background below the coded-marker detection threshold.
         pilot = array.array("h", (round(700 * math.sin(math.tau * i / period)) for i in range(period)))
         if sys.byteorder != "little":
             pilot.byteswap()
-        background = pilot.tobytes() * 200
+        background = pilot.tobytes() * PILOT_HZ
     prefix = background[:2 * (SAMPLE_RATE // 4)]
     gap = background[:2 * (SAMPLE_RATE // 100)]
     suffix = background[:2 * SAMPLE_RATE - len(prefix) - len(gap) - 2 * len(tones[0])]
@@ -124,17 +125,35 @@ def read_stereo(path):
     return read_pcm(path, 2)
 
 
-def compare(path, ranges, threshold, p95_limit_ms):
+def read_stereo_markers(path, threshold):
     if not 1 <= threshold <= 32_767:
         raise ValueError("threshold must be between 1 and 32767")
+    samples, rate = read_stereo(path)
+    view = memoryview(samples)
+    left = detect_markers(view[::2], rate, threshold)
+    right = detect_markers(view[1::2], rate, threshold)
+    return samples, rate, left, right
+
+
+def longest_quiet_run(samples, threshold):
+    best_start = longest = quiet = 0
+    for frame, sample in enumerate(samples):
+        if abs(sample) < threshold:
+            quiet += 1
+            if quiet > longest:
+                best_start, longest = frame + 1 - quiet, quiet
+        else:
+            quiet = 0
+    return best_start, longest
+
+
+def compare(path, ranges, threshold, p95_limit_ms):
     if p95_limit_ms is not None and (not math.isfinite(p95_limit_ms) or p95_limit_ms <= 0):
         raise ValueError("P95 limit must be finite and positive")
     expected = [marker for interval in ranges for marker in interval]
     if not expected or expected != sorted(set(expected)):
         raise ValueError("expected marker ranges must be disjoint and in playback order")
-    samples, rate = read_stereo(path)
-    left = detect_markers(samples[::2], rate, threshold)
-    right = detect_markers(samples[1::2], rate, threshold)
+    _, rate, left, right = read_stereo_markers(path, threshold)
     return compare_markers(left, right, rate, expected, (interval.start for interval in ranges), p95_limit_ms)
 
 
@@ -177,6 +196,7 @@ def main():
     make = commands.add_parser("make-fixture", help="write a mono PCM WAV with one coded marker per second")
     make.add_argument("path", type=Path)
     make.add_argument("--seconds", type=int, default=675)
+    make.add_argument("--continuous", action="store_true", help="add a quiet 200 Hz reference tone")
     check = commands.add_parser("compare", help="measure shared markers in a single stereo recording")
     check.add_argument("path", type=Path)
     check.add_argument("--expect", type=marker_range, action="append", required=True, metavar="START:END")
@@ -185,7 +205,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "make-fixture":
-            make_fixture(args.path, args.seconds)
+            make_fixture(args.path, args.seconds, continuous=args.continuous)
             return 0
         return compare(args.path, args.expect, args.threshold, args.p95_limit_ms)
     except (OSError, ValueError, EOFError, wave.Error) as error:

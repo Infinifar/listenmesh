@@ -81,6 +81,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   verifies those extrema, canary histograms and paired recording markers.
 - The native audio client's exit summary reports playback callback timing and
   CPAL underrun notifications.
+- M2 capture checks can verify a full continuity window from a fixture with a
+  continuous reference tone.
 - Established native clients cap adaptive clock probing at 2 Hz during recent
   jitter or repeated losses.
 - Native and browser peers use separately sized tasks. Clock estimation ranks

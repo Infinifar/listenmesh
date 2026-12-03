@@ -9,12 +9,13 @@ import re
 import sys
 import wave
 
-from m1_audio import MARKER_COUNT, compare
+from m1_audio import MARKER_COUNT, PILOT_HZ, compare_markers, longest_quiet_run, read_stereo_markers
 
 
 MARKERS = 1800
 P95_LIMIT_MS = 15
 SLEW_LIMIT_PPM = 5000
+REFERENCE_THRESHOLD = 128
 HISTOGRAM = re.compile(r"listenmesh_abs_drift_ms_(bucket|count)\{(.*)\}\s+(\S+)")
 LABEL = re.compile(r'([a-zA-Z_][a-zA-Z_0-9]*)=("(?:[^"\\]|\\.)*")')
 PPM = r"(-?\d+(?:\.\d+)?)"
@@ -109,6 +110,30 @@ def resampling_stats(log, first_marker):
     return blocks, low, high
 
 
+def check_recording(path, markers, threshold, *, check_continuity=False):
+    samples, rate, left, right = read_stereo_markers(path, threshold)
+    if compare_markers(left, right, rate, markers, [markers[0]], P95_LIMIT_MS) != 0:
+        raise ValueError(f"recorded playback P95 reached {P95_LIMIT_MS} ms")
+    if not check_continuity:
+        return
+
+    view = memoryview(samples)
+    failures = []
+    for lane, (label, onsets) in enumerate((("host", left), ("guest", right))):
+        start = onsets[markers[0]]
+        end = max(start + len(markers) * rate, onsets[markers[-1]] + rate // 4)
+        if end > len(view) // 2:
+            raise ValueError(f"{label} recording ends before the full continuity window")
+        offset, frames = longest_quiet_run(view[lane + start * 2:lane + end * 2:2], REFERENCE_THRESHOLD)
+        duration_ms = frames * 1000 / rate
+        at_seconds = (start + offset) / rate
+        print(f"{label} longest_low_level_ms={duration_ms:.3f} at_seconds={at_seconds:.6f}")
+        if frames * PILOT_HZ >= rate:
+            failures.append(f"{label} recording stayed below the reference threshold for {duration_ms:.3f} ms")
+    if failures:
+        raise ValueError(" and ".join(failures))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
@@ -119,6 +144,7 @@ def main():
     parser.add_argument("--guest-log", required=True, type=Path)
     parser.add_argument("--first-marker", type=int, default=41)
     parser.add_argument("--threshold", type=int, default=1800)
+    parser.add_argument("--check-continuity", action="store_true", help="check a capture of the continuous fixture")
     args = parser.parse_args()
     if not 0 <= args.first_marker <= MARKER_COUNT - MARKERS:
         parser.error(f"--first-marker must leave room for {MARKERS} markers")
@@ -135,8 +161,7 @@ def main():
             blocks, low, high = resampling_stats(path.read_text(encoding="utf-8"), args.first_marker)
             print(f"{label} resampled_blocks={blocks} slew_min_ppm={low} slew_max_ppm={high}")
         markers = range(args.first_marker, args.first_marker + MARKERS)
-        if compare(args.capture, [markers], args.threshold, P95_LIMIT_MS) != 0:
-            raise ValueError(f"recorded playback P95 reached {P95_LIMIT_MS} ms")
+        check_recording(args.capture, markers, args.threshold, check_continuity=args.check_continuity)
     except (OSError, ValueError, InvalidOperation, EOFError, wave.Error) as error:
         print(f"m2_check: {error}", file=sys.stderr)
         return 1
