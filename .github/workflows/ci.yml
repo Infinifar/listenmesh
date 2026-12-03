@@ -124,6 +124,21 @@ jobs:
       - run: python3 -B sdk/smoke.py swift
       - run: python3 -B sdk/smoke.py kotlin --jna "$RUNNER_TEMP/jna.jar"
 
+  sdk_ios:
+    name: iOS SDK application
+    # The XCFramework contains an ARM64 simulator slice.
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.PINNED_TOOLCHAIN }}
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 -B sdk/build.py --ios
+      - run: python3 -B sdk/smoke.py ios
+
   doc:
     name: rustdoc
     runs-on: ubuntu-latest

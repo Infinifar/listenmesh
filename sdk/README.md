@@ -140,3 +140,29 @@ python3 -B sdk/smoke.py kotlin --jna /path/to/jna-5.18.1.jar
 Each test compiles a separate consumer, runs the accepted and rejected wire
 vectors, and checks clock mapping, timeline projection and the drift controller.
 The CI suite runs both host consumers on Linux.
+
+On an Apple Silicon Mac with Xcode and an iPhone simulator runtime, build the
+iOS package and run its application test.
+
+```sh
+python3 -B sdk/build.py --ios
+python3 -B sdk/smoke.py ios
+```
+
+The application consumes the local Swift package and runs the same Swift
+checks. The test links an unsigned device build, then builds and launches
+the app on a temporary simulator. It verifies the result written by the app
+and removes that simulator after the run. The iOS SDK CI job uses this entry
+point.
+
+To run the same test on a physical iPhone, prepare a project in a new directory.
+
+```sh
+python3 -B sdk/smoke.py ios --prepare-only target/listenmesh-ios-smoke
+```
+
+Open `target/listenmesh-ios-smoke/ListenMeshSmoke.xcodeproj` on the Mac. Select
+your signing team and the phone in Xcode, then run the app. The app displays
+the result and saves it as `Documents/listenmesh-sdk-smoke.txt`. The prepared
+project includes the SDK and fixture files and can be copied from a Linux host
+that built the iOS package.

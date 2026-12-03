@@ -1,10 +1,9 @@
 import Foundation
 import ListenMesh
 
-@main
 struct Consumer {
-    static func main() throws {
-        let source = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
+    static func check(vectors: URL) throws -> String {
+        let source = try String(contentsOf: vectors, encoding: .utf8)
         var accepted = 0
         var rejected = 0
         for line in source.split(separator: "\n") where !line.hasPrefix("#") {
@@ -38,7 +37,7 @@ struct Consumer {
         }
         precondition(accepted > 0 && rejected > 0)
         try checkPlayback()
-        print("Swift smoke passed \(accepted) wire vectors, \(rejected) rejection cases, and clock/playback checks")
+        return "Swift smoke passed \(accepted) wire vectors, \(rejected) rejection cases, and clock/playback checks"
     }
 
     static func rejects(_ name: Substring, with error: LmpError) -> Bool {

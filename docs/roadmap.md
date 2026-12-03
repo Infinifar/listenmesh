@@ -233,8 +233,10 @@ the two SDK ABIs.
 ARM64 iOS devices and the simulator. Both slices target iOS 14 and contain all
 103 FFI symbols declared by the generated header. SwiftPM 6.3.2 described the
 package on Linux, and Darwin LLD linked a C probe against each archive while
-leaving system symbols for dynamic lookup. Xcode app linking and iOS runtime
-verification are pending.
+leaving system symbols for dynamic lookup. The [Swift application smoke test](../sdk/README.md#run-the-language-tests)
+is wired into an Apple Silicon CI job for a device link and a simulator run.
+The same app can run the codec and timing checks on a physical iPhone. The
+hosted Xcode run and physical-device verification are pending.
 
 [`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
 package. The unpacked archive passes 49 tests outside the workspace on
