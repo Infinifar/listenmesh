@@ -115,7 +115,11 @@ jobs:
           curl --fail --location --silent --show-error --retry 2 \
             -o "$RUNNER_TEMP/jna.jar" https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar
           printf '%s  %s\n' 260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557 "$RUNNER_TEMP/jna.jar" | sha256sum --check
-      - run: python3 -B sdk/build.py
+      - name: Build host SDKs and the iOS Swift package
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          python3 -B sdk/build.py --ios
+          swift package --package-path target/listenmesh-sdk/swift/ios --scratch-path "$RUNNER_TEMP/listenmesh-ios-swiftpm" describe
       - run: python3 -B sdk/smoke.py swift
       - run: python3 -B sdk/smoke.py kotlin --jna "$RUNNER_TEMP/jna.jar"
 

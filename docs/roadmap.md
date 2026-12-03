@@ -229,9 +229,12 @@ Kotlin checks on x86_64 at API 23 and API 35, and through ARM64 translation
 at API 35. The app build enables core library desugaring and packages only
 the two SDK ABIs.
 
-Rust 1.100.1 built ARM64 static archives for iOS devices and the iOS
-simulator. Both contain all 103 FFI symbols declared by the generated Swift
-header. Xcode linking and iOS runtime verification are pending.
+`sdk/build.py --ios` generates a local Swift package with an XCFramework for
+ARM64 iOS devices and the simulator. Both slices target iOS 14 and contain all
+103 FFI symbols declared by the generated header. SwiftPM 6.3.2 described the
+package on Linux, and Darwin LLD linked a C probe against each archive while
+leaving system symbols for dynamic lookup. Xcode app linking and iOS runtime
+verification are pending.
 
 [`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
 package. The unpacked archive passes 49 tests outside the workspace on

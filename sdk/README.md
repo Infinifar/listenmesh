@@ -44,20 +44,19 @@ let probe = ClientEnvelope(
 let bytes = try encodeClientEnvelope(envelope: probe)
 ```
 
-An Apple device build needs a Rust library for its Apple target. On a Mac with
-Xcode, build static libraries for the device and simulator using the same
-workspace revision.
+For an iOS application, generate a Swift package with ARM64 slices for devices
+and the simulator. The package sets an iOS 14 deployment target.
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-cargo rustc --locked -p lmp-ffi --lib --release --target aarch64-apple-ios --crate-type staticlib
-cargo rustc --locked -p lmp-ffi --lib --release --target aarch64-apple-ios-sim --crate-type staticlib
+python3 -B sdk/build.py --ios
 ```
 
-To use an XCFramework, pass each static library to `xcodebuild -create-xcframework`
-with the generated header directory. Copy the generated modulemap to
-`module.modulemap` in that directory and keep `ListenMesh.swift` in your Swift
-target. See the [UniFFI Xcode integration guide](https://mozilla.github.io/uniffi-rs/0.32/swift/xcode.html).
+In Xcode, add `target/listenmesh-sdk/swift/ios` as a local package and add the
+`ListenMesh` product to the app target. The package compiles the generated Swift
+bindings and links the target slice of `ListenMeshFFI.xcframework` and `libiconv`.
+The Swift example above uses the same `ListenMesh` module.
+[Apple's binary Swift package guide](https://developer.apple.com/documentation/xcode/distributing-binary-frameworks-as-swift-packages)
 
 ### Kotlin
 
