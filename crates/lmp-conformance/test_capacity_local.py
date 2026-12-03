@@ -36,6 +36,12 @@ class CapacityLocalTest(unittest.TestCase):
         self.assertEqual(rooms, list(range(5000)))
         self.assertFalse(self.output.exists())
 
+    def test_dry_run_records_the_worker_receive_buffer(self):
+        run = self.run_capacity("--dry-run", "--rooms", "5", "--worker-udp-recv-buffer", "4194304")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["worker_udp_recv_buffer"], 4194304)
+        self.assertFalse(self.output.exists())
+
     def test_refuses_an_over_limit_run_before_creating_output(self):
         run = self.run_capacity("--rooms", "501", "--max-connections", "100000")
         self.assertEqual(run.returncode, 2)

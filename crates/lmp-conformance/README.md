@@ -110,7 +110,10 @@ the plan and release timestamp, and `report.txt` once it verifies all samples. U
 `--stagger` to fill generators one at a time. With `taskset`, use `--node-cpus`
 to assign the first CPUs in the allowed set to the node and divide the rest
 across generators. Use `--udp-recv-sockets` and `--udp-recv-buffer` for the
-node's socket settings.
+node's socket settings. Use `--worker-udp-recv-buffer BYTES` to request a
+kernel receive buffer on each generator source socket. The default is the
+operating system's socket buffer. Each configured worker logs the smallest
+effective `udp_recv_buffer_bytes` across its sockets.
 
 Inspect a full M4 plan without starting any processes or opening sockets.
 
@@ -170,7 +173,9 @@ intents once every room is full.
 For overload comparisons, record the node's `--udp-recv-buffer` request and its
 reported `udp_recv_buffer_bytes` value alongside the generator settings. On
 Linux, `--udp-recv-sockets` controls how many receive queues feed the endpoint.
-Record that count and sum drop counters across the node's sockets.
+Record that count and sum drop counters across the node's sockets. A capacity
+worker started directly accepts `--udp-recv-buffer BYTES` and logs the effective
+size. Sample worker socket drops separately from node drops.
 
 For loopback runs, record the node's and generators' CPU sets, host CPU
 activity, and last-level cache domains. On Linux, `lscpu -e=CPU,NODE,CACHE`

@@ -32,6 +32,7 @@ def plan_run(args):
         "connections": args.rooms * args.members,
         "rounds": args.rounds,
         "round_ms": args.round_ms,
+        "worker_udp_recv_buffer": args.worker_udp_recv_buffer,
         "workers": [
             {"first_room": index * per_worker + min(index, remainder),
              "rooms": per_worker + (index < remainder)}
@@ -115,6 +116,10 @@ async def run_workers(args, plan, address, certificate, token, node, client_cpus
     output = args.output
     run_id = secrets.randbits(64)
     reports = []
+    worker_buffer = (
+        ["--udp-recv-buffer", str(args.worker_udp_recv_buffer)]
+        if args.worker_udp_recv_buffer is not None else []
+    )
     for index, allocation in enumerate(plan["workers"], start=1):
         log = output / f"worker-{index}.log"
         samples = output / f"worker-{index}.csv"
@@ -127,7 +132,7 @@ async def run_workers(args, plan, address, certificate, token, node, client_cpus
             "--first-room", str(allocation["first_room"]), "--total-rooms", str(args.rooms),
             "--parallel-joins", str(args.parallel_joins), "--parallel-rooms", str(args.parallel_rooms),
             "--rounds", str(args.rounds), "--round-ms", str(args.round_ms),
-            "--wait-for-start", str(run_id), "--samples", samples, *sources,
+            "--wait-for-start", str(run_id), "--samples", samples, *worker_buffer, *sources,
         ], log, stdin=asyncio.subprocess.PIPE)
         workers.append((process, log))
         reports.append(samples)
@@ -239,6 +244,7 @@ def main():
     parser.add_argument("--sources", type=positive, default=64, help="loopback source addresses per worker")
     parser.add_argument("--udp-recv-buffer", type=positive, default=4_194_304)
     parser.add_argument("--udp-recv-sockets", type=positive, default=1)
+    parser.add_argument("--worker-udp-recv-buffer", type=positive, help="requested UDP buffer bytes per worker source socket")
     parser.add_argument("--node-cpus", type=positive, help="reserve this many eligible CPUs for the node")
     parser.add_argument("--timeout", type=positive, default=600, help="run deadline in seconds")
     parser.add_argument("--stagger", action="store_true", help="wait for each worker before starting the next")
@@ -248,7 +254,7 @@ def main():
         parser.error("worker and source counts must fit the loopback address plan")
     if max(args.rooms, args.rounds, args.round_ms) > MAX_U32:
         parser.error("rooms, rounds and the round interval must fit unsigned 32-bit counters")
-    if args.udp_recv_sockets > 255 or args.udp_recv_buffer >= 1 << 31:
+    if args.udp_recv_sockets > 255 or max(args.udp_recv_buffer, args.worker_udp_recv_buffer or 0) >= 1 << 31:
         parser.error("UDP receive socket count or buffer size is out of range")
     plan = plan_run(args)
     if args.max_connections is not None and plan["connections"] > args.max_connections:

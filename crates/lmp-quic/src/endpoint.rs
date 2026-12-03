@@ -103,16 +103,8 @@ pub fn server_endpoint_with_udp_recv_sockets(
     requested: Option<NonZeroUsize>,
 ) -> Result<(Endpoint, usize), EndpointError> {
     let requested = requested.map(NonZeroUsize::get);
-    if let Some(requested) = requested
-        && i32::try_from(requested).is_err()
-    {
-        return Err(EndpointError::UdpReceiveBuffer {
-            requested,
-            source: io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "size exceeds socket option range",
-            ),
-        });
+    if let Some(requested) = requested {
+        validate_udp_receive_buffer(requested)?;
     }
     let config = server_config(cert, key)?;
     let runtime =
@@ -157,15 +149,31 @@ fn bind_receive_socket(
         .into());
     }
     let effective = if let Some(requested) = requested {
-        socket
-            .set_recv_buffer_size(requested)
-            .and_then(|()| socket.recv_buffer_size())
-            .map_err(|source| EndpointError::UdpReceiveBuffer { requested, source })?
+        set_udp_receive_buffer(&socket, requested)?
     } else {
         socket.recv_buffer_size()?
     };
     socket.bind(&bind.into())?;
     Ok((socket.into(), effective))
+}
+
+fn validate_udp_receive_buffer(requested: usize) -> Result<(), EndpointError> {
+    i32::try_from(requested)
+        .map(|_| ())
+        .map_err(|_| EndpointError::UdpReceiveBuffer {
+            requested,
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "size exceeds socket option range",
+            ),
+        })
+}
+
+fn set_udp_receive_buffer(socket: &Socket, requested: usize) -> Result<usize, EndpointError> {
+    socket
+        .set_recv_buffer_size(requested)
+        .and_then(|()| socket.recv_buffer_size())
+        .map_err(|source| EndpointError::UdpReceiveBuffer { requested, source })
 }
 
 fn server_config(
@@ -201,6 +209,42 @@ pub fn client_endpoint(
     bind: SocketAddr,
     trusted_certificate: CertificateDer<'static>,
 ) -> Result<Endpoint, EndpointError> {
+    let config = client_config(trusted_certificate)?;
+    let mut endpoint = Endpoint::client(bind)?;
+    endpoint.set_default_client_config(config);
+    Ok(endpoint)
+}
+
+/// Binds a client endpoint with an explicitly trusted certificate and UDP receive buffer.
+/// Returns the endpoint and the effective socket buffer size in bytes, which the
+/// operating system can adjust.
+/// # Errors
+/// Returns an error if the certificate is invalid, the requested size exceeds
+/// the socket option's signed integer range, or the endpoint cannot be configured.
+pub fn client_endpoint_with_udp_recv_buffer(
+    bind: SocketAddr,
+    trusted_certificate: CertificateDer<'static>,
+    requested: NonZeroUsize,
+) -> Result<(Endpoint, usize), EndpointError> {
+    validate_udp_receive_buffer(requested.get())?;
+    let config = client_config(trusted_certificate)?;
+    let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+    if bind.is_ipv6() {
+        // Quinn's default client also makes a best-effort dual-stack bind.
+        let _ = socket.set_only_v6(false);
+    }
+    let effective = set_udp_receive_buffer(&socket, requested.get())?;
+    socket.bind(&bind.into())?;
+    let runtime =
+        quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
+    let mut endpoint = Endpoint::new(EndpointConfig::default(), None, socket.into(), runtime)?;
+    endpoint.set_default_client_config(config);
+    Ok((endpoint, effective))
+}
+
+fn client_config(
+    trusted_certificate: CertificateDer<'static>,
+) -> Result<quinn::ClientConfig, EndpointError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(trusted_certificate)?;
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -213,9 +257,7 @@ pub fn client_endpoint(
 
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     config.transport_config(Arc::new(transport_config(0)));
-    let mut endpoint = Endpoint::client(bind)?;
-    endpoint.set_default_client_config(config);
-    Ok(endpoint)
+    Ok(config)
 }
 
 fn transport_config(peer_bidi_streams: u8) -> TransportConfig {

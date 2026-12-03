@@ -470,6 +470,14 @@ drops before the first timeout was logged at 2.817 s, with at most 37,182 on
 one queue. Host activity varied, and the coordinator rejected both incomplete
 runs without a pooled result.
 
+A later pair tested the generator receive buffer with the same Rust 1.100.1
+binaries, CPUs 208–239, eight node receive sockets and 30 one-second rounds.
+Both runs admitted 100,000 members and collected all 3,000,000 receipts.
+With 212,992 bytes on each of the 256 generator sockets, pooled P99 was
+6.039 ms. Requesting 4 MiB per socket yielded 425,984 bytes and 11.676 ms
+pooled P99. The node sampled 703 and 2,693 drops, respectively, during
+measurement. The generators sampled zero drops in both runs.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

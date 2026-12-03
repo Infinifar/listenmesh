@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead as _, BufWriter, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,7 +16,7 @@ use lmp_core::message::{
     ClientId, ClientMessage, Content, Intent, PlayAction, RoomId, Suggest, Timeline,
 };
 use lmp_core::time::{Rate, Rev};
-use lmp_quic::{MembershipSecret, client_endpoint};
+use lmp_quic::{MembershipSecret, client_endpoint, client_endpoint_with_udp_recv_buffer};
 use quinn::{ConnectionError, Endpoint, TransportErrorCode, rustls::pki_types::CertificateDer};
 use ring::digest::{SHA256, digest};
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc, oneshot};
@@ -26,7 +27,7 @@ use crate::scenario::{Result, progress, require};
 
 const USAGE: &str = "Usage: lmp-conformance capacity ADDRESS TLS_NAME CERT_DER TOKEN ROOMS MEMBERS
     [--first-room N] [--total-rooms N] [--parallel-rooms N] [--parallel-joins N]
-    [--loopback-sources N | --source-ip IP ...]
+    [--loopback-sources N | --source-ip IP ...] [--udp-recv-buffer BYTES]
     [--rounds N] [--round-ms N] [--start-at UNIX_SECONDS | --wait-for-start RUN_ID]
     [--samples CSV]";
 const SAMPLE_COLUMNS: &str =
@@ -58,6 +59,7 @@ struct Config {
     parallel_rooms: usize,
     parallel_joins: usize,
     source_addresses: Vec<IpAddr>,
+    udp_recv_buffer: Option<NonZeroUsize>,
     rounds: u32,
     round_ms: u32,
     start: Start,
@@ -95,6 +97,7 @@ impl Config {
             parallel_rooms: usize::MAX,
             parallel_joins: 48,
             source_addresses: Vec::new(),
+            udp_recv_buffer: None,
             rounds: 3,
             round_ms: 10_000,
             start: Start::Automatic,
@@ -114,6 +117,7 @@ impl Config {
                 Some("--parallel-joins") => config.parallel_joins = string(value)?.parse()?,
                 Some("--loopback-sources") => loopback_sources = Some(string(value)?.parse()?),
                 Some("--source-ip") => config.source_addresses.push(string(value)?.parse()?),
+                Some("--udp-recv-buffer") => config.udp_recv_buffer = Some(string(value)?.parse()?),
                 Some("--rounds") => config.rounds = string(value)?.parse()?,
                 Some("--round-ms") => config.round_ms = string(value)?.parse()?,
                 Some("--start-at") => start_at = Some(string(value)?.parse()?),
@@ -272,19 +276,36 @@ impl Load {
         let token: [u8; 32] = std::fs::read(&config.token)?
             .try_into()
             .map_err(|_| "join token file must contain exactly 32 bytes")?;
-        let sources = config
+        let mut effective_buffer = usize::MAX;
+        let sources: Vec<_> = config
             .source_addresses
             .iter()
             .copied()
             .map(|ip| -> Result<_> {
-                let endpoint = client_endpoint(SocketAddr::new(ip, 0), certificate.clone())
-                    .map_err(|error| format!("could not bind source {ip}: {error}"))?;
+                let bind = SocketAddr::new(ip, 0);
+                let endpoint = match config.udp_recv_buffer {
+                    Some(requested) => {
+                        client_endpoint_with_udp_recv_buffer(bind, certificate.clone(), requested)
+                            .map(|(endpoint, size)| {
+                                effective_buffer = effective_buffer.min(size);
+                                endpoint
+                            })
+                    }
+                    None => client_endpoint(bind, certificate.clone()),
+                }
+                .map_err(|error| format!("could not bind source {ip}: {error}"))?;
                 Ok(Source {
                     endpoint,
                     next_room: Mutex::new(Instant::now()),
                 })
             })
             .collect::<Result<_>>()?;
+        if config.udp_recv_buffer.is_some() {
+            progress(&format!(
+                "udp_recv_buffer_bytes={effective_buffer} udp_recv_sockets={}",
+                sources.len()
+            ))?;
+        }
         Ok(Self {
             joins: Semaphore::new(config.parallel_joins),
             config,
