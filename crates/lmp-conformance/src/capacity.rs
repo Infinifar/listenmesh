@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::io::{BufWriter, Write as _};
+use std::io::{self, BufRead as _, BufWriter, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use lmp_core::time::{Rate, Rev};
 use lmp_quic::{MembershipSecret, client_endpoint};
 use quinn::{ConnectionError, Endpoint, TransportErrorCode, rustls::pki_types::CertificateDer};
 use ring::digest::{SHA256, digest};
-use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
@@ -27,7 +27,8 @@ use crate::scenario::{Result, progress, require};
 const USAGE: &str = "Usage: lmp-conformance capacity ADDRESS TLS_NAME CERT_DER TOKEN ROOMS MEMBERS
     [--first-room N] [--total-rooms N] [--parallel-rooms N] [--parallel-joins N]
     [--loopback-sources N | --source-ip IP ...]
-    [--rounds N] [--round-ms N] [--start-at UNIX_SECONDS] [--samples CSV]";
+    [--rounds N] [--round-ms N] [--start-at UNIX_SECONDS | --wait-for-start RUN_ID]
+    [--samples CSV]";
 const SAMPLE_COLUMNS: &str =
     "node,certificate_sha256,start_unix_ns,round_ms,members,room,round,latency_ns";
 const TARGET: Duration = Duration::from_millis(50);
@@ -36,6 +37,13 @@ const LIVENESS_TAIL: Duration = Duration::from_secs(5);
 const SOURCE_BURST: usize = 32;
 const SOURCE_INTERVAL: Duration = Duration::from_millis(125);
 const MAX_ADMISSION_RETRIES: u32 = 6;
+
+#[derive(Clone, Copy)]
+enum Start {
+    Automatic,
+    At(u64),
+    Coordinated(u64),
+}
 
 struct Config {
     address: SocketAddr,
@@ -51,7 +59,7 @@ struct Config {
     source_addresses: Vec<IpAddr>,
     rounds: u32,
     round_ms: u32,
-    start_at: Option<u64>,
+    start: Start,
     samples: Option<PathBuf>,
 }
 
@@ -88,10 +96,12 @@ impl Config {
             source_addresses: Vec::new(),
             rounds: 3,
             round_ms: 10_000,
-            start_at: None,
+            start: Start::Automatic,
             samples: None,
         };
         let mut loopback_sources = None;
+        let mut start_at = None;
+        let mut wait_for_start = None;
         for option in options.chunks(2) {
             let [name, value] = option else {
                 return Err(format!("missing value for {:?}", option[0]).into());
@@ -105,11 +115,20 @@ impl Config {
                 Some("--source-ip") => config.source_addresses.push(string(value)?.parse()?),
                 Some("--rounds") => config.rounds = string(value)?.parse()?,
                 Some("--round-ms") => config.round_ms = string(value)?.parse()?,
-                Some("--start-at") => config.start_at = Some(string(value)?.parse()?),
+                Some("--start-at") => start_at = Some(string(value)?.parse()?),
+                Some("--wait-for-start") => wait_for_start = Some(string(value)?.parse()?),
                 Some("--samples") => config.samples = Some(value.into()),
                 _ => return Err(format!("unknown option {name:?}\n{USAGE}").into()),
             }
         }
+        config.start = match (start_at, wait_for_start) {
+            (Some(_), Some(_)) => {
+                return Err("cannot combine --start-at with --wait-for-start".into());
+            }
+            (Some(seconds), None) => Start::At(seconds),
+            (None, Some(run_id)) => Start::Coordinated(run_id),
+            (None, None) => Start::Automatic,
+        };
         require(
             config.rooms > 0 && config.members > 0 && config.members <= Semaphore::MAX_PERMITS,
             "rooms and members must be positive and fit the runner's counters",
@@ -120,13 +139,15 @@ impl Config {
             .ok_or("room range overflows")?;
         if let Some(total) = config.total_rooms {
             require(
-                config.start_at.is_some(),
-                "--total-rooms requires --start-at",
+                !matches!(config.start, Start::Automatic),
+                "--total-rooms requires --start-at or --wait-for-start",
             )?;
             require(
                 end_room <= u64::from(total),
                 "room range exceeds --total-rooms",
             )?;
+        } else if matches!(config.start, Start::Coordinated(_)) {
+            return Err("--wait-for-start requires --total-rooms".into());
         }
         require(
             config.parallel_joins > 0 && config.parallel_joins <= Semaphore::MAX_PERMITS,
@@ -239,9 +260,9 @@ impl Load {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let namespace = match config.start_at {
-            Some(start) => start,
-            None => {
+        let namespace = match config.start {
+            Start::At(namespace) | Start::Coordinated(namespace) => namespace,
+            Start::Automatic => {
                 let mut bytes = [0; 8];
                 getrandom::fill(&mut bytes)?;
                 u64::from_le_bytes(bytes)
@@ -570,7 +591,7 @@ struct Schedule {
 }
 
 impl Schedule {
-    fn new(config: &Config) -> Result<Self> {
+    fn new(config: &Config, start_at: Option<u64>) -> Result<Self> {
         let (monotonic, wall_clock) = (0..5)
             .find_map(|_| {
                 let before = Instant::now();
@@ -579,7 +600,7 @@ impl Schedule {
                 (elapsed < Duration::from_millis(1)).then_some((before + elapsed / 2, wall))
             })
             .ok_or("could not align the wall and monotonic clocks within 1 ms")?;
-        let wall_start = match config.start_at {
+        let wall_start = match start_at {
             Some(seconds) => UNIX_EPOCH
                 .checked_add(Duration::from_secs(seconds))
                 .ok_or("invalid start time")?,
@@ -587,7 +608,7 @@ impl Schedule {
         };
         let wait = wall_start
             .duration_since(wall_clock)
-            .map_err(|_| "rooms did not finish loading before --start-at")?;
+            .map_err(|_| "scheduled measurement start has already passed")?;
         let start = monotonic
             .checked_add(wait)
             .ok_or("start time is out of range")?;
@@ -627,11 +648,18 @@ fn write_samples(
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     let mut file = BufWriter::new(staged.as_file_mut());
     let total_rooms = load.config.total_rooms;
+    let run_id = match load.config.start {
+        Start::Coordinated(run_id) => Some(run_id),
+        _ => None,
+    };
+    write!(file, "{SAMPLE_COLUMNS}")?;
     if total_rooms.is_some() {
-        writeln!(file, "{SAMPLE_COLUMNS},total_rooms,scheduled_unix_ns")?;
-    } else {
-        writeln!(file, "{SAMPLE_COLUMNS}")?;
+        write!(file, ",total_rooms,scheduled_unix_ns")?;
     }
+    if run_id.is_some() {
+        write!(file, ",run_id")?;
+    }
+    writeln!(file)?;
     let metadata = format!(
         "{},{},{},{},{}",
         load.config.address,
@@ -649,6 +677,9 @@ fn write_samples(
                     schedule.start_unix_ns + schedule.issue_offset(*room, round).as_nanos();
                 write!(file, ",{total},{scheduled}")?;
             }
+            if let Some(run_id) = run_id {
+                write!(file, ",{run_id}")?;
+            }
             writeln!(file)?;
         }
     }
@@ -656,6 +687,47 @@ fn write_samples(
     drop(file);
     staged.persist(path)?;
     Ok(())
+}
+
+fn check_ready(rooms: &mut [Room]) -> Result<()> {
+    for room in rooms {
+        if let Some(stopped) = room.peers.try_join_next() {
+            return Err(format!(
+                "room {} lost a member before measurement: {}",
+                room.number,
+                peer_stopped(Some(stopped)),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+async fn wait_for_start(rooms: &mut [Room]) -> Result<u64> {
+    let (send, mut start) = oneshot::channel();
+    // A detached reader lets the generator exit with an open stdin if a member leaves.
+    std::thread::Builder::new().spawn(move || {
+        let _ = send.send(read_start_signal());
+    })?;
+    loop {
+        check_ready(rooms)?;
+        tokio::select! {
+            result = &mut start => return result?,
+            () = sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
+fn read_start_signal() -> Result<u64> {
+    let mut line = String::new();
+    io::stdin().lock().take(64).read_line(&mut line)?;
+    let seconds = line
+        .strip_suffix('\n')
+        .ok_or("expected a newline-terminated measurement start on stdin")?;
+    seconds
+        .trim()
+        .parse()
+        .map_err(|_| "expected a Unix second on stdin".into())
 }
 
 async fn measure(config: Config) -> Result<()> {
@@ -682,24 +754,27 @@ async fn measure(config: Config) -> Result<()> {
             joining.spawn(open_room(index));
         }
     }
-    for room in &mut ready {
-        if let Some(stopped) = room.peers.try_join_next() {
-            return Err(format!(
-                "room {} lost a member before measurement: {}",
-                room.number,
-                peer_stopped(Some(stopped)),
-            )
-            .into());
-        }
-    }
-    let schedule = Schedule::new(&load.config)?;
+    check_ready(&mut ready)?;
     let members = load.config.members;
-    progress(&format!(
-        "loaded rooms={rooms} members_per_room={members} connected={} join_seconds={:.3} admission_retries={} parallel_rooms={parallel_rooms} start_unix_ns={}",
+    let load_report = format!(
+        "rooms={rooms} members_per_room={members} connected={} join_seconds={:.3} admission_retries={} parallel_rooms={parallel_rooms}",
         rooms.checked_mul(members).ok_or("member count overflows")?,
         started.elapsed().as_secs_f64(),
-        load.admission_retries.load(Ordering::Relaxed),
-        schedule.start_unix_ns,
+        load.admission_retries.load(Ordering::Relaxed)
+    );
+    let start_at = match load.config.start {
+        Start::Automatic => None,
+        Start::At(seconds) => Some(seconds),
+        Start::Coordinated(run_id) => {
+            progress(&format!("ready {load_report} run_id={run_id}"))?;
+            io::stdout().lock().flush()?;
+            Some(wait_for_start(&mut ready).await?)
+        }
+    };
+    let schedule = Schedule::new(&load.config, start_at)?;
+    progress(&format!(
+        "loaded {load_report} start_unix_ns={}",
+        schedule.start_unix_ns
     ))?;
     let mut measuring = JoinSet::new();
     for room in ready {

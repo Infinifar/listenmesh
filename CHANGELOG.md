@@ -71,6 +71,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   verify each slot when pooling results from separate generators.
 - Capacity generators reuse the global room slots to spread disconnects after
   the common liveness window.
+- Distributed generators can wait for a coordinated start after admission.
+  Their sample files identify the run for verification.
 - Capacity generators can bind QUIC endpoints to explicitly configured local
   source addresses for runs across multiple hosts.
 - The recorded audio chaos test checks for dropouts between markers and verifies

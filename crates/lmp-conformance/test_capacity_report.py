@@ -21,18 +21,20 @@ class CapacityReportTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
 
-    def samples(self, first, last, *, total=None, shifted_ms=0, start_ns=START * 10**9):
+    def samples(self, first, last, *, total=None, shifted_ms=0, start_ns=START * 10**9, run_id=None):
         path = self.directory / f"worker-{first}.csv"
         with path.open("w", encoding="utf-8", newline="") as output:
             writer = csv.writer(output)
             columns = COLUMNS if total is None else [*COLUMNS, "total_rooms", "scheduled_unix_ns"]
-            writer.writerow(columns)
+            writer.writerow(columns if run_id is None else [*columns, "run_id"])
             for room in range(first, last):
                 for cycle in range(2):
                     row = ["127.0.0.1:7443", "a" * 64, start_ns, INTERVAL, 200, room, cycle, 1_000]
                     if total is not None:
                         offset = cycle * INTERVAL + room * INTERVAL // total + shifted_ms
                         row.extend([total, start_ns + offset * 10**6])
+                    if run_id is not None:
+                        row.append(run_id)
                     writer.writerow(row)
         return path
 
@@ -40,6 +42,15 @@ class CapacityReportTest(unittest.TestCase):
         paths = [self.samples(0, 2, total=ROOMS), self.samples(2, ROOMS, total=ROOMS)]
         with redirect_stdout(io.StringIO()):
             self.assertTrue(measure(paths, 0, ROOMS, 200, 2, START, total_rooms=ROOMS))
+
+    def test_pools_only_samples_from_the_same_coordinated_run(self):
+        first = self.samples(0, 2, total=ROOMS, run_id=713)
+        second = self.samples(2, ROOMS, total=ROOMS, run_id=713)
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(measure([first, second], 0, ROOMS, 200, 2, START, total_rooms=ROOMS))
+        different = self.samples(2, ROOMS, total=ROOMS, run_id=714)
+        with self.assertRaisesRegex(ValueError, "run"):
+            measure([first, different], 0, ROOMS, 200, 2, START, total_rooms=ROOMS)
 
     def test_rejects_a_worker_issuing_at_a_different_slot(self):
         paths = [self.samples(0, 2, total=ROOMS), self.samples(2, ROOMS, total=ROOMS, shifted_ms=1)]

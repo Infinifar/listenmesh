@@ -276,6 +276,12 @@ all 115,200 receipts. Generator UDP socket drops sampled during disconnect
 fell from 116,213 to zero. Sampled peak combined RSS rose from 3,775 to
 3,825 MiB and P99 moved from 2.911 to 4.936 ms.
 
+Distributed generators can wait for a shared start after admission and record
+the run ID in their samples. In a Rocky loopback run, the first generator
+held 19,200 connections while the second filled for another 9.79 seconds.
+The verifier pooled all 576 intents across 38,400 connected members, with
+115,200 receipts and 3.377 ms P99.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

@@ -143,8 +143,17 @@ certificate, and the same `--start-at` Unix second from synchronized generator
 clocks. Allow enough lead time to join all members. Distribute the generators
 across source IPs and keep
 their combined `--parallel-joins` at or below the node's 128 pending handshakes.
-Each generator uses the agreed start time as the room namespace. A run without
-`--start-at` uses a fresh namespace and starts after its own joins complete.
+With `--start-at`, workers use the agreed start time as the room namespace.
+A standalone run uses a fresh namespace and starts after its own joins complete.
+
+For runs with uncertain admission time, use `--wait-for-start RUN_ID` with
+`--total-rooms` on every worker. Choose the same fresh unsigned 64-bit run ID
+for all workers and give each worker a controlled stdin. Once every worker
+prints `ready` with its expected connection count, write the same future Unix
+second followed by a newline to each stdin. Each worker checks that its members
+remain connected while waiting. Use one certificate and the same scheduled
+round settings throughout the run. The CSV includes the run ID, and the
+verifier requires that ID to match across the supplied samples.
 
 On routed networks, repeat `--source-ip IP` to bind the generator's QUIC endpoints
 to distinct unicast addresses already configured on that host. Use IPv4 or IPv6

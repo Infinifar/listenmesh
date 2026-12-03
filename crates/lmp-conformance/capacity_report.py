@@ -12,6 +12,7 @@ COLUMNS = [
     "room", "round", "latency_ns",
 ]
 GLOBAL_COLUMNS = [*COLUMNS, "total_rooms", "scheduled_unix_ns"]
+COORDINATED_COLUMNS = [*GLOBAL_COLUMNS, "run_id"]
 TARGET_NS = 50_000_000
 MAX_U32 = (1 << 32) - 1
 
@@ -26,7 +27,8 @@ def measure(paths, first_room, rooms, members, rounds, start_at, *, total_rooms=
     for path in paths:
         with path.open(encoding="utf-8", newline="") as source:
             reader = csv.DictReader(source)
-            global_schedule = reader.fieldnames == GLOBAL_COLUMNS
+            coordinated = reader.fieldnames == COORDINATED_COLUMNS
+            global_schedule = coordinated or reader.fieldnames == GLOBAL_COLUMNS
             if not global_schedule and reader.fieldnames != COLUMNS:
                 raise ValueError(f"unexpected columns in {path}")
             if total_rooms is not None and not global_schedule:
@@ -47,6 +49,9 @@ def measure(paths, first_room, rooms, members, rounds, start_at, *, total_rooms=
                     raise ValueError(f"unexpected room or insufficient members at {at}")
                 if not 0 <= cycle < rounds or latency < 0:
                     raise ValueError(f"invalid round or latency at {at}")
+                run_id = int(row["run_id"]) if coordinated else None
+                if run_id is not None and not 0 <= run_id < 1 << 64:
+                    raise ValueError(f"invalid run ID at {at}")
                 planned_rooms = None
                 if global_schedule:
                     planned_rooms = int(row["total_rooms"])
@@ -60,11 +65,11 @@ def measure(paths, first_room, rooms, members, rounds, start_at, *, total_rooms=
                     offset_ms = cycle * interval + room * interval // planned_rooms
                     if int(row["scheduled_unix_ns"]) != start + offset_ms * 1_000_000:
                         raise ValueError(f"incorrect scheduled issue time at {at}")
-                current_schedule = (node, pin, start, interval, planned_rooms)
+                current_schedule = (node, pin, start, interval, planned_rooms, run_id)
                 if schedule is None:
                     schedule = current_schedule
                 if schedule != current_schedule or member_counts.setdefault(room, count) != count:
-                    raise ValueError(f"node, schedule or room size differs at {at}")
+                    raise ValueError(f"node, run, schedule or room size differs at {at}")
                 key = (room, cycle)
                 if key in observations:
                     raise ValueError(f"duplicate room and round at {at}")
