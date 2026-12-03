@@ -478,6 +478,19 @@ With 212,992 bytes on each of the 256 generator sockets, pooled P99 was
 pooled P99. The node sampled 703 and 2,693 drops, respectively, during
 measurement. The generators sampled zero drops in both runs.
 
+A uniform occupancy run on Rocky used the same binaries, CPU sets and eight
+node receive sockets. All 5,000 rooms admitted 20 members each. The generators
+collected all 300,000 receipts for 15,000 intents over three 10-second rounds.
+P99 was 2.551 ms and the maximum was 10.755 ms. The cgroup peaked at 9.328 GiB,
+and socket sampling recorded zero UDP drops on the node and generators.
+
+After the node stopped, a copy of the catalog held the exact 5,000 room IDs
+from that run. Splitting the copy across two owners and merging it again each
+moved 2,490 rooms. The digest of the room IDs and checkpoint payloads matched
+across the original, split and merged catalogs. A separate copy of the split
+catalog started both nodes. Using `join-cluster`, a client read the saved track
+and a nonzero playback position from one room on each owner.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:
