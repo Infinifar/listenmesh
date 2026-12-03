@@ -53,6 +53,13 @@ the suite results. The job verifies the release ZIP and runs CLI integration
 tests against its `lmp.exe`. The results identify the ZIP, binary hash and
 completed crash recovery and shard migration scenarios.
 
+With the native job enabled, GitLab collects the two CLI archives and the
+`lmp-core` crate in the `release-candidate` job after the pipeline checks pass.
+It verifies the full source revision inside each archive and matches the
+Windows test receipt to the exact ZIP and executable. Download the job
+artifact, run `sha256sum --check SHA256SUMS` in the candidate directory, and
+match `release-manifest.json` to the commit behind the GitHub release tag.
+
 ### Golden vectors
 
 The [conformance vectors](crates/lmp-conformance/vectors/) hold the canonical

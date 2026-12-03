@@ -31,6 +31,7 @@ linux-tests:
     - python3.11 -B crates/lmp-conformance/test_capacity_report.py
     - python3.11 -B crates/lmp-conformance/test_capacity_local.py
     - python3.11 -B tools/test_package_cli.py
+    - python3.11 -B tools/test_prepare_release.py
     - python3.11 -B tools/test_m3_chaos.py
     - python3.11 -B tools/test_m2_check.py
     - |
@@ -169,4 +170,35 @@ android-sdk:
       - target/listenmesh-sdk-android/LICENSE-APACHE
       - target/listenmesh-sdk-android/LICENSE-MIT
       - target/listenmesh-android/
+    expire_in: 14 days
+
+release-candidate:
+  stage: verify
+  timeout: 10m
+  rules:
+    - if: '$LISTENMESH_WINDOWS_NATIVE == "1"'
+  needs:
+    - job: linux-tests
+      artifacts: false
+    - job: linux-msrv
+      artifacts: false
+    - job: linux-build
+      artifacts: true
+    - job: lmp-core-package
+      artifacts: true
+    - job: windows-build
+      artifacts: true
+    - job: windows-tests
+      artifacts: true
+    - job: linux-sdk
+      artifacts: false
+    - job: android-sdk
+      artifacts: false
+  script:
+    - python3.11 -B tools/prepare_release.py target target/listenmesh-release-candidate "$CI_COMMIT_SHA"
+    - (cd target/listenmesh-release-candidate && sha256sum --check SHA256SUMS)
+  artifacts:
+    name: "listenmesh-release-candidate-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-release-candidate/
     expire_in: 14 days

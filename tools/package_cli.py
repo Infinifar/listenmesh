@@ -16,6 +16,8 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 LINUX = "x86_64-unknown-linux-gnu"
 WINDOWS = "x86_64-pc-windows-msvc"
+PROGRAMS = {LINUX: ("lmp", "lmp-conformance"), WINDOWS: ("lmp.exe",)}
+LICENSES = ("LICENSE-APACHE", "LICENSE-MIT")
 
 
 def write_tar(archive, prefix, files, programs):
@@ -30,9 +32,9 @@ def write_tar(archive, prefix, files, programs):
 
 
 def package(binaries, output, target, revision):
-    programs = ("lmp", "lmp-conformance") if target == LINUX else ("lmp.exe",)
+    programs = PROGRAMS[target]
     files = {name: (binaries / name).read_bytes() for name in programs}
-    for name in ("LICENSE-APACHE", "LICENSE-MIT"):
+    for name in LICENSES:
         files[name] = (ROOT / name).read_bytes()
     manifest = {
         "revision": revision,
