@@ -17,6 +17,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   `rustdoc -D warnings`, MSRV check.
 - GitLab builds Windows x64 test bundles on Rocky and can run the bundles on
   a tagged native Windows runner.
+- GitLab packages `lmp-core` and verifies the standalone crate and its registry
+  consumer before archiving the release candidate.
 - Community files: contributing guide (incl. ADR process), code of conduct,
   security policy, issue and pull request templates.
 - `lmp-core`: core message set (`Envelope`, client/server messages, `Content`,

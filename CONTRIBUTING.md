@@ -29,6 +29,13 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 CI runs the workspace checks and includes an MSRV job, a wire conformance job
 and Linux interoperability scenarios.
 
+GitLab's `lmp-core-package` job uses `cargo package --locked` to build an archive
+that records the source commit. It tests the crate outside the workspace on the
+pinned Rust version and the MSRV. A fresh Cargo consumer runs the packaged
+README example against the exact archive through a temporary registry. The
+artifact includes the archive, SHA-256 checksum, source commit, and test logs.
+Use the GitLab artifact from the same commit as the GitHub release tag.
+
 GitLab's `windows-build` job cross-compiles the x64 MSVC workspace on Rocky
 and packages the test executables with a commit-bound SHA-256 manifest.
 Set `LISTENMESH_WINDOWS_NATIVE=1` on a pipeline with a `listenmesh-windows`

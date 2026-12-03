@@ -63,6 +63,18 @@ linux-build:
       - target/release/lmp-conformance
     expire_in: 14 days
 
+lmp-core-package:
+  stage: build
+  timeout: 25m
+  script:
+    - cargo package --locked -p lmp-core --target-dir target/lmp-core-package-build
+    - python3.11 -B tools/verify_lmp_core_package.py target/lmp-core-package-build/package target/listenmesh-lmp-core "$CI_COMMIT_SHA"
+  artifacts:
+    name: "listenmesh-lmp-core-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-lmp-core/
+    expire_in: 14 days
+
 windows-build:
   stage: build
   timeout: 25m
