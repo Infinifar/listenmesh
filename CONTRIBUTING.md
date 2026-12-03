@@ -56,9 +56,25 @@ completed crash recovery and shard migration scenarios.
 With the native job enabled, GitLab collects the two CLI archives and the
 `lmp-core` crate in the `release-candidate` job after the pipeline checks pass.
 It verifies the full source revision inside each archive and matches the
-Windows test receipt to the exact ZIP and executable. Download the job
-artifact, run `sha256sum --check SHA256SUMS` in the candidate directory, and
-match `release-manifest.json` to the commit behind the GitHub release tag.
+Windows test receipt to the exact ZIP and executable.
+
+### Prepare GitHub release assets
+
+Download the artifact ZIP from the successful `release-candidate` job. From
+the ListenMesh checkout, fetch the release tag from GitHub and stage the ZIP
+with Python 3.11 or later.
+
+```sh
+tag=v0.1.0
+git fetch origin tag "$tag"
+python3 -B tools/stage_github_release.py gitlab-release-candidate.zip \
+  target/listenmesh-github-release "$tag"
+```
+
+The command checks the tag's commit and crate version, all archive checksums,
+the embedded source revisions and the native Windows test receipt. It creates
+the output directory once all checks pass. Attach its files to the GitHub
+release for the same tag.
 
 ### Golden vectors
 

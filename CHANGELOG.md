@@ -24,6 +24,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   revisions and SHA-256 checksums.
 - GitLab assembles the checked CLI and crate archives from the same commit
   into one release candidate with a verified Windows test receipt.
+- A release staging command checks the GitLab candidate against the GitHub
+  tag and copies the verified assets into an upload directory.
 - Community files: contributing guide (incl. ADR process), code of conduct,
   security policy, issue and pull request templates.
 - `lmp-core`: core message set (`Envelope`, client/server messages, `Content`,
