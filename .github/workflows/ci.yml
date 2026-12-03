@@ -18,7 +18,7 @@ env:
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
   # Keep in sync with rust-toolchain.toml.
-  PINNED_TOOLCHAIN: "1.99.1"
+  PINNED_TOOLCHAIN: "1.100.1"
   # Keep in sync with workspace.package.rust-version in Cargo.toml.
   MSRV: "1.88"
 
