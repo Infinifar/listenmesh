@@ -6,7 +6,8 @@ use lmp_core::clock::{ClockEstimator, ClockSample, Estimate, SampleError};
 use lmp_core::message::{Probe, ProbeReply};
 
 const BURST_PROBES: u8 = 10;
-const FAST_INTERVAL_NS: u64 = 100_000_000;
+const COLD_START_INTERVAL_NS: u64 = 100_000_000;
+const AGITATED_INTERVAL_NS: u64 = 500_000_000;
 const STEADY_INTERVAL_NS: u64 = 1_000_000_000;
 const REPLY_TIMEOUT_NS: u64 = 2_000_000_000;
 // A probe expires before the next send at the two-second boundary.
@@ -30,7 +31,7 @@ pub enum ProbePhase {
     },
     /// Quiet network, one probe per second.
     Steady,
-    /// The network has recent jitter or repeated losses, up to 10 probes per second.
+    /// The network has recent jitter or repeated losses, up to two probes per second.
     Agitated,
 }
 
@@ -107,7 +108,10 @@ impl ProbeScheduler {
         };
         let interval = match self.phase {
             ProbePhase::Steady => STEADY_INTERVAL_NS,
-            ProbePhase::ColdStart { .. } | ProbePhase::Agitated => FAST_INTERVAL_NS,
+            ProbePhase::ColdStart { .. } => COLD_START_INTERVAL_NS,
+            // Delay and loss often come from a shared queue. Limit the extra
+            // traffic while established clients gather fresh samples.
+            ProbePhase::Agitated => AGITATED_INTERVAL_NS,
         };
         last_send_ns.checked_add(interval)
     }

@@ -80,15 +80,26 @@ pub(crate) async fn node_command(mut args: impl Iterator<Item = String>) -> AppR
     })
     .await?
     .map_err(|error| -> Box<dyn Error> { error })?;
-    let endpoint =
-        lmp_quic::server_endpoint(address, identity.certificate.clone(), identity.key.into())?;
+    let (endpoint, buffer_status) = if let Some(requested) = options.udp_recv_buffer {
+        let (endpoint, effective) = lmp_quic::server_endpoint_with_udp_recv_buffer(
+            address,
+            identity.certificate.clone(),
+            identity.key.into(),
+            requested,
+        )?;
+        (endpoint, format!(" udp_recv_buffer_bytes={effective}"))
+    } else {
+        let endpoint =
+            lmp_quic::server_endpoint(address, identity.certificate.clone(), identity.key.into())?;
+        (endpoint, String::new())
+    };
     if let Some(addr) = options.metrics_addr {
         export_metrics(addr)?;
     }
     export_certificate(&certificate, identity.certificate.as_ref(), true).await?;
     writeln!(
         io::stdout().lock(),
-        "listening={} node={name} certificate={}",
+        "listening={} node={name} certificate={}{buffer_status}",
         endpoint.local_addr()?,
         certificate.display()
     )?;

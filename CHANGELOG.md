@@ -49,6 +49,7 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   bound and restart recovery that preserves the client's revision floor.
 - Native multi-room nodes, consistent-hash placement, offline shard migration,
   and automatic CLI reconnection through an updated routing table.
+- Sharded nodes can request a UDP receive buffer and report the installed size.
 - `serve-web` with WebTransport and WebSocket on a persistent browser room,
   transport-aware clock weighting, and a browser demo for matching local audio.
 - Language-neutral wire vectors with rejection cases, a standalone Python codec,
@@ -66,6 +67,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 - Clients can opt into compact admission notifications for established room members.
 - Capacity runs can cap parallel room fills and surface disconnected clients
   while a room is still admitting its members.
+- Established native clients cap adaptive clock probing at 2 Hz during recent
+  jitter or repeated losses.
 
 ### Fixed
 

@@ -113,6 +113,11 @@ mkdir -p ./pins
 ./target/debug/lmp serve-node 127.0.0.1:4434 ./cluster beta listenmesh.test ./pins/beta.der
 ```
 
+Use `serve-node --udp-recv-buffer <bytes>` to request a kernel receive buffer
+for that node's UDP socket. The startup line reports the installed size as
+`udp_recv_buffer_bytes`. The operating system can cap the request and count
+buffer overhead in the reported value.
+
 Give clients the routing file and certificate pins over a trusted channel.
 `join-cluster` takes the same playback options as `join` and reloads the routing
 file and pin on each reconnect. If you use a join token, provision it on both

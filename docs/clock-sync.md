@@ -130,7 +130,7 @@ Both directions saturate at the `u64` range instead of panicking.
 |---|---|---|
 | Cold start | 10 Hz, 10 probes | after the 10th probe → Steady |
 | Steady | 1 Hz | residual RMS or RTT dispersion above threshold, or ≥ 3 consecutive losses → Agitated |
-| Agitated | up to 10 Hz | metrics below threshold for a hold period (hysteresis) → Steady |
+| Agitated | 2 Hz in the reference client | metrics below threshold for a hold period (hysteresis) → Steady |
 
 The cold-start burst is sized for the `< 3 s` convergence target: 10 samples within
 1 s give an offset within the δ/2 bound of the best sample (test
@@ -141,13 +141,14 @@ after `Welcome` and spaces subsequent probes from the actual send time. It
 matches replies by sequence number and echoed send timestamp, and expires each
 unanswered probe after 2 s.
 
-The scheduler raises the rate to 10 Hz after three consecutive losses, an RTT
+The scheduler raises the rate to 2 Hz after three consecutive losses, an RTT
 change of at least 8 ms between successive accepted probes, or a residual RMS
 increase of at least 1 ms to at least 2 ms. A reply counts as quiet when the RTT
 changes by at most 4 ms and the RMS grows by at most 0.5 ms. The scheduler
 returns to 1 Hz after 2 s of quiet replies. Loss or a new noisy reply restarts
 the hold period. Watching residual growth lets the rate fall even when old
-jitter remains in the estimator window.
+jitter remains in the estimator window. Limiting the established-client rate
+reduces extra traffic when many clients observe the same network queue.
 
 ## 6. Resets
 

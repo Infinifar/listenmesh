@@ -22,6 +22,9 @@ pub(crate) async fn serve_command(mut args: impl Iterator<Item = String>) -> App
     if options.max_rooms.is_some() {
         return Err("--max-rooms requires serve-node".into());
     }
+    if options.udp_recv_buffer.is_some() {
+        return Err("--udp-recv-buffer requires serve-node".into());
+    }
     let directory = options.state_dir.ok_or("serve-web requires --state-dir")?;
     let shutdown = server_shutdown()?;
     let join_token = read_join_token(options.join_token_file.as_deref()).await?;

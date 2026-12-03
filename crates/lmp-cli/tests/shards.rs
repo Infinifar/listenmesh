@@ -14,6 +14,7 @@ use lmp_core::message::{
 };
 use lmp_quic::client_endpoint;
 use quinn::rustls::pki_types::CertificateDer;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
@@ -80,6 +81,17 @@ impl Cluster {
     }
 
     async fn start(&self, node: &str, bind: SocketAddr, options: &[&str]) -> TestResult<Child> {
+        self.start_with_report(node, bind, options)
+            .await
+            .map(|(server, _)| server)
+    }
+
+    async fn start_with_report(
+        &self,
+        node: &str,
+        bind: SocketAddr,
+        options: &[&str],
+    ) -> TestResult<(Child, String)> {
         let mut server = lmp()
             .arg("serve-node")
             .arg(bind.to_string())
@@ -96,7 +108,7 @@ impl Cluster {
             .await??
             .ok_or("node stopped before listening")?;
         assert!(line.starts_with(&format!("listening={bind} ")), "{line}");
-        Ok(server)
+        Ok((server, line))
     }
 }
 
@@ -319,6 +331,42 @@ async fn rooms_recover_after_a_node_crash_and_move_to_the_new_owner() -> TestRes
     listening.kill().await?;
     stop(&mut alpha).await?;
     stop(&mut beta).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_reports_its_configured_udp_buffer_and_serves_a_room() -> TestResult {
+    let cluster = Cluster::new()?;
+    success(cluster.rebalance(false).await?)?;
+    let requested = 65_536;
+    let reference = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    reference.set_recv_buffer_size(requested)?;
+    let expected = reference.recv_buffer_size()?;
+    let (mut server, report) = cluster
+        .start_with_report(
+            "alpha",
+            cluster.alpha,
+            &["--udp-recv-buffer", &requested.to_string()],
+        )
+        .await?;
+    let applied: usize = report
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("udp_recv_buffer_bytes="))
+        .ok_or("missing UDP receive buffer in node report")?
+        .parse()?;
+    assert_eq!(applied, expected, "{report}");
+
+    let endpoint = endpoint(&cluster.certificate("alpha")).await?;
+    let mut client = QuicSession::connect(
+        &endpoint,
+        cluster.alpha,
+        NAME,
+        RoomId("buffered".into()),
+        ClientId([12; 16]),
+    )
+    .await?;
+    fill(&mut client, "buffered", 1).await?;
+    stop(&mut server).await?;
     Ok(())
 }
 

@@ -93,13 +93,14 @@ fn three_losses_ignore_reply_reordering_and_recover_after_quiet_hold() {
     assert_eq!(scheduler.phase(), ProbePhase::Steady);
 
     let jitter_at_ms = 5_900;
-    for tick in 0..=20 {
-        let send_ns = (jitter_at_ms + tick * 100) * MS;
+    for tick in 0..=4 {
+        let send_ns = (jitter_at_ms + tick * 500) * MS;
         let probe = scheduler.poll_probe(send_ns).unwrap();
         assert_eq!(scheduler.phase(), ProbePhase::Agitated);
         assert_eq!(scheduler.poll_probe(send_ns + 1), None);
+        assert_eq!(scheduler.next_probe_at(), Some(send_ns + 500 * MS));
         complete(&mut scheduler, probe, 2, 2);
-        if tick < 20 {
+        if tick < 4 {
             assert_eq!(scheduler.phase(), ProbePhase::Agitated);
         }
     }
@@ -122,7 +123,8 @@ fn a_large_rtt_jump_or_residual_growth_raises_the_probe_rate() {
         let probe = scheduler.poll_probe(1_900 * MS).unwrap();
         complete(&mut scheduler, probe, forward_ms, return_ms);
         assert_eq!(scheduler.phase(), ProbePhase::Agitated);
-        assert_eq!(scheduler.next_probe_at(), Some(2_000 * MS));
+        assert_eq!(scheduler.next_probe_at(), Some(2_400 * MS));
+        assert_eq!(scheduler.poll_probe(2_399 * MS), None);
     }
 }
 

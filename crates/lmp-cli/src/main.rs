@@ -5,6 +5,7 @@
 use std::error::Error;
 use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
@@ -42,6 +43,7 @@ const USAGE: &str = "Usage:
             [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
   lmp serve-node <bind-addr> <catalog-dir> <node> <tls-name> <certificate.der>
                  [--metrics-addr <addr>] [--join-token-file <path>] [--max-rooms <count>]
+                 [--udp-recv-buffer <bytes>]
                  [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
   lmp rebalance <catalog-dir> <nodes-file>
   lmp route <routing-file> <room>
@@ -123,6 +125,7 @@ struct ServerOptions {
     join_token_file: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     max_rooms: Option<usize>,
+    udp_recv_buffer: Option<NonZeroUsize>,
     policy: WriteBehindConfig,
     checkpoint_options: bool,
     ws_only: bool,
@@ -136,6 +139,7 @@ fn server_options(mut args: impl Iterator<Item = String>) -> AppResult<ServerOpt
             "--join-token-file" => options.join_token_file = Some(value(&mut args, &arg)?.into()),
             "--state-dir" => options.state_dir = Some(value(&mut args, &arg)?.into()),
             "--max-rooms" => options.max_rooms = Some(value(&mut args, &arg)?.parse()?),
+            "--udp-recv-buffer" => options.udp_recv_buffer = Some(value(&mut args, &arg)?.parse()?),
             "--ws-only" => options.ws_only = true,
             "--checkpoint-revs" => {
                 options.checkpoint_options = true;
@@ -724,6 +728,9 @@ async fn run() -> AppResult {
             let options = server_options(args)?;
             if options.max_rooms.is_some() {
                 return Err("--max-rooms requires serve-node".into());
+            }
+            if options.udp_recv_buffer.is_some() {
+                return Err("--udp-recv-buffer requires serve-node".into());
             }
             if options.ws_only {
                 return Err("--ws-only requires serve-web".into());

@@ -189,7 +189,11 @@ before it could report a P99. A grouped repeat filled in 39.402 s and measured
 4.073 ms P99. These runs used separate CPU sets for the node and generator.
 At 240 rooms with 200 members each, a run with eight parallel joins
 filled all 240 rooms in 45.808 s and hit a client silence timeout during
-measurement. The full-size run with 200 members in each of 5,000 rooms is pending.
+measurement. After limiting adaptive probes to 2 Hz, two runs using
+`serve-node --udp-recv-buffer 4194304` filled 48,000 sessions in about 43 s.
+The host reported an 8 MiB UDP receive buffer. Both runs completed 720 intents
+with 144,000 member receipts and measured 7.142 ms and 6.524 ms P99,
+respectively. The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:
 

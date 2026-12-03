@@ -1,12 +1,14 @@
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use quinn::crypto::rustls::{
     HandshakeData, NoInitialCipherSuite, QuicClientConfig, QuicServerConfig,
 };
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use quinn::{Connection, Endpoint, TransportConfig, rustls};
+use quinn::{Connection, Endpoint, EndpointConfig, ServerConfig, TransportConfig, rustls};
+use socket2::{Domain, Protocol, Socket, Type};
 
 /// ALPN identifier for LMP wire version 0 with padded QUIC probes.
 pub const ALPN: &[u8] = b"lmp/0.1";
@@ -38,6 +40,15 @@ pub enum EndpointError {
     /// Could not create an endpoint on the requested address.
     #[error("could not bind QUIC endpoint: {0}")]
     Bind(#[from] io::Error),
+    /// The operating system could not apply or report the requested UDP buffer.
+    #[error("could not configure UDP receive buffer ({requested} bytes): {source}")]
+    UdpReceiveBuffer {
+        /// The requested size in bytes.
+        requested: usize,
+        /// The socket error or size validation failure.
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Binds an LMP server endpoint with the given certificate and private key.
@@ -53,6 +64,55 @@ pub fn server_endpoint(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Endpoint, EndpointError> {
+    Ok(Endpoint::server(server_config(cert, key)?, bind)?)
+}
+
+/// Binds a server endpoint with a requested kernel UDP receive buffer in bytes.
+///
+/// Returns the endpoint and the actual size reported by the socket. The operating
+/// system can apply a limit or account for additional buffer overhead.
+///
+/// # Errors
+/// Returns an error if the credentials are invalid, the requested size exceeds
+/// the socket option's signed integer range, or the endpoint cannot be configured.
+pub fn server_endpoint_with_udp_recv_buffer(
+    bind: SocketAddr,
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    requested: NonZeroUsize,
+) -> Result<(Endpoint, usize), EndpointError> {
+    let requested = requested.get();
+    if i32::try_from(requested).is_err() {
+        return Err(EndpointError::UdpReceiveBuffer {
+            requested,
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "size exceeds socket option range",
+            ),
+        });
+    }
+    let config = server_config(cert, key)?;
+    let runtime =
+        quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
+    let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+    let effective = socket
+        .set_recv_buffer_size(requested)
+        .and_then(|()| socket.recv_buffer_size())
+        .map_err(|source| EndpointError::UdpReceiveBuffer { requested, source })?;
+    socket.bind(&bind.into())?;
+    let endpoint = Endpoint::new(
+        EndpointConfig::default(),
+        Some(config),
+        socket.into(),
+        runtime,
+    )?;
+    Ok((endpoint, effective))
+}
+
+fn server_config(
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ServerConfig, EndpointError> {
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -61,9 +121,9 @@ pub fn server_endpoint(
     .with_single_cert(vec![cert], key)?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
 
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     config.transport_config(transport_config(1));
-    Ok(Endpoint::server(config, bind)?)
+    Ok(config)
 }
 
 /// Binds an LMP client endpoint with a single explicitly trusted certificate.

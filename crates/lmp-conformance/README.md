@@ -129,6 +129,9 @@ limits individual connection attempts. Each room admits one member at a time.
 Filled rooms stay connected while the other rooms join. The runner measures
 intents once every room is full.
 
+For overload comparisons, record the node's `--udp-recv-buffer` request and its
+reported `udp_recv_buffer_bytes` value alongside the generator settings.
+
 For M4, give each load generator a disjoint range of the 5,000 room numbers
 using `--first-room` and the positional room count. Use 200 members per room,
 the same node address and certificate, and the same `--start-at` Unix second

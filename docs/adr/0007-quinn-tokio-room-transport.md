@@ -23,6 +23,10 @@ and writes outside the room owner so a blocked connection cannot stall the
 room. Capture probe receive and transmit timestamps on the same monotonic
 room clock. Keep Tokio and Quinn outside the protocol core.
 
+A sharded node can set its UDP socket receive buffer before binding the
+listener. It reports the installed buffer size because the operating system
+controls the limit and its accounting.
+
 ## Consequences
 
 The demo needs a reachable UDP endpoint and a trusted copy of its certificate.
