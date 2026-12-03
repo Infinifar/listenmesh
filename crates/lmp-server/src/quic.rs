@@ -262,9 +262,9 @@ async fn serve_room(
                     break false;
                 };
                 if workers.len() < max_tasks {
-                    workers.spawn(run_connection(
-                        incoming, sender.clone(), driver.clock.clone(), Arc::clone(&restarting_peers),
-                    ));
+                    spawn_connection(
+                        &mut workers, incoming, sender.clone(), driver.clock.clone(), Arc::clone(&restarting_peers),
+                    );
                 } else {
                     match incoming {
                         JoiningPeer::Incoming(incoming) => incoming.refuse(),
@@ -703,25 +703,37 @@ async fn wait_for_timer(delay: Option<Duration>) {
     }
 }
 
-async fn run_connection(
+fn spawn_connection(
+    workers: &mut JoinSet<()>,
     incoming: JoiningPeer,
     sender: mpsc::Sender<Event>,
     clock: MonotonicClock,
     restarting: Arc<AtomicBool>,
 ) {
-    let task = tokio::task::id();
-    let peer = match incoming {
-        JoiningPeer::Incoming(incoming) => timeout(HANDSHAKE_TIMEOUT, handshake(incoming))
-            .await
-            .ok()
-            .flatten(),
-        JoiningPeer::Routed(peer) => Some(peer),
+    // Allocate the task for the selected transport and handshake stage.
+    match incoming {
+        JoiningPeer::Incoming(incoming) => workers.spawn(async move {
+            if let Ok(Some(peer)) = timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await {
+                run_native_connection(peer, sender, clock, restarting).await;
+            }
+        }),
+        JoiningPeer::Routed(peer) => {
+            workers.spawn(run_native_connection(peer, sender, clock, restarting))
+        }
         JoiningPeer::Browser(peer) => {
-            web::run_connection(peer, sender, clock, restarting).await;
-            return;
+            workers.spawn(web::run_connection(peer, sender, clock, restarting))
         }
     };
-    let Some(Handshake {
+}
+
+async fn run_native_connection(
+    peer: Handshake,
+    sender: mpsc::Sender<Event>,
+    clock: MonotonicClock,
+    restarting: Arc<AtomicBool>,
+) {
+    let task = tokio::task::id();
+    let Handshake {
         connection,
         send,
         recv,
@@ -730,10 +742,7 @@ async fn run_connection(
         envelope,
         admission,
         ..
-    }) = peer
-    else {
-        return;
-    };
+    } = peer;
     let hello = PeerHello {
         link: Link::Native(connection.clone()),
         client_id,

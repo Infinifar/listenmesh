@@ -193,7 +193,14 @@ measurement. After limiting adaptive probes to 2 Hz, two runs using
 `serve-node --udp-recv-buffer 4194304` filled 48,000 sessions in about 43 s.
 The host reported an 8 MiB UDP receive buffer. Both runs completed 720 intents
 with 144,000 member receipts and measured 7.142 ms and 6.524 ms P99,
-respectively. The full-size run with 200 members in each of 5,000 rooms is pending.
+respectively. Separating native and browser peer tasks and ranking clock
+sample indices reduced live heap by about 275 MiB across the node and generator
+at 32,000 connections in a sampled comparison. Two subsequent unprofiled runs
+completed 256 rooms with 200 members each and measured 7.042 ms and 7.129 ms
+P99. Each run sent 768 intents, collected all 153,600 member receipts, and
+exited normally. At 264 rooms with 200 members each, all 792 intents completed
+at 20.799 ms P99. The harness hit its local memory limit during client shutdown.
+The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:
 

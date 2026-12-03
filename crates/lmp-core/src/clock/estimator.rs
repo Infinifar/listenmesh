@@ -182,7 +182,7 @@ impl Estimate {
 pub struct ClockEstimator {
     config: EstimatorConfig,
     window: VecDeque<Observation>,
-    scratch: Vec<Observation>,
+    scratch: Vec<usize>,
     estimate: Option<Estimate>,
     skew_limited: bool,
 }
@@ -336,24 +336,29 @@ impl ClockEstimator {
     }
 
     fn recompute(&mut self) -> (Estimate, bool) {
+        let window = &self.window;
         self.scratch.clear();
-        self.scratch.extend(self.window.iter().copied());
+        // Rank positions in the window so each session needs only one sample buffer.
+        self.scratch.extend(0..window.len());
         self.scratch
-            .sort_unstable_by_key(|observation| observation.rank());
+            .sort_unstable_by_key(|&index| (window[index].rank(), index));
         let k = self.kept(self.scratch.len());
-        let kept = &self.scratch[..k];
+        let kept = self.scratch[..k].iter().map(|&index| window[index]);
         fit(kept, &self.config)
     }
 }
 
 /// Least-squares fit of `offset = a + b·(t − t_ref)` over `kept` (non-empty).
-fn fit(kept: &[Observation], config: &EstimatorConfig) -> (Estimate, bool) {
+fn fit(
+    kept: impl ExactSizeIterator<Item = Observation> + Clone,
+    config: &EstimatorConfig,
+) -> (Estimate, bool) {
     let n = kept.len();
     let mut min_t = u64::MAX;
     let mut max_t = 0u64;
     let mut sum_t: u128 = 0;
     let mut min_rtt = u64::MAX;
-    for observation in kept {
+    for observation in kept.clone() {
         let s = observation.sample;
         min_t = min_t.min(s.local_mid);
         max_t = max_t.max(s.local_mid);
@@ -365,7 +370,7 @@ fn fit(kept: &[Observation], config: &EstimatorConfig) -> (Estimate, bool) {
     let reference_local = u64::try_from(sum_t / n.max(1) as u128).unwrap_or(u64::MAX);
     let mut total_weight = 0.0;
     let (mut mean_x, mut mean_y) = (0.0f64, 0.0f64);
-    for observation in kept {
+    for observation in kept.clone() {
         let s = observation.sample;
         let weight = observation.weight();
         total_weight += weight;
@@ -376,7 +381,7 @@ fn fit(kept: &[Observation], config: &EstimatorConfig) -> (Estimate, bool) {
     mean_y /= total_weight;
 
     let (mut sxx, mut sxy) = (0.0f64, 0.0f64);
-    for observation in kept {
+    for observation in kept.clone() {
         let s = observation.sample;
         let weight = observation.weight();
         let dx = diff_f64(s.local_mid, reference_local) - mean_x;
@@ -426,4 +431,22 @@ fn f64_to_i128(x: f64) -> i128 {
 
 fn saturate_u64(x: i128) -> u64 {
     u64::try_from(x.max(0)).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{size_of, size_of_val};
+
+    #[test]
+    fn ranking_workspace_fits_one_index_per_sample() {
+        let config = EstimatorConfig::default();
+        let mut estimator = ClockEstimator::new(config);
+        assert!(estimator.scratch.capacity() >= config.capacity);
+        let reserved = size_of_val(estimator.scratch.spare_capacity_mut());
+        assert!(
+            reserved <= config.capacity * size_of::<usize>(),
+            "ranking workspace reserves {reserved} bytes"
+        );
+    }
 }

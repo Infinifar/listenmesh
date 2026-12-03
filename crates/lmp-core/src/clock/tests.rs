@@ -358,17 +358,47 @@ fn window_is_bounded_and_clear_resets() {
     };
     let mut est = ClockEstimator::new(cfg);
     for i in 0..100u64 {
+        // Earlier samples would outrank the final window if they survived eviction.
+        let (offset_ns, rtt_ns) = if i < 84 {
+            (0, 1)
+        } else {
+            (1_250_000, 1_000_000)
+        };
         est.add_sample(ClockSample {
             local_mid: i,
-            offset_ns: 0,
-            rtt_ns: 1,
+            offset_ns,
+            rtt_ns,
         })
         .unwrap();
     }
     assert_eq!(est.len(), 16);
+    let estimate = est.estimate().unwrap();
+    assert_eq!(estimate.min_rtt_ns, 1_000_000);
+    assert_abs_diff_eq!(estimate.offset_ns, 1_250_000.0);
     est.clear();
     assert!(est.is_empty());
     assert!(est.estimate().is_none());
+}
+
+#[test]
+fn equal_rank_keeps_earliest_window_entries_at_cutoff() {
+    let config = EstimatorConfig {
+        capacity: 64,
+        ..EstimatorConfig::default()
+    };
+    let mut estimator = ClockEstimator::new(config);
+    for index in 0..64u64 {
+        estimator
+            .add_sample(ClockSample {
+                local_mid: 42,
+                offset_ns: i64::try_from(index * 22_000).unwrap(),
+                rtt_ns: index * 17 % 5 + 1,
+            })
+            .unwrap();
+    }
+    let estimate = estimator.estimate().unwrap();
+    assert_eq!(estimate.samples_used, 22);
+    assert_abs_diff_eq!(estimate.offset_ns, 597_000.0);
 }
 
 // ---------------------------------------------------------------------------

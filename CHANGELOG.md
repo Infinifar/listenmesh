@@ -69,6 +69,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   while a room is still admitting its members.
 - Established native clients cap adaptive clock probing at 2 Hz during recent
   jitter or repeated losses.
+- Native and browser peers use separately sized tasks. Clock estimation ranks
+  indices into the observation window to reduce per-session heap use.
 
 ### Fixed
 
