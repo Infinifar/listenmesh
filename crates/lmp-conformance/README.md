@@ -177,6 +177,19 @@ activity, and last-level cache domains. On Linux, `lscpu -e=CPU,NODE,CACHE`
 shows the topology. Separate cache domains can reduce interference when
 the node and generators share a machine.
 
+The 100,000-connection test uses 500 full rooms and 30 one-second rounds.
+Set `capacity_cpus` to 32 available CPUs on one NUMA node, with the lowest
+16 on separate last-level cache domains from the rest. Record CPU activity
+and UDP drops during the run alongside the pooled result.
+
+```sh
+work=$(mktemp -d)
+taskset -c "$capacity_cpus" python3.11 -B crates/lmp-conformance/capacity_local.py \
+  --output "$work/full-rate" --rooms 500 --members 200 --max-connections 100000 \
+  --workers 4 --node-cpus 16 --rounds 30 --round-ms 1000 --stagger \
+  --sources 64 --parallel-joins 1 --parallel-rooms 8 --udp-recv-sockets 8 --timeout 360
+```
+
 For M4, give each load generator a disjoint range of the 5,000 room numbers
 using `--first-room` and the positional room count. Pass `--total-rooms 5000`
 to every generator. The room numbers start at zero, and each generator uses

@@ -452,6 +452,22 @@ The 10-second rounds measured 2.322 ms P99 and 6.029 ms maximum, and all
 processes exited normally. Three attempts with 500 rooms of 200 members and
 one with 5,000 rooms of 20 members timed out before the common start.
 
+Three instrumented repeats using the Linux coordinator, the same release
+binaries and the 30-second full-rate schedule admitted 100,000 members each.
+On CPUs 208–239 with eight receive sockets, the generators collected all
+3,000,000 receipts at 88.778 ms pooled P99. The node sampled 34,740 UDP drops
+during measurement. The generator that met the latency threshold sampled
+zero drops on its sockets. Each of the three slower generators sampled drops.
+
+Two further trials used the same CPU affinity across four separate L3 domains
+on one NUMA node. With eight receive sockets, three of four generators wrote
+complete CSVs. The node sampled 403,057 drops before the first timeout was
+logged 19.319 s after the common start, including 268,327 on one queue. With
+32 sockets, two generators wrote complete CSVs. The node sampled 243,316
+drops before the first timeout was logged at 2.817 s, with at most 37,182 on
+one queue. Host activity varied, and the coordinator rejected both incomplete
+runs without a pooled result.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:
