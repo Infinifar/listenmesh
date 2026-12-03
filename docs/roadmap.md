@@ -29,9 +29,11 @@ integration tests.
 In an earlier run under Wine 11.23, 134 tests passed and 20 IPv4 QUIC tests
 failed during socket setup. An isolated build with the
 [upstream `IPV6_V6ONLY` fix](https://github.com/quinn-rs/quinn/commit/17596dd)
-passed all 154 tests under the same Wine version. Hosted Windows and macOS CI
-are pending. On Linux, Rust 1.88.0 passed the all-target, all-feature check and
-all 170 workspace tests.
+passed all 154 tests under the same Wine version. A clean Linux source tree
+passed the workspace build, rustfmt, Clippy and rustdoc checks, along with all
+171 default-feature tests on Rust 1.100.1. The all-target, all-feature check and
+all 171 workspace tests passed on Rust 1.88.0. Hosted Windows and macOS CI are
+pending.
 
 Acceptance criteria:
 
@@ -221,7 +223,8 @@ PipeWire capture of the demo pages paired all 24 expected markers across
 fallback, pause, resume and seek, with 8.812 ms maximum skew. The longest
 low-level interval during the continuous playback window was 0.375 ms.
 The Linux CI workflow includes the Chromium connection scenarios with a
-locked Playwright dependency.
+locked Playwright dependency. The native QUIC and Chromium CI commands passed
+from a clean Linux source tree.
 
 The [conformance harness](../crates/lmp-conformance/README.md) checks the
 canonical wire bytes with an independent Python codec. The browser codec uses
@@ -230,13 +233,14 @@ The native QUIC runner exercises join, seek suspension, host failover and
 planned restart against separate server and client processes.
 
 The [Swift and Kotlin SDK](../sdk/README.md) exposes the core message, clock,
-timeline and drift APIs through UniFFI. Separate Swift 6.3.2 and Kotlin host
-consumers passed all 33 accepted wire vectors, 9 rejection cases, and clock
-and playback checks against a library built with Rust 1.100.1. Android
-libraries build for arm64-v8a and x86_64. An Android test APK passed the same
-Kotlin checks on x86_64 at API 23 and API 35, and through ARM64 translation
-at API 35. The app build enables core library desugaring and packages only
-the two SDK ABIs.
+timeline and drift APIs through UniFFI. In the workflow's Ubuntu 24.04
+container, the Swift 6.3.2 and Kotlin host consumers passed all 36 accepted
+wire vectors, 9 rejection cases, and clock and playback checks with the
+library built on Rust 1.100.1. Android libraries build for arm64-v8a and
+x86_64. An Android test APK passed the same vector and timing checks on
+x86_64 at API 23 and API 35. The API 35 emulator also passed with the
+arm64-v8a library through translation. The app build enables core library
+desugaring and packages only the two SDK ABIs.
 
 `sdk/build.py --ios` generates a local Swift package with an XCFramework for
 ARM64 iOS devices and the simulator. Both slices target iOS 14 and contain all
