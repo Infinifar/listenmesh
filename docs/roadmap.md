@@ -203,7 +203,10 @@ the 50 ms skew threshold in a shared PipeWire capture. A 10-minute WebSocket
 run on two Linux machines over Tailscale recorded all 616 required marker
 pairs across late join, pause, resume and seek. Timestamped digital monitors
 and independent UDP clock probes gave a maximum absolute skew bound of
-16.786 ms. The same-region test with a shared analog recorder remains pending.
+16.786 ms. A 625-second WebTransport run on the same two machines recorded
+all 616 required pairs across those transitions, with a maximum absolute skew
+bound of 10.364 ms and a P95 bound of 7.781 ms. The same-region test with a
+shared analog recorder remains pending.
 
 The [conformance harness](../crates/lmp-conformance/README.md) checks the
 canonical wire bytes with an independent Python codec. Its native QUIC runner
@@ -218,6 +221,10 @@ libraries build for arm64-v8a and x86_64. An Android test APK passed the same
 Kotlin checks on x86_64 at API 23 and API 35, and through ARM64 translation
 at API 35. The app build enables core library desugaring and packages only
 the two SDK ABIs.
+
+Rust 1.100.1 built ARM64 static archives for iOS devices and the iOS
+simulator. Both contain all 103 FFI symbols declared by the generated Swift
+header. Xcode linking and iOS runtime verification are pending.
 
 [`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
 package. The unpacked archive passes 49 tests outside the workspace on
