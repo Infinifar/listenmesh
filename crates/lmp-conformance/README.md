@@ -108,9 +108,12 @@ The coordinator starts a private node and checks every generator's reported
 membership before releasing a common start. It writes per-process logs and CSVs,
 the plan and release timestamp, and `report.txt` once it verifies all samples. Use
 `--stagger` to fill generators one at a time. With `taskset`, use `--node-cpus`
-to assign the first CPUs in the allowed set to the node and divide the rest
-across generators. Use `--udp-recv-sockets` and `--udp-recv-buffer` for the
-node's socket settings. Use `--worker-udp-recv-buffer BYTES` to request a
+to assign the first eligible CPUs to the node. The coordinator divides the
+rest across generators in round-robin order by default. Set
+`--worker-cpu-counts 4,4,4,4` to give four generators successive groups of
+four eligible CPUs in plan order. The live plan records the assigned CPU IDs
+when explicit counts are used. Use `--udp-recv-sockets` and `--udp-recv-buffer`
+for the node's socket settings. Use `--worker-udp-recv-buffer BYTES` to request a
 kernel receive buffer on each generator source socket. The default is the
 operating system's socket buffer. Each configured worker logs the smallest
 effective `udp_recv_buffer_bytes` across its sockets.
@@ -130,7 +133,7 @@ Inspect a full M4 plan without starting any processes or opening sockets.
 
 ```sh
 python3 -B crates/lmp-conformance/capacity_local.py --dry-run \
-  --rooms 5000 --members 200 --workers 32 --rounds 3 --round-ms 10000
+  --rooms 5000 --members 200 --workers 40 --rounds 30 --round-ms 10000
 ```
 
 Use the manual commands below to start a node separately or to run generators

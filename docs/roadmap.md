@@ -523,7 +523,20 @@ across the original, split and merged catalogs. A separate copy of the split
 catalog started both nodes. Using `join-cluster`, a client read the saved track
 and a nonzero playback position from one room on each owner.
 
-The full-size run with 200 members in each of 5,000 rooms is pending.
+A five-minute fanout run used the Rocky release binaries from `6c674b7` with
+500 rooms of 200 members and 300 one-second rounds. The coordinator pinned
+the node to CPUs 208–223 and assigned four consecutive CPUs to each of four
+generators on 224–239. All 100,000 clients joined with zero retries. The 500
+intents and 100,000 scheduled member receipts per second match the cadence
+of 5,000 rooms on ten-second rounds. All 150,000 intents and 30,000,000
+member receipts completed. Pooled P99 was 8.357 ms and the maximum was
+68.632 ms. Socket sampling recorded 22,914 node UDP drops and zero
+generator drops during measurement. The combined cgroup peaked at 9.917 GiB.
+
+A dry run planned the 5,000-room full-size load across 40 generators with
+25,000 connections each. The coordinator rejected a live launch of that
+plan with the 100,000-connection limit. The full-size run with 200 members
+in each of 5,000 rooms is pending.
 
 Acceptance criteria:
 

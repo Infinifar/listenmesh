@@ -52,6 +52,21 @@ def taskset(cpus):
     return ["taskset", "-c", ",".join(map(str, cpus))] if cpus else []
 
 
+def assign_cpus(eligible, node_count, worker_count, counts):
+    node, remaining = eligible[:node_count], eligible[node_count:]
+    required = worker_count if counts is None else sum(counts)
+    if len(remaining) < required:
+        raise ValueError(f"CPU affinity must allow {node_count + required} CPUs for the node and workers")
+    if counts is None:
+        return node, [remaining[index::worker_count] for index in range(worker_count)]
+    workers = []
+    offset = 0
+    for count in counts:
+        workers.append(remaining[offset:offset + count])
+        offset += count
+    return node, workers
+
+
 async def spawn(command, log, *, stdin=asyncio.subprocess.DEVNULL):
     with log.open("xb") as output:
         return await asyncio.create_subprocess_exec(
@@ -119,7 +134,7 @@ async def wait_for_worker(log, children, rooms, members, run_id):
     print(f"{log.stem} {line}", flush=True)
 
 
-async def run_workers(args, plan, address, certificate, token, node, client_cpus, workers):
+async def run_workers(args, plan, address, certificate, token, node, worker_cpus, workers):
     output = args.output
     run_id = secrets.randbits(64)
     reports = []
@@ -127,15 +142,14 @@ async def run_workers(args, plan, address, certificate, token, node, client_cpus
         ["--udp-recv-buffer", str(args.worker_udp_recv_buffer)]
         if args.worker_udp_recv_buffer is not None else []
     )
-    worker_count = len(plan["workers"])
-    for index, allocation in enumerate(plan["workers"], start=1):
+    for index, (allocation, cpus) in enumerate(zip(plan["workers"], worker_cpus, strict=True), start=1):
         log = output / f"worker-{index}.log"
         samples = output / f"worker-{index}.csv"
         rooms, members = allocation["rooms"], allocation["members"]
         sources = [item for slot in range(1, args.sources + 1)
                    for item in ("--source-ip", f"127.0.{index}.{slot}")]
         process = await spawn([
-            *taskset(client_cpus[index - 1::worker_count]), args.worker, "capacity",
+            *taskset(cpus), args.worker, "capacity",
             address, TLS_NAME, certificate, token, str(rooms), str(members),
             "--first-room", str(allocation["first_room"]), "--total-rooms", str(plan["rooms"]),
             "--parallel-joins", str(args.parallel_joins), "--parallel-rooms", str(args.parallel_rooms),
@@ -179,7 +193,7 @@ async def run_workers(args, plan, address, certificate, token, node, client_cpus
     return reports, start, run_id
 
 
-async def run(args, plan, node_cpus, client_cpus):
+async def run(args, plan, node_cpus, worker_cpus):
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     output = args.output
@@ -209,7 +223,7 @@ async def run(args, plan, node_cpus, client_cpus):
                 raise RuntimeError(f"node reported an unexpected receive socket count; see {node_log}")
             print(line, flush=True)
             reports, start, run_id = await run_workers(
-                args, plan, address, certificate, token, node, client_cpus, workers,
+                args, plan, address, certificate, token, node, worker_cpus, workers,
             )
     finally:
         await asyncio.gather(*(stop(process) for process, _ in workers))
@@ -250,6 +264,13 @@ def room_group(value):
     return rooms, members, workers
 
 
+def cpu_counts(value):
+    try:
+        return [positive(part) for part in value.split(",")]
+    except (ValueError, argparse.ArgumentTypeError):
+        raise argparse.ArgumentTypeError("expected comma-separated positive CPU counts") from None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node", type=Path, default=ROOT / "target/release/lmp")
@@ -271,6 +292,8 @@ def main():
     parser.add_argument("--udp-recv-sockets", type=positive, default=1)
     parser.add_argument("--worker-udp-recv-buffer", type=positive, help="requested UDP buffer bytes per worker source socket")
     parser.add_argument("--node-cpus", type=positive, help="reserve this many eligible CPUs for the node")
+    parser.add_argument("--worker-cpu-counts", type=cpu_counts, metavar="N,N,...",
+                        help="assign consecutive eligible CPUs to each worker in plan order")
     parser.add_argument("--timeout", type=positive, default=600, help="run deadline in seconds")
     parser.add_argument("--stagger", action="store_true", help="wait for each worker before starting the next")
     parser.add_argument("--dry-run", action="store_true", help="print the plan without starting processes")
@@ -289,6 +312,14 @@ def main():
         parser.error("UDP receive socket count or buffer size is out of range")
     if args.max_connections is not None and plan["connections"] > args.max_connections:
         parser.error(f"{plan['connections']} connections exceeds the connection limit of {args.max_connections}")
+    worker_count = len(plan["workers"])
+    counts = args.worker_cpu_counts
+    if counts is not None:
+        if args.node_cpus is None:
+            parser.error("--worker-cpu-counts requires --node-cpus")
+        if len(counts) != worker_count:
+            parser.error("--worker-cpu-counts needs one count per worker")
+        plan["cpu_counts"] = {"node": args.node_cpus, "workers": counts}
     if args.dry_run:
         print(json.dumps(plan, indent=2))
         return 0
@@ -300,14 +331,16 @@ def main():
     for binary in (args.node, args.worker):
         if not binary.is_file() or not os.access(binary, os.X_OK):
             parser.error(f"executable is unavailable: {binary}")
-    node_cpus, client_cpus = [], []
+    node_cpus, worker_cpus = [], [()] * worker_count
     if args.node_cpus is not None:
-        cpus = sorted(os.sched_getaffinity(0))
-        if len(cpus) < args.node_cpus + len(plan["workers"]):
-            parser.error("CPU affinity must allow the node CPU count and one CPU per worker")
-        node_cpus, client_cpus = cpus[:args.node_cpus], cpus[args.node_cpus:]
+        try:
+            node_cpus, worker_cpus = assign_cpus(sorted(os.sched_getaffinity(0)), args.node_cpus, worker_count, counts)
+        except ValueError as error:
+            parser.error(str(error))
+        if counts is not None:
+            plan["cpu_affinity"] = {"node": node_cpus, "workers": worker_cpus}
     try:
-        return asyncio.run(run(args, plan, node_cpus, client_cpus))
+        return asyncio.run(run(args, plan, node_cpus, worker_cpus))
     except asyncio.CancelledError:
         print("capacity run terminated", file=sys.stderr)
         return 143

@@ -42,6 +42,37 @@ class CapacityLocalTest(unittest.TestCase):
         self.assertEqual(json.loads(run.stdout)["worker_udp_recv_buffer"], 4194304)
         self.assertFalse(self.output.exists())
 
+    def test_dry_run_records_explicit_worker_cpu_counts(self):
+        run = self.run_capacity("--dry-run", "--rooms", "4", "--workers", "2", "--node-cpus", "2",
+                                "--worker-cpu-counts", "4,1")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["cpu_counts"], {"node": 2, "workers": [4, 1]})
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_invalid_worker_cpu_counts(self):
+        for options, message in (
+            (("--worker-cpu-counts", "1,1"), "requires --node-cpus"),
+            (("--node-cpus", "1", "--worker-cpu-counts", "2"), "one count per worker"),
+            (("--node-cpus", "1", "--worker-cpu-counts", "1,0"), "comma-separated positive CPU counts"),
+        ):
+            with self.subTest(options=options):
+                run = self.run_capacity("--dry-run", "--rooms", "4", "--workers", "2", *options)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn(message, run.stderr)
+                self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "requires Linux CPU affinity")
+    def test_live_plan_records_nonoverlapping_cpu_sets_in_worker_order(self):
+        eligible = sorted(os.sched_getaffinity(0))
+        if len(eligible) < 4:
+            self.skipTest("requires four eligible CPUs")
+        run = self.run_capacity("--rooms", "2", "--workers", "2", "--node-cpus", "1", "--worker-cpu-counts", "1,2",
+                                "--node", "/bin/false", "--worker", "/bin/false")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("could not initialize the node catalog", run.stderr)
+        plan = json.loads((self.output / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["cpu_affinity"], {"node": eligible[:1], "workers": [eligible[1:2], eligible[2:4]]})
+
     def test_dry_run_preserves_membership_across_mixed_room_groups(self):
         run = self.run_capacity(
             "--dry-run", "--room-group", "454:200:4", "--room-group", "108:3:1",
