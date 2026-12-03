@@ -289,6 +289,18 @@ maximum was 14.324 ms. The combined cgroup peaked at 9.67 GiB. An initial run
 hit the client silence limit before measurement. The repeat used fewer
 concurrent joins, more source addresses, and a quieter CPU set.
 
+A follow-up using the same configuration reached 100,000 connections and
+hit the client silence limit after measurement started. Three of four
+generators returned complete samples. With a 2 ms interval between join
+attempts per generator, two generators reported readiness before a client
+hit the silence limit. The node reported a 425,984-byte UDP receive buffer
+in both trials. Peak cgroup memory was 9.62 and 9.39 GiB, respectively.
+
+A repeat using the original admission settings collected all 300,000 receipts
+for 1,500 intents. P99 was 4.277 ms, maximum latency was 38.762 ms, and peak
+cgroup memory was 9.669 GiB. Socket sampling recorded 62,757 UDP drops on the
+node's socket and zero across the 256 generator sockets.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:
