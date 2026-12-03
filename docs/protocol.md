@@ -674,7 +674,8 @@ catches up through the drift ladder or a local seek after rebuffering.
 6. When configured, the room admission token is required to create a membership.
    A client with the matching resume credential can replace its existing
    connection. The reference client starts reconnecting after five seconds
-   without a server message or probe reply.
+   without a valid server message or matched probe reply at or above the
+   highest observed epoch (§6.2).
 7. When a valid admission request presents a resume credential for a membership
    that has ended, QUIC application close code 11 asks for a fresh join. The
    client uses the configured admission token and derives a new credential on

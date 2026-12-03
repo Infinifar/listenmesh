@@ -163,7 +163,10 @@ The runner waits until both players report rendering past the first required
 marker before triggering the host failure.
 The check requires the first aligned pair after each cue to reach the recorder
 within 10 seconds of the fault. It also checks continuous playback across the
-scenario. The session tests check rejection of stale epochs.
+scenario. A [QUIC integration test](../crates/lmp-cli/tests/quic_room.rs)
+advances the room epoch and then sends snapshots from the previous epoch.
+The client stays on the current playback timeline and reaches the five-second
+silence timeout.
 
 The local PipeWire run recorded all 81 shared markers with a maximum skew of
 0.583 ms. The first aligned pair after each fault was available within

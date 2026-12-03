@@ -246,15 +246,21 @@ impl Session {
     ///
     /// Fails if decoding, session validation, or probe timing validation fails.
     pub fn receive(&mut self, bytes: &[u8], local_now_ns: u64) -> Result<(), SessionError> {
-        let envelope = self.decode_control(bytes)?;
-        self.apply_envelope(envelope, local_now_ns)
+        if let Some(envelope) = self.decode_control(bytes)? {
+            self.apply_envelope(envelope, local_now_ns)?;
+        }
+        Ok(())
     }
 
-    pub(crate) fn decode_control(&mut self, bytes: &[u8]) -> Result<ServerEnvelope, SessionError> {
-        decode::<ServerMessage>(bytes).map_err(|error| {
+    pub(crate) fn decode_control(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<ServerEnvelope>, SessionError> {
+        let envelope = decode::<ServerMessage>(bytes).map_err(|error| {
             self.require_resync();
             SessionError::Decode(error)
-        })
+        })?;
+        Ok((envelope.epoch >= self.highest_epoch).then_some(envelope))
     }
 
     pub(crate) fn apply_envelope(
@@ -265,9 +271,6 @@ impl Session {
         let Envelope {
             epoch, rev, body, ..
         } = envelope;
-        if epoch < self.highest_epoch {
-            return Ok(());
-        }
         match body {
             ServerMessage::Welcome(welcome) => {
                 if welcome.epoch != epoch {

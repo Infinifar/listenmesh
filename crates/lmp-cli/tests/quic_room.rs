@@ -10,19 +10,20 @@ use lmp_client::session::Session;
 use lmp_core::codec::{decode, encode};
 use lmp_core::message::{
     ClientId, ClientMessage, Content, Envelope, Extension, Intent, Member, PlayAction,
-    PlaybackState, Resync, RoomId, ServerEnvelope, ServerMessage, ServerRestarting, SetReady,
-    Suggest, Welcome,
+    PlaybackState, ProbeReply, QueueEntry, Resync, RoomId, ServerEnvelope, ServerMessage,
+    ServerRestarting, SetReady, Snapshot, Suggest, Welcome,
 };
-use lmp_core::time::{Epoch, PosMs, Rev};
+use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 use lmp_quic::{
-    MembershipSecret, RESTART_CLOSE_CODE, client_endpoint, read_frame, server_endpoint, write_frame,
+    MembershipSecret, RESTART_CLOSE_CODE, client_endpoint, decode_probe_datagram, read_frame,
+    server_endpoint, write_frame,
 };
 use lmp_server::quic::{serve, serve_persistent};
 use lmp_server::room::{Room, RoomConfig};
 use lmp_server::storage::RoomStore;
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::sync::oneshot;
-use tokio::time::{sleep, timeout};
+use tokio::time::{interval, sleep, timeout};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const NAME: &str = "listenmesh.test";
@@ -81,6 +82,26 @@ async fn receive_control(recv: &mut quinn::RecvStream) -> TestResult<ServerEnvel
     Ok(decode(&bytes)?)
 }
 
+async fn accept_with_welcome(
+    server: &quinn::Endpoint,
+    epoch: Epoch,
+    rev: Rev,
+    snapshot: &Snapshot,
+) -> TestResult<(quinn::Connection, quinn::SendStream, quinn::RecvStream)> {
+    let connection = server.accept().await.ok_or("no connection")?.await?;
+    let (mut send, recv) = connection.accept_bi().await?;
+    let welcome = Envelope::new(
+        epoch,
+        rev,
+        ServerMessage::Welcome(Welcome {
+            epoch,
+            snapshot: snapshot.clone(),
+        }),
+    );
+    write_frame(&mut send, &encode(&welcome)?).await?;
+    Ok((connection, send, recv))
+}
+
 #[tokio::test]
 async fn a_buffered_restart_notice_survives_the_quic_close() -> TestResult {
     timeout(BUDGET, async {
@@ -104,23 +125,9 @@ async fn a_buffered_restart_notice_survives_the_quic_close() -> TestResult {
             ready: false,
             buffered_until: None,
         });
-        let peer = async {
-            let connection = server.accept().await.ok_or("no connection")?.await?;
-            let (mut send, recv) = connection.accept_bi().await?;
-            let welcome = Envelope::new(
-                epoch,
-                rev,
-                ServerMessage::Welcome(Welcome {
-                    epoch,
-                    snapshot: snapshot.clone(),
-                }),
-            );
-            write_frame(&mut send, &encode(&welcome)?).await?;
-            Ok::<_, Box<dyn Error>>((connection, send, recv))
-        };
         let (client, peer) = tokio::join!(
             QuicSession::connect(&endpoint, target, NAME, room, member),
-            peer
+            accept_with_welcome(&server, epoch, rev, &snapshot),
         );
         let mut client = client?;
         let (connection, mut send, _recv) = peer?;
@@ -153,6 +160,120 @@ async fn a_buffered_restart_notice_survives_the_quic_close() -> TestResult {
         assert!(matches!(stopped, QuicClientError::ServerRestarting));
         // The default delay plus jitter is at most 1.25 s.
         assert!(client.restart_delay() > Duration::from_secs(3));
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn stale_controls_cannot_keep_a_quic_session_alive() -> TestResult {
+    timeout(BUDGET, async {
+        let room = RoomId("expired-controls".into());
+        let member = ClientId([10; 16]);
+        let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+        let endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+        let server = server_endpoint(
+            loopback(),
+            tls.cert.der().clone(),
+            PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+        )?;
+        let target = server.local_addr()?;
+        let (_, state) = Room::new(room.clone(), RoomConfig::default());
+        let mut snapshot = state.snapshot();
+        snapshot.host = Some(member);
+        snapshot.members.push(Member {
+            client_id: member,
+            ready: true,
+            buffered_until: None,
+        });
+        snapshot.queue.push(QueueEntry {
+            entry_id: 1,
+            content: Content {
+                provider: "local".into(),
+                id: "track.wav".into(),
+                duration_hint: None,
+                fingerprint: None,
+            },
+            added_by: Some(member),
+        });
+        snapshot.queue_rev = Rev(1);
+        snapshot.state = PlaybackState::Playing;
+        snapshot.timeline.rate = Rate::NORMAL;
+
+        let previous_epoch = Epoch(1);
+        let (client, peer) = tokio::join!(
+            QuicSession::connect(&endpoint, target, NAME, room, member),
+            accept_with_welcome(&server, previous_epoch, Rev(1), &snapshot),
+        );
+        let mut client = client?;
+        let (connection, mut send, _recv) = peer?;
+        let (epoch, rev) = (Epoch(2), Rev(2));
+        let current = Envelope::new(
+            epoch,
+            rev,
+            ServerMessage::Resync(Resync {
+                snapshot: snapshot.clone(),
+            }),
+        );
+        write_frame(&mut send, &encode(&current)?).await?;
+        wait_for(&mut client, |client| client.version() == Some((epoch, rev))).await?;
+
+        let reply_to_probe = async {
+            let request = connection.read_datagram().await?;
+            let Some(Envelope {
+                body: ClientMessage::Probe(probe),
+                ..
+            }) = decode_probe_datagram(&request)
+            else {
+                return Err::<(), Box<dyn Error>>("expected a room clock probe".into());
+            };
+            let reply = ServerMessage::ProbeReply(ProbeReply {
+                seq: probe.seq,
+                t0: probe.t0,
+                t1: HostTime(probe.t0),
+                t2: HostTime(probe.t0),
+            });
+            connection.send_datagram(encode(&Envelope::new(epoch, rev, reply))?.into())?;
+            Ok(())
+        };
+        tokio::try_join!(
+            wait_for(&mut client, |client| client.playback_state()
+                == Some(PlaybackState::Playing)),
+            reply_to_probe,
+        )?;
+
+        let mut stale_snapshot = snapshot.clone();
+        stale_snapshot.state = PlaybackState::Paused;
+        stale_snapshot.timeline.rate = Rate::ZERO;
+        let stale = encode(&Envelope::new(
+            previous_epoch,
+            Rev(3),
+            ServerMessage::Resync(Resync {
+                snapshot: stale_snapshot,
+            }),
+        ))?;
+        let stopped = tokio::select! {
+            result = timeout(Duration::from_secs(7), async {
+                loop {
+                    if let Err(error) = client.drive().await {
+                        break error;
+                    }
+                }
+            }) => result.map_err(|_| "old-epoch frames prevented the room silence timeout")?,
+            error = async {
+                let mut cadence = interval(Duration::from_millis(100));
+                loop {
+                    cadence.tick().await;
+                    if let Err(error) = write_frame(&mut send, &stale).await {
+                        break error;
+                    }
+                }
+            } => return Err(error.into()),
+        };
+        assert!(matches!(stopped, QuicClientError::ConnectionSilent));
+        assert_eq!(client.version(), Some((epoch, rev)));
+        assert_eq!(client.snapshot(), Some(&snapshot));
+        assert_eq!(client.playback_state(), Some(PlaybackState::Playing));
         Ok(())
     })
     .await?

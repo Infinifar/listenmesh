@@ -672,7 +672,7 @@ impl QuicSession {
         clock: &MonotonicClock,
         bytes: &[u8],
     ) -> Result<Option<u64>, QuicClientError> {
-        if let Ok(envelope) = session.decode_control(bytes) {
+        if let Ok(Some(envelope)) = session.decode_control(bytes) {
             if matches!(&envelope.body, ServerMessage::ProbeReply(_)) {
                 return Err(QuicClientError::ProbeOnControlStream);
             }
