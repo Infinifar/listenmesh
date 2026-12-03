@@ -1,0 +1,44 @@
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+stages: [test, build]
+
+default:
+  tags: [listenmesh-rocky]
+  interruptible: true
+  before_script:
+    - export PATH="$HOME/.cargo/bin:$PATH"
+    - rustc --version
+
+variables:
+  CARGO_BUILD_JOBS: "8"
+  CARGO_INCREMENTAL: "0"
+  RUST_TEST_THREADS: "4"
+
+linux-tests:
+  stage: test
+  timeout: 25m
+  script:
+    - cargo fmt --all --check
+    - cargo build --workspace --all-targets --locked
+    - cargo test --workspace --locked
+    - cargo clippy --workspace --all-targets --locked -- -D warnings
+    - RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+    - python3.11 -B crates/lmp-conformance/validate.py
+    - python3.11 -B crates/lmp-conformance/test_capacity_report.py
+    - python3.11 -B crates/lmp-conformance/test_capacity_local.py
+    - python3.11 -B tools/test_m3_chaos.py
+    - python3.11 -B tools/test_m2_check.py
+    - timeout 90s target/debug/lmp-conformance target/debug/lmp target/debug/lmp
+
+linux-build:
+  stage: build
+  timeout: 25m
+  script:
+    - cargo build --release --locked -p lmp-cli -p lmp-conformance
+  artifacts:
+    paths:
+      - target/release/lmp
+      - target/release/lmp-conformance
+    expire_in: 14 days
