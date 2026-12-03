@@ -6,6 +6,9 @@ criteria and a single **exit test** that decides whether it is done. Targets com
 [`protocol.md` §8](protocol.md#8-precision-targets); no results are claimed until
 measured.
 
+The development branch has reached M4. Native Windows and macOS CI and the
+wired analog checks remain open from earlier milestones.
+
 ```mermaid
 flowchart LR
     M0["M0 Scaffolding and spec"] --> M1["M1 Two clients, one room"]
@@ -16,8 +19,6 @@ flowchart LR
 ```
 
 ## M0 — Scaffolding and spec
-
-**Current milestone.**
 
 Rust 1.100.1 cross-built all default-feature workspace targets for
 `x86_64-pc-windows-msvc`. Under Wine 11.23, 134 tests passed and 20 IPv4 QUIC
@@ -399,6 +400,24 @@ receipts. The paced run measured 3.260 ms pooled P99 and 5.866 ms P99 in
 the 200-member rooms. Its 30-second measurement window included 61 node
 drops and zero generator drops. The scheduled disconnect phase lasted
 about 100 seconds after the common liveness tail.
+
+Four sustained-fanout trials on Rocky admitted 500 rooms with 200 members
+each on one node. The four generators filled one at a time after two
+concurrent-admission attempts timed out. With 5-second rounds and 32 UDP
+receive sockets, the generators collected all 600,000 member receipts for
+3,000 intents in the 30-second schedule. P99 was 4.647 ms and the maximum
+was 12.301 ms. The combined cgroup peaked at 9.882 GiB. Socket sampling
+recorded zero UDP drops on the node and all four generators.
+
+Shorter rounds caused room receipt timeouts. Each row counts node UDP drops
+sampled between the common start and the first timeout. CPU assignments and
+background activity varied across the trials on the shared host.
+
+| Scheduled member receipts/s | UDP receive sockets | Complete generator reports | Sampled node drops before first timeout |
+| ---: | ---: | ---: | ---: |
+| 100,000 | 8 | 1 of 4 | 460,237 |
+| 50,000 | 8 | 2 of 4 | 546,892 |
+| 50,000 | 32 | 2 of 4 | 738,797 |
 
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
