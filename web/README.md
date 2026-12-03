@@ -38,8 +38,8 @@ document in the room can reconnect with its existing member ID and secret.
 ## Loopback verification
 
 The browser test launches Chromium, generates an isolated TLS identity and
-tests both transports in one room. The Linux CI job runs these protocol checks
-with the runner's Chrome and the locked Playwright dependency. It runs the
+tests both transports in one room. The Linux CI jobs run these protocol checks
+with the runner's Chrome and the locked Playwright dependency. The test runs the
 WebSocket client through a TCP-only local forwarder, checks restart code 1012
 and confirms both members can rejoin through WebSocket. It also checks
 WebSocket recovery from a dropped and a silent TCP link. A separate case
@@ -55,11 +55,7 @@ require PipeWire's PulseAudio server, `pactl`, `parec` and Python 3. The test
 removes its temporary audio sinks after capture.
 
 ```sh
-browser_test_dir=$(mktemp -d)
-cp tools/browser-tests/package.json tools/browser-tests/package-lock.json "$browser_test_dir/"
-npm ci --prefix "$browser_test_dir" --include=dev --ignore-scripts --no-audit --no-fund
-PLAYWRIGHT_MODULE="$browser_test_dir/node_modules/playwright-core/index.mjs" \
-  CHROME_BIN=/usr/bin/google-chrome-stable node tools/m4_browser.mjs --audio
+CHROME_BIN=/usr/bin/google-chrome-stable bash tools/test_web_browser.sh --audio
 ```
 
 For two-device acceptance, run the static site on an HTTPS origin reachable by
