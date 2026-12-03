@@ -41,10 +41,16 @@ The browser test launches Chromium, generates an isolated TLS identity and
 tests both transports in one room. It runs the WebSocket client through a
 TCP-only local forwarder, checks restart code 1012 and confirms both members
 can rejoin through WebSocket. It also checks WebSocket recovery from a dropped
-and a silent TCP link. `--audio` uses the demo page in two Chromium processes
-and records their outputs in one stereo PipeWire capture. It checks late join,
-pause and resume, and seek. It requires PipeWire's PulseAudio server, `pactl`,
-`parec` and Python 3. The test removes its temporary audio sinks after capture.
+and a silent TCP link. A separate case drops only a playing guest's UDP path
+and checks that it recovers the same membership and timeline over WebSocket
+within 10 seconds while the host stays connected.
+
+`--audio` uses the demo page in two Chromium processes and records their
+outputs in one stereo PipeWire capture. It checks late join, pause and resume,
+and seek. Use `--audio-fallback` to include the live UDP loss during playback
+and check continuity with the fixture's reference tone. Both audio modes
+require PipeWire's PulseAudio server, `pactl`, `parec` and Python 3. The test
+removes its temporary audio sinks after capture.
 
 ```sh
 browser_test_dir=$(mktemp -d)

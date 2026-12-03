@@ -214,6 +214,13 @@ all 616 required pairs across those transitions, with a maximum absolute skew
 bound of 10.364 ms and a P95 bound of 7.781 ms. The same-region test with a
 shared analog recorder remains pending.
 
+A Chromium loopback test cut only a playing guest's UDP link while the host
+remained connected. The guest recovered its membership, epoch, playback
+timeline and clock estimate through WebSocket in about 8.5 seconds. A separate
+PipeWire capture of the demo pages paired all 24 expected markers across
+fallback, pause, resume and seek, with 8.812 ms maximum skew. The longest
+low-level interval during the continuous playback window was 0.375 ms.
+
 The [conformance harness](../crates/lmp-conformance/README.md) checks the
 canonical wire bytes with an independent Python codec. The browser codec uses
 the same vectors, including both Hello offers and full-width clock values.

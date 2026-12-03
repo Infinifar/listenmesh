@@ -1,8 +1,9 @@
 // Run against a built lmp-cli with Chromium and playwright-core. Pass --audio
-// for a shared PipeWire capture of two WebSocket clients.
+// or --audio-fallback to check a shared PipeWire capture.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
+import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { closeSync, openSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -13,7 +14,8 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-const audio = process.argv.includes("--audio");
+const audioFallback = process.argv.includes("--audio-fallback");
+const audio = process.argv.includes("--audio") || audioFallback;
 const root = fileURLToPath(new URL("../", import.meta.url));
 const binary = process.env.LMP_BIN ?? join(root, "target/debug/lmp");
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? "playwright-core");
@@ -95,6 +97,26 @@ async function tcpOnly(address) {
             return () => blocked.forEach(([socket]) => socket.destroy());
         },
     };
+}
+
+async function relayUdp(address, url) {
+    const targetPort = Number(new URL(`https://${address}`).port);
+    const socket = createSocket("udp4");
+    let clientPort;
+    let forwarding = true;
+    socket.on("message", (bytes, remote) => {
+        if (!forwarding || remote.address !== "127.0.0.1") return;
+        if (remote.port === targetPort) {
+            if (clientPort !== undefined) socket.send(bytes, clientPort, "127.0.0.1");
+        } else {
+            clientPort ??= remote.port;
+            if (remote.port === clientPort) socket.send(bytes, targetPort, "127.0.0.1");
+        }
+    });
+    socket.bind(Number(new URL(url).port), "127.0.0.1");
+    await once(socket, "listening");
+    listeners.push(socket);
+    return () => { forwarding = false; };
 }
 
 async function preparePeer(browser, origin, url, hash) {
@@ -221,6 +243,63 @@ async function negotiation(origin, pin, hash) {
     await Promise.all([transportBrowser.close(), socketBrowser.close()]);
 }
 
+function playbackSample(page) {
+    return page.evaluate(() => {
+        const now = performance.now();
+        const { timeline, host, queue } = client.snapshot;
+        const roomTime = client.clock.roomAt(now);
+        return {
+            now,
+            position: Number(timeline.position) + Math.max(0, Number(roomTime - timeline.base)) * timeline.rate / 1e12,
+            state: { id: client.id, host, track: queue[0]?.id, epoch: client.version.epoch, timeline },
+        };
+    });
+}
+
+async function liveFallback(origin, pin, hash) {
+    const server = await serve(origin, "live-fallback");
+    const hostRelay = await tcpOnly(server.address);
+    const guestRelay = await tcpOnly(server.address);
+    const cutUdp = await relayUdp(server.address, guestRelay.url);
+    const browser = await launch(pin);
+    const hostPeer = await preparePeer(browser, origin, hostRelay.url, hash);
+    const guestPeer = await preparePeer(browser, origin, guestRelay.url, hash);
+    const host = hostPeer.page;
+    const guest = guestPeer.page;
+    await joinPeer(host, "WebSocket");
+    await joinPeer(guest, "WebTransport");
+    await host.evaluate(() => client.suggest({ provider: "local", id: "live fallback" }));
+    await guest.waitForFunction(() => client.snapshot.queue[0]?.id === "live fallback");
+    await host.evaluate(() => client.intent(0));
+    await guest.waitForFunction(() => client.snapshot.timeline.rate === 1_000_000 &&
+        client.clock.roomAt(performance.now()) > client.snapshot.timeline.base);
+    await host.evaluate(() => {
+        window.rosters = [];
+        client.addEventListener("update", () => rosters.push(client.snapshot.members.map(member => member.id).sort()));
+    });
+    const before = await playbackSample(guest);
+    cutUdp();
+    await guest.waitForFunction(() => disconnects.length === 1 && client.transport === "WebSocket" &&
+        client.clock.estimate?.count >= 3, null, { timeout: 10_000 });
+    const after = await playbackSample(guest);
+    assert.deepEqual(after.state, before.state);
+    const elapsed = after.now - before.now;
+    const positionError = Math.abs(after.position - before.position - elapsed);
+    assert.ok(positionError < 50, `playback position diverged by ${positionError.toFixed(1)} ms`);
+    const observed = await host.evaluate(() => ({
+        rosters, disconnects, transport: client.transport, epoch: client.version.epoch,
+    }));
+    assert.ok(observed.rosters.length);
+    for (const roster of observed.rosters) assert.deepEqual(roster, [before.state.host, before.state.id].sort());
+    assert.deepEqual(observed.disconnects, []);
+    assert.equal(observed.transport, "WebSocket");
+    assert.equal(observed.epoch, before.state.epoch);
+    assert.deepEqual([...hostPeer.errors, ...guestPeer.errors], []);
+    console.log(`Live UDP loss recovered over WebSocket in ${elapsed.toFixed(0)} ms with the same membership and timeline. Position error ${positionError.toFixed(1)} ms.`);
+    await browser.close();
+    assert.equal(await stop(server.process), 0);
+}
+
 function pulse(...args) {
     return execFileSync("pactl", args, { encoding: "utf8" }).trim();
 }
@@ -237,10 +316,25 @@ async function wavFromCapture(raw, destination) {
     await writeFile(destination, Buffer.concat([header, pcm]));
 }
 
-async function demoPage(browser, origin, serverUrl) {
+async function demoPage(browser, origin, serverUrl, hash) {
     const page = await browser.newPage();
     const errors = [];
     page.on("pageerror", error => errors.push(error));
+    if (hash) {
+        await page.addInitScript(({ serverUrl, hash }) => {
+            const NativeWebTransport = window.WebTransport;
+            window.WebTransport = class extends NativeWebTransport {
+                constructor(url, options) {
+                    if (new URL(url).origin === serverUrl) {
+                        options = { ...options, serverCertificateHashes: [
+                            { algorithm: "sha-256", value: Uint8Array.from(hash) },
+                        ] };
+                    }
+                    super(url, options);
+                }
+            };
+        }, { serverUrl, hash });
+    }
     await page.goto(origin);
     await page.getByLabel("Room server").fill(serverUrl);
     await page.getByLabel("Room", { exact: true }).fill(room);
@@ -248,14 +342,43 @@ async function demoPage(browser, origin, serverUrl) {
     return { page, errors };
 }
 
-async function joinDemo(page) {
+async function joinDemo(page, transport = "WebSocket") {
     await page.getByRole("button", { name: "Join room" }).click();
-    await page.getByRole("status").filter({ hasText: "WebSocket" }).waitFor();
+    const status = page.getByRole("status").filter({ hasText: /WebTransport|WebSocket/ });
+    await status.waitFor();
+    const actual = await status.textContent();
+    assert.ok(actual.startsWith(`${transport} ·`), `expected ${transport}, saw ${actual}`);
     await page.getByLabel("Local audio file").setInputFiles(fixture);
 }
 
-async function playback(origin, pin) {
-    const server = await serve(origin, "audio", true);
+function checkAudioContinuity(recording, first, last) {
+    return execFileSync("python3", ["-B", "-c", `
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from m1_audio import read_stereo_markers
+from m3_chaos import verify_continuity
+samples, rate, left, right = read_stereo_markers(Path(sys.argv[2]), 1800)
+first, last = map(int, sys.argv[3:])
+view = memoryview(samples)
+for lane, markers in enumerate((left, right)):
+    track = view[lane::2]
+    label = ("host", "guest")[lane]
+    gap = verify_continuity(track[markers[first]:markers[last]], rate, label)
+    print(f"{label} longest low-level interval across fallback: {gap:.3f} ms")
+`, join(root, "tools"), recording, `${first}`, `${last}`], { encoding: "utf8" }).trim();
+}
+
+async function playback(origin, pin, hash) {
+    const server = await serve(origin, "audio", !audioFallback);
+    let hostUrl = server.url;
+    let guestUrl = server.url;
+    let cutUdp;
+    if (audioFallback) {
+        hostUrl = (await tcpOnly(server.address)).url;
+        guestUrl = (await tcpOnly(server.address)).url;
+        cutUdp = await relayUdp(server.address, guestUrl);
+    }
     const sink = `listenmesh_browser_${process.pid}`;
     modules.push(pulse("load-module", "module-null-sink", `sink_name=${sink}`, "rate=48000", "channels=2",
         "channel_map=front-left,front-right"));
@@ -269,20 +392,33 @@ async function playback(origin, pin) {
         `--device=${sink}.monitor`, "--latency-msec=20"], { stdio: ["ignore", descriptor, "inherit"] });
     children.add(recorder);
     closeSync(descriptor);
-    const hostPeer = await demoPage(await launch(pin, { sink: `${sink}_0` }), origin, server.url);
-    const guestPeer = await demoPage(await launch(pin, { sink: `${sink}_1` }), origin, server.url);
+    const hostPeer = await demoPage(await launch(pin, { sink: `${sink}_0` }), origin, hostUrl);
+    const guestPeer = await demoPage(await launch(pin, { sink: `${sink}_1` }), origin, guestUrl,
+        audioFallback ? hash : undefined);
     const host = hostPeer.page;
     const guest = guestPeer.page;
     await joinDemo(host);
     await host.getByRole("button", { name: "Add to queue" }).click();
     const play = host.getByRole("button", { name: "Play", exact: true });
     await play.click();
+    const playingAt = performance.now();
+    const pauseAfter = audioFallback ? 16 : 12;
+    let cutAt;
     const lateJoin = delay(1500).then(async () => {
-        await joinDemo(guest);
+        await joinDemo(guest, audioFallback ? "WebTransport" : "WebSocket");
         await guest.getByText("marker.wav", { exact: true }).waitFor();
+        if (cutUdp) {
+            await delay(2_500);
+            cutAt = performance.now();
+            cutUdp();
+            await guest.getByRole("status").filter({ hasText: "WebSocket" }).waitFor({ timeout: 10_000 });
+            const returned = performance.now();
+            assert.ok(returned - playingAt < (pauseAfter - 1) * 1000, "fallback outlasted the continuous capture window");
+            console.log(`Audio guest returned to WebSocket ${(returned - cutAt).toFixed(0)} ms after UDP loss.`);
+        }
     });
     // Attach the rejection handler immediately while the audio runs.
-    await Promise.all([lateJoin, delay(12_000)]);
+    await Promise.all([lateJoin, delay(pauseAfter * 1000)]);
     await host.getByRole("button", { name: "Pause", exact: true }).click();
     await delay(1800);
     await play.click();
@@ -303,9 +439,14 @@ samples, rate = read_stereo(Path(sys.argv[2]))
 print(min(detect_markers(samples[1::2], rate, 1800)))
 `, join(root, "tools"), recording], { encoding: "utf8" }));
     assert.ok(first >= 1 && first <= 5, `late guest must start by marker 5, observed ${first}`);
+    if (cutAt !== undefined) {
+        assert.ok((first + 1) * 1000 < cutAt - playingAt, "guest audio needed to start before UDP loss");
+        console.log(checkAudioContinuity(recording, first, pauseAfter - 1));
+    }
     assert.deepEqual([...hostPeer.errors, ...guestPeer.errors], []);
     console.log(execFileSync("python3", [helper, "compare", recording,
-        "--expect", `${first}:11`, "--expect", "12:15", "--expect", "24:29"], { encoding: "utf8" }).trim());
+        "--expect", `${first}:${pauseAfter - 1}`, "--expect", `${pauseAfter}:${pauseAfter + 3}`,
+        "--expect", "24:29"], { encoding: "utf8" }).trim());
 }
 
 const pages = createServer(async (request, response) => {
@@ -333,9 +474,12 @@ try {
     await once(pages, "listening");
     const origin = `http://127.0.0.1:${pages.address().port}`;
     await negotiation(origin, pin, hash);
+    await liveFallback(origin, pin, hash);
     if (audio) {
-        execFileSync("python3", [helper, "make-fixture", fixture, "--seconds", "40"]);
-        await playback(origin, pin);
+        const args = [helper, "make-fixture", fixture, "--seconds", "40"];
+        if (audioFallback) args.push("--continuous");
+        execFileSync("python3", args);
+        await playback(origin, pin, hash);
     }
 } finally {
     await Promise.allSettled(browsers.map(browser => browser.close()));
