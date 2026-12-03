@@ -1,7 +1,8 @@
 //! A running room session over the QUIC binding (protocol §2.2).
 
-use std::future::pending;
+use std::future::{pending, poll_fn};
 use std::net::SocketAddr;
+use std::task::Poll;
 use std::time::Duration;
 
 use lmp_core::clock::MonotonicClock;
@@ -13,14 +14,14 @@ use lmp_core::message::{
 use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_quic::{
     ADMISSION_RATE_LIMITED_CLOSE_CODE, CONTROL_RATE_LIMITED_CLOSE_CODE, DEFAULT_RESTART_RETRY_MS,
-    FrameError, MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESTART_CLOSE_CODE,
-    RESUME_EXPIRED_CLOSE_CODE, ROOM_ROUTE_EXTENSION, ROOM_UNAVAILABLE_CLOSE_CODE,
-    SUPERSEDED_CLOSE_CODE, WRONG_NODE_CLOSE_CODE, encode_probe_datagram, encode_room_route,
-    has_lmp_alpn, read_frame, write_frame,
+    FrameError, FrameReader, MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret,
+    RESTART_CLOSE_CODE, RESUME_EXPIRED_CLOSE_CODE, ROOM_ROUTE_EXTENSION,
+    ROOM_UNAVAILABLE_CLOSE_CODE, SUPERSEDED_CLOSE_CODE, WRONG_NODE_CLOSE_CODE,
+    encode_probe_datagram, encode_room_route, has_lmp_alpn, read_frame, write_frame,
 };
-use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
+use quinn::{Connection, Endpoint, SendStream, VarInt};
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
-use tokio::task::JoinSet;
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::session::{
@@ -31,10 +32,6 @@ use crate::timeline::PlaybackSchedule;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_QUEUE_CAPACITY: usize = 8;
 const SERVER_SILENCE_NS: u64 = 5_000_000_000;
-
-// A receive queue slot normally carries a frame. Allocate the larger error
-// payload only when a stream task reports a failure.
-type ControlEvent = Result<Vec<u8>, Box<QuicClientError>>;
 
 /// Why the QUIC client could not join or drive the room session.
 #[derive(Debug, thiserror::Error)]
@@ -124,10 +121,10 @@ pub struct QuicSession {
     restart_jitter_ns: u64,
     restart_fallback_ns: Option<u64>,
     last_server_activity_ns: u64,
-    inbound: Receiver<ControlEvent>,
+    inbound: FrameReader,
     outbound: Sender<Vec<u8>>,
     pending_resync: Option<Vec<u8>>,
-    stream_tasks: JoinSet<()>,
+    writer: Option<JoinHandle<Result<(), FrameError>>>,
 }
 
 impl QuicSession {
@@ -258,11 +255,8 @@ impl QuicSession {
             return Err(QuicClientError::ExpectedWelcome);
         }
 
-        let (input, inbound) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let (outbound, output) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
-        let mut stream_tasks = JoinSet::new();
-        stream_tasks.spawn(read_control(recv, input.clone()));
-        stream_tasks.spawn(write_control(send, output, input));
+        let writer = tokio::spawn(write_control(send, output));
         Ok(Self {
             connection,
             session,
@@ -274,10 +268,10 @@ impl QuicSession {
                 * 1_000_000,
             restart_fallback_ns: None,
             last_server_activity_ns: received_at,
-            inbound,
+            inbound: FrameReader::new(recv),
             outbound,
             pending_resync: None,
-            stream_tasks,
+            writer: Some(writer),
         })
     }
 
@@ -343,12 +337,11 @@ impl QuicSession {
             return;
         }
         for _ in 0..CONTROL_QUEUE_CAPACITY {
-            let Ok(frame) = self.inbound.try_recv() else {
+            let ready = poll_fn(|cx| Poll::Ready(self.inbound.poll_read(cx))).await;
+            let Poll::Ready(Ok(Some(frame))) = ready else {
                 break;
             };
-            if let Ok(frame) = frame {
-                let _ = Self::apply_control(&mut self.session, &self.clock, &frame);
-            }
+            let _ = Self::apply_control(&mut self.session, &self.clock, &frame);
         }
         if self.session.restart_not_before_ns().is_some()
             || self.restart_fallback_ns.is_some()
@@ -356,15 +349,12 @@ impl QuicSession {
         {
             return;
         }
-        // Connection close and the final reliable frame can wake different
-        // tasks. Give the control reader a chance to deliver the hint.
+        // Drain control bytes buffered before the restart close.
         let _ = timeout(Duration::from_millis(100), async {
-            while let Some(frame) = self.inbound.recv().await {
-                if let Ok(frame) = frame {
-                    let _ = Self::apply_control(&mut self.session, &self.clock, &frame);
-                    if self.session.restart_not_before_ns().is_some() {
-                        break;
-                    }
+            while let Ok(Some(frame)) = self.inbound.read().await {
+                let _ = Self::apply_control(&mut self.session, &self.clock, &frame);
+                if self.session.restart_not_before_ns().is_some() {
+                    break;
                 }
             }
         })
@@ -582,8 +572,8 @@ impl QuicSession {
 
     /// Drives one stream update, datagram or scheduled playback/probe deadline.
     ///
-    /// The stream tasks complete each frame independently, so this future can
-    /// be cancelled while waiting without losing partially consumed frames.
+    /// The reader retains partially consumed frames between calls, so this
+    /// future can be cancelled while waiting.
     /// A missing, corrupt or invalid control envelope requests resync when
     /// the framing still permits reading subsequent envelopes.
     /// # Errors
@@ -620,6 +610,9 @@ impl QuicSession {
             self.release_held_schedule();
             return Ok(());
         }
+        if self.inbound.is_closed() && self.writer.is_none() {
+            return Err(QuicClientError::ControlClosed);
+        }
 
         let delay = self
             .session
@@ -630,8 +623,8 @@ impl QuicSession {
             .min()
             .map(|deadline| Duration::from_nanos(deadline.saturating_sub(self.clock.now_ns())));
         let deadline_elapsed = tokio::select! {
-            control = self.inbound.recv() => {
-                let bytes = control.ok_or(QuicClientError::ControlClosed)?.map_err(|error| *error)?;
+            control = self.inbound.read(), if !self.inbound.is_closed() => {
+                let bytes = control?.ok_or(QuicClientError::ControlClosed)?;
                 if let Some(received_at) = Self::apply_control(&mut self.session, &self.clock, &bytes)? {
                     self.last_server_activity_ns = received_at;
                 }
@@ -651,6 +644,7 @@ impl QuicSession {
                 }
                 false
             },
+            error = wait_for_writer_error(&mut self.writer) => return Err(error),
             () = wait_for_deadline(delay) => true,
             slot = self.outbound.reserve(), if self.pending_resync.is_some() => {
                 let slot = slot.map_err(|_| QuicClientError::ControlClosed)?;
@@ -728,20 +722,8 @@ fn closed_with(connection: &Connection, code: u32) -> bool {
 impl Drop for QuicSession {
     fn drop(&mut self) {
         self.connection.close(VarInt::from_u32(0), b"client left");
-        self.stream_tasks.abort_all();
-    }
-}
-
-async fn read_control(mut recv: RecvStream, events: Sender<ControlEvent>) {
-    loop {
-        let event = match read_frame(&mut recv).await {
-            Ok(Some(bytes)) => Ok(bytes),
-            Ok(None) => Err(Box::new(QuicClientError::ControlClosed)),
-            Err(error) => Err(Box::new(error.into())),
-        };
-        let closed = event.is_err();
-        if events.send(event).await.is_err() || closed {
-            break;
+        if let Some(writer) = &self.writer {
+            writer.abort();
         }
     }
 }
@@ -749,13 +731,24 @@ async fn read_control(mut recv: RecvStream, events: Sender<ControlEvent>) {
 async fn write_control(
     mut send: SendStream,
     mut output: Receiver<Vec<u8>>,
-    events: Sender<ControlEvent>,
-) {
+) -> Result<(), FrameError> {
     while let Some(bytes) = output.recv().await {
-        if let Err(error) = write_frame(&mut send, &bytes).await {
-            let _ = events.send(Err(Box::new(error.into()))).await;
-            break;
-        }
+        write_frame(&mut send, &bytes).await?;
+    }
+    Ok(())
+}
+
+async fn wait_for_writer_error(
+    writer: &mut Option<JoinHandle<Result<(), FrameError>>>,
+) -> QuicClientError {
+    let Some(task) = writer else {
+        return pending().await;
+    };
+    let result = task.await;
+    *writer = None;
+    match result {
+        Ok(Err(error)) => error.into(),
+        _ => QuicClientError::ControlClosed,
     }
 }
 
@@ -768,16 +761,29 @@ async fn wait_for_deadline(delay: Option<Duration>) {
 
 #[cfg(test)]
 mod tests {
-    use std::mem::size_of;
+    use std::future::Future;
+    use std::pin::pin;
 
-    use super::ControlEvent;
+    use super::*;
 
-    #[test]
-    fn control_events_fit_in_a_frame_sized_queue_slot() {
-        let slot = size_of::<ControlEvent>();
+    #[tokio::test]
+    async fn writer_error_is_reported_once() {
+        let code = VarInt::from_u32(7);
+        let mut writer = Some(tokio::spawn(async move {
+            Err(FrameError::Write(quinn::WriteError::Stopped(code)))
+        }));
+        assert!(matches!(
+            wait_for_writer_error(&mut writer).await,
+            QuicClientError::Frame(FrameError::Write(quinn::WriteError::Stopped(seen)))
+                if seen == code
+        ));
+
+        // The receive half and connection can still deliver updates after STOP_SENDING.
+        let mut reported = pin!(wait_for_writer_error(&mut writer));
         assert!(
-            slot <= size_of::<Vec<u8>>() + size_of::<usize>(),
-            "slot uses {slot} bytes"
+            poll_fn(|cx| Poll::Ready(reported.as_mut().poll(cx)))
+                .await
+                .is_pending()
         );
     }
 }

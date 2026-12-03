@@ -12,7 +12,8 @@ pub use endpoint::{
     server_endpoint_with_udp_recv_buffer,
 };
 pub use frame::{
-    FrameError, read_frame, read_stream_frame, write_frame, write_shared_frame, write_stream_frame,
+    FrameError, FrameReader, read_frame, read_stream_frame, write_frame, write_shared_frame,
+    write_stream_frame,
 };
 pub use membership::{
     MEMBERSHIP_EXTENSION, MembershipProof, MembershipSecret, RESUME_EXPIRED_CLOSE_CODE,

@@ -1,4 +1,6 @@
+use std::future::poll_fn;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
 use lmp_core::codec::MAX_MESSAGE_SIZE;
@@ -29,26 +31,126 @@ pub enum FrameError {
 /// Reads one QUIC-varint-prefixed LMP control frame.
 ///
 /// Accepts any valid QUIC varint width and returns `None` only at clean EOF
-/// between frames. A cancelled read may have consumed part of a frame. Use a
-/// dedicated reader or close the stream if the read is cancelled.
+/// between frames. Use [`FrameReader`] when a cancelled read must resume.
 ///
 /// # Errors
 /// Rejects zero or oversized lengths before allocating the payload. An error
 /// while reading the prefix or payload leaves the stream unusable for further
 /// framing.
 pub async fn read_frame(stream: &mut RecvStream) -> Result<Option<Vec<u8>>, FrameError> {
-    let mut prefix = [0; 8];
-    match stream.read_exact(&mut prefix[..1]).await {
-        Ok(()) => {}
-        Err(ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let mut frame = FrameProgress::default();
+    poll_fn(|cx| frame.poll_read(stream, cx)).await
+}
+
+/// Reads frames from a QUIC control stream and retains partially read frames.
+#[derive(Debug)]
+pub struct FrameReader {
+    stream: Option<RecvStream>,
+    frame: FrameProgress,
+}
+
+impl FrameReader {
+    /// Wraps an existing QUIC receive stream.
+    #[must_use]
+    pub fn new(stream: RecvStream) -> Self {
+        Self {
+            stream: Some(stream),
+            frame: FrameProgress::default(),
+        }
     }
 
-    let width = 1 << (prefix[0] >> 6);
-    stream.read_exact(&mut prefix[1..width]).await?;
-    let mut payload = vec![0; decode_length(&mut prefix[..width])?];
-    stream.read_exact(&mut payload).await?;
-    Ok(Some(payload))
+    /// Reports whether a read has observed EOF or a terminal error.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.stream.is_none()
+    }
+
+    /// Reads a complete frame, resuming from any bytes read by a cancelled call.
+    ///
+    /// Returns `None` after the stream ends or a previous call returned an error.
+    /// # Errors
+    /// Returns a framing or transport error and closes the reader on failure.
+    pub async fn read(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
+        tokio::task::coop::cooperative(poll_fn(|cx| self.poll_read(cx))).await
+    }
+
+    /// Polls for the next frame and registers the waker if more input is needed.
+    /// # Errors
+    /// Returns the same errors as [`Self::read`].
+    pub fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Vec<u8>>, FrameError>> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Poll::Ready(Ok(None));
+        };
+        let result = ready!(self.frame.poll_read(stream, cx));
+        if !matches!(&result, Ok(Some(_))) {
+            self.stream = None;
+            self.frame = FrameProgress::default();
+        }
+        Poll::Ready(result)
+    }
+}
+
+#[derive(Debug)]
+enum FrameProgress {
+    Prefix { bytes: [u8; 8], filled: usize },
+    Payload { bytes: Vec<u8>, filled: usize },
+}
+
+impl Default for FrameProgress {
+    fn default() -> Self {
+        Self::Prefix {
+            bytes: [0; 8],
+            filled: 0,
+        }
+    }
+}
+
+impl FrameProgress {
+    fn poll_read(
+        &mut self,
+        stream: &mut RecvStream,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Vec<u8>>, FrameError>> {
+        loop {
+            match self {
+                Self::Prefix { bytes, filled } => {
+                    let width = if *filled == 0 {
+                        1
+                    } else {
+                        1 << (bytes[0] >> 6)
+                    };
+                    let n = ready!(stream.poll_read(cx, &mut bytes[*filled..width]))
+                        .map_err(ReadExactError::from)?;
+                    if n == 0 {
+                        return Poll::Ready(match *filled {
+                            0 => Ok(None),
+                            n => Err(ReadExactError::FinishedEarly(n - 1).into()),
+                        });
+                    }
+                    *filled += n;
+                    if *filled == 1 << (bytes[0] >> 6) {
+                        *self = Self::Payload {
+                            bytes: vec![0; decode_length(&bytes[..*filled])?],
+                            filled: 0,
+                        };
+                    }
+                }
+                Self::Payload { bytes, filled } => {
+                    let n = ready!(stream.poll_read(cx, &mut bytes[*filled..]))
+                        .map_err(ReadExactError::from)?;
+                    if n == 0 {
+                        return Poll::Ready(Err(ReadExactError::FinishedEarly(*filled).into()));
+                    }
+                    *filled += n;
+                    if *filled == bytes.len() {
+                        let frame = std::mem::take(bytes);
+                        *self = Self::default();
+                        return Poll::Ready(Ok(Some(frame)));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Reads the same QUIC control framing over an asynchronous byte stream.
@@ -63,7 +165,7 @@ pub async fn read_stream_frame(
     }
     let width = 1 << (prefix[0] >> 6);
     stream.read_exact(&mut prefix[1..width]).await?;
-    let length = decode_length(&mut prefix[..width])
+    let length = decode_length(&prefix[..width])
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let mut payload = vec![0; length];
     stream.read_exact(&mut payload).await?;
@@ -123,11 +225,12 @@ fn checked_prefix(bytes: usize) -> Result<([u8; 4], usize), FrameError> {
     Ok(encode_length(capped_length))
 }
 
-fn decode_length(prefix: &mut [u8]) -> Result<usize, FrameError> {
-    prefix[0] &= 0x3f;
-    let length = prefix
+fn decode_length(prefix: &[u8]) -> Result<usize, FrameError> {
+    let length = prefix[1..]
         .iter()
-        .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte));
+        .fold(u64::from(prefix[0] & 0x3f), |value, byte| {
+            (value << 8) | u64::from(*byte)
+        });
     checked_length(length)
 }
 

@@ -265,6 +265,11 @@ runs used the same node binary and collected all 115,200 receipts. P99 was
 run filled all 51,200 connections and reached the local memory guard before
 the first scheduled intent.
 
+Reading control frames inside the native session driver reduced the sampled
+generator live heap by 14.61 MiB at 4,800 connections. Both release builds
+collected all 14,400 receipts. P99 was 2.068 ms in the baseline run and
+3.789 ms after the change.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

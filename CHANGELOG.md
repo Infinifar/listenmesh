@@ -83,6 +83,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   indices into the observation window to reduce per-session heap use.
 - Clock estimation stores transport tags separately and ranks the retained
   samples using stack workspace for default-sized windows.
+- Native clients receive control frames in the session driver and resume
+  partial frames after a cancelled drive call.
 - Native QUIC send buffers share the room's encoded control frames during
   normal broadcasts and planned restarts.
 - Native QUIC servers send one datagram per transmit to limit per-connection

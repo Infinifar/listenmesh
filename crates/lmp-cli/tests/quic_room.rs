@@ -9,15 +9,16 @@ use lmp_client::quic::{QuicClientError, QuicSession};
 use lmp_client::session::Session;
 use lmp_core::codec::{decode, encode};
 use lmp_core::message::{
-    ClientId, ClientMessage, Content, Envelope, Extension, Intent, PlayAction, PlaybackState,
-    RoomId, ServerEnvelope, ServerMessage, SetReady, Suggest,
+    ClientId, ClientMessage, Content, Envelope, Extension, Intent, Member, PlayAction,
+    PlaybackState, Resync, RoomId, ServerEnvelope, ServerMessage, ServerRestarting, SetReady,
+    Suggest, Welcome,
 };
-use lmp_core::time::PosMs;
+use lmp_core::time::{Epoch, PosMs, Rev};
 use lmp_quic::{
     MembershipSecret, RESTART_CLOSE_CODE, client_endpoint, read_frame, server_endpoint, write_frame,
 };
 use lmp_server::quic::{serve, serve_persistent};
-use lmp_server::room::RoomConfig;
+use lmp_server::room::{Room, RoomConfig};
 use lmp_server::storage::RoomStore;
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::sync::oneshot;
@@ -78,6 +79,83 @@ async fn receive_control(recv: &mut quinn::RecvStream) -> TestResult<ServerEnvel
         .await??
         .ok_or("missing control envelope")?;
     Ok(decode(&bytes)?)
+}
+
+#[tokio::test]
+async fn a_buffered_restart_notice_survives_the_quic_close() -> TestResult {
+    timeout(BUDGET, async {
+        let room = RoomId("notice".into());
+        let member = ClientId([10; 16]);
+        let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+        let endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+        let server = server_endpoint(
+            loopback(),
+            tls.cert.der().clone(),
+            PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+        )?;
+        let target = server.local_addr()?;
+        let epoch = Epoch(1);
+        let rev = Rev(1);
+        let (_, state) = Room::new(room.clone(), RoomConfig::default());
+        let mut snapshot = state.snapshot();
+        snapshot.host = Some(member);
+        snapshot.members.push(Member {
+            client_id: member,
+            ready: false,
+            buffered_until: None,
+        });
+        let peer = async {
+            let connection = server.accept().await.ok_or("no connection")?.await?;
+            let (mut send, recv) = connection.accept_bi().await?;
+            let welcome = Envelope::new(
+                epoch,
+                rev,
+                ServerMessage::Welcome(Welcome {
+                    epoch,
+                    snapshot: snapshot.clone(),
+                }),
+            );
+            write_frame(&mut send, &encode(&welcome)?).await?;
+            Ok::<_, Box<dyn Error>>((connection, send, recv))
+        };
+        let (client, peer) = tokio::join!(
+            QuicSession::connect(&endpoint, target, NAME, room, member),
+            peer
+        );
+        let mut client = client?;
+        let (connection, mut send, _recv) = peer?;
+
+        let state = encode(&Envelope::new(
+            epoch,
+            rev,
+            ServerMessage::Resync(Resync { snapshot }),
+        ))?;
+        for _ in 0..10 {
+            write_frame(&mut send, &state).await?;
+        }
+        let notice = encode(&Envelope::new(
+            epoch,
+            rev,
+            ServerMessage::ServerRestarting(ServerRestarting {
+                retry_after_ms: 4_500,
+            }),
+        ))?;
+        write_frame(&mut send, &notice).await?;
+        send.finish()?;
+        assert_eq!(send.stopped().await?, None);
+        connection.close(quinn::VarInt::from_u32(RESTART_CLOSE_CODE), b"restart");
+
+        let stopped = loop {
+            if let Err(error) = client.drive().await {
+                break error;
+            }
+        };
+        assert!(matches!(stopped, QuicClientError::ServerRestarting));
+        // The default delay plus jitter is at most 1.25 s.
+        assert!(client.restart_delay() > Duration::from_secs(3));
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

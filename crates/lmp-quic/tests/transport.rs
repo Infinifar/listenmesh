@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use lmp_core::codec::MAX_MESSAGE_SIZE;
 use lmp_quic::{
-    FrameError, client_endpoint, has_lmp_alpn, read_frame, server_endpoint, write_frame,
-    write_shared_frame,
+    FrameError, FrameReader, client_endpoint, has_lmp_alpn, read_frame, server_endpoint,
+    write_frame, write_shared_frame,
 };
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use quinn::{Connection, Endpoint, ReadExactError};
@@ -125,6 +125,38 @@ async fn server_transmits_the_shared_control_frame_one_datagram_at_a_time()
     .await?
 }
 
+#[tokio::test]
+async fn frame_read_resumes_after_cancellation_in_the_prefix_or_payload()
+-> Result<(), Box<dyn Error>> {
+    let wire = b"\xc0\x00\x00\x00\x00\x00\x00\x05hello";
+    for split in [1, 10] {
+        let (client, server) = loopback_pair().await?;
+        tokio::time::timeout(TIMEOUT, async {
+            let (mut send, _) = client.open_bi().await?;
+            send.write_all(&wire[..split]).await?;
+            let (_, recv) = server.accept_bi().await?;
+            let mut reader = FrameReader::new(recv);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), reader.read())
+                    .await
+                    .is_err(),
+                "a partial frame at byte {split} must wait for more input"
+            );
+
+            send.write_all(&wire[split..]).await?;
+            write_frame(&mut send, b"next").await?;
+            send.finish()?;
+            assert_eq!(reader.read().await?.as_deref(), Some(b"hello".as_slice()));
+            assert_eq!(reader.read().await?.as_deref(), Some(b"next".as_slice()));
+            assert_eq!(reader.read().await?, None);
+            assert!(reader.is_closed());
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receiver_rejects_invalid_lengths_before_waiting_for_payload() -> Result<(), Box<dyn Error>>
 {
@@ -140,8 +172,9 @@ async fn receiver_rejects_invalid_lengths_before_waiting_for_payload() -> Result
         tokio::time::timeout(TIMEOUT, async {
             let (mut send, _) = client.open_bi().await?;
             send.write_all(prefix).await?;
-            let (_, mut recv) = server.accept_bi().await?;
-            let error = read_frame(&mut recv).await;
+            let (_, recv) = server.accept_bi().await?;
+            let mut reader = FrameReader::new(recv);
+            let error = reader.read().await;
             match announced {
                 0 => assert!(matches!(error, Err(FrameError::Empty)), "{error:?}"),
                 _ => assert!(
@@ -149,6 +182,8 @@ async fn receiver_rejects_invalid_lengths_before_waiting_for_payload() -> Result
                     "{error:?}"
                 ),
             }
+            assert!(reader.is_closed());
+            assert_eq!(reader.read().await?, None);
             Ok::<_, Box<dyn Error>>(())
         })
         .await??;
