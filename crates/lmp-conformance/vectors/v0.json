@@ -330,6 +330,34 @@
       "rev": 18,
       "ver": 0
     },
+    "server.extension.member_left": {
+      "body": {
+        "Extension": {
+          "name": "x.lmp.member-left",
+          "payload": [
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            39,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47
+          ]
+        }
+      },
+      "epoch": 3,
+      "rev": 19,
+      "ver": 0
+    },
     "server.host_changed.handoff": {
       "body": {
         "HostChanged": {

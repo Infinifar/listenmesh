@@ -120,6 +120,21 @@ async fn an_established_client_matches_the_newcomers_roster_and_applies_the_next
     }
     assert_eq!(host.version(), guest.version());
     assert_eq!(host.snapshot(), guest.snapshot());
+    let (epoch, revision) = host.version().ok_or("host has no applied revision")?;
+    drop(guest);
+    wait_for(&mut host, |client| {
+        client
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.members.len() == 1)
+    })
+    .await?;
+    let (next_epoch, next_revision) = host.version().ok_or("host lost its applied revision")?;
+    assert_eq!(next_epoch, epoch);
+    assert_eq!(next_revision.0, revision.0 + 1);
+    assert!(
+        host.snapshot()
+            .is_some_and(|snapshot| snapshot.queue.len() == 1)
+    );
     server.close(0u32.into(), b"test ended");
     timeout(BUDGET, handling).await???;
     Ok(())

@@ -209,6 +209,15 @@ async function negotiation(origin, pin, hash) {
         assert.deepEqual(resumed, { id: memberIds[index], track: "mixed transports", host: memberIds[0] });
     }
     console.log("Both browser bindings delivered close 1012 and resumed the same memberships over WebSocket.");
+    await host.waitForFunction(() => client.snapshot.members.length === 2);
+    const beforeLeave = await host.evaluate(() => ({ epoch: `${client.version.epoch}`, rev: `${client.version.rev}` }));
+    await guest.evaluate(() => client.close());
+    await host.waitForFunction(({ epoch, rev }) => client.version.epoch === BigInt(epoch) &&
+        client.version.rev === BigInt(rev) + 1n && client.snapshot.members.length === 1, beforeLeave);
+    assert.deepEqual(await host.evaluate(() => ({
+        id: client.snapshot.members[0].id, host: client.snapshot.host, track: client.snapshot.queue[0]?.id,
+    })), { id: memberIds[0], host: memberIds[0], track: "mixed transports" });
+    console.log("The browser host received the complete snapshot after the guest left.");
     await Promise.all([transportBrowser.close(), socketBrowser.close()]);
 }
 

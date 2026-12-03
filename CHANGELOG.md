@@ -79,6 +79,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   UDP packet assembly buffers.
 - Native clients allocate receive error payloads on demand and use less
   spare capacity when the member list grows.
+- Guest departures send a compact member-removal update to native clients that
+  advertise support. Other clients receive a complete room snapshot.
 
 ### Fixed
 

@@ -37,6 +37,9 @@ pub const RESYNC_REQUEST_EXTENSION: &str = "x.lmp.resync";
 /// Opt-in notification of a newly admitted member (§6.1).
 pub const MEMBER_JOINED_EXTENSION: &str = "x.lmp.member-joined";
 
+/// Opt-in notification of a departing guest (§6.1).
+pub const MEMBER_LEFT_EXTENSION: &str = "x.lmp.member-left";
+
 /// Empty-payload request to reclaim authority after an authenticated reconnect (§3.5).
 pub const HOST_RECLAIM_EXTENSION: &str = "x.lmp.host.reclaim";
 
@@ -492,6 +495,24 @@ impl Extension {
     #[must_use]
     pub fn joined_client_id(&self) -> Option<ClientId> {
         if self.name != MEMBER_JOINED_EXTENSION {
+            return None;
+        }
+        Some(ClientId(self.payload.as_slice().try_into().ok()?))
+    }
+
+    /// Announces the departure of a guest to clients that opted in.
+    #[must_use]
+    pub fn member_left(client_id: ClientId) -> Self {
+        Self {
+            name: MEMBER_LEFT_EXTENSION.into(),
+            payload: client_id.0.to_vec(),
+        }
+    }
+
+    /// Returns the identity from a complete member-left payload.
+    #[must_use]
+    pub fn left_client_id(&self) -> Option<ClientId> {
+        if self.name != MEMBER_LEFT_EXTENSION {
             return None;
         }
         Some(ClientId(self.payload.as_slice().try_into().ok()?))

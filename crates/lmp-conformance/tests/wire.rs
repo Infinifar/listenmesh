@@ -327,6 +327,14 @@ fn server_vectors() -> Vec<(&'static str, ServerEnvelope)> {
             ),
         ),
         (
+            "server.extension.member_left",
+            e(
+                3,
+                19,
+                ServerMessage::Extension(Extension::member_left(cid(0x20))),
+            ),
+        ),
+        (
             "server.welcome",
             e(
                 3,

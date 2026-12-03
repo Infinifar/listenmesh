@@ -228,6 +228,19 @@ Reducing spare member-list capacity and receive queue slot sizes cut the
 generator's sampled steady live heap by about 216 MiB at 38,400 connections.
 Two generators completed 256 full rooms with all 153,600 receipts at 30.456 ms
 P99. Combined node and generator RSS peaked at 5.205 GiB.
+
+In a 200-member room, 100 consecutive guest departures produced 14,950
+control envelopes. With clients opting into member-removal updates, the
+server queued 598,000 bytes of encoded payload, down from 42,310,172 bytes
+with full snapshots. Clients without the capability received the same full
+snapshot payloads as before. These counts exclude transport framing.
+
+The release build with departure updates completed 240 rooms with 200 members
+each. Two generators collected all 144,000 member receipts at 5.075 ms P99,
+and all processes exited normally. A 272-room run filled all 54,400 connections
+and reached the host memory guard before measurement. A 288-room run reached
+the same guard during admission.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

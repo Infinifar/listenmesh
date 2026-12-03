@@ -8,9 +8,10 @@ use lmp_core::clock::{Estimate, SampleError};
 use lmp_core::codec::{CodecError, decode};
 use lmp_core::message::{
     Caps, ClientEnvelope, ClientId, ClientMessage, ClockRequest, DRIFT_CANARY_EXTENSION, Envelope,
-    Extension, Hello, HostChangeReason, HostMode, MEMBER_JOINED_EXTENSION, Member,
-    PROTOCOL_VERSION, PlaybackState, ProbeReply, ProbeTransport, Profile, RESYNC_REQUEST_EXTENSION,
-    ReportDrift, RoomId, ServerEnvelope, ServerMessage, SetReady, Snapshot, Timeline, VersionRange,
+    Extension, Hello, HostChangeReason, HostMode, MEMBER_JOINED_EXTENSION, MEMBER_LEFT_EXTENSION,
+    Member, PROTOCOL_VERSION, PlaybackState, ProbeReply, ProbeTransport, Profile,
+    RESYNC_REQUEST_EXTENSION, ReportDrift, RoomId, ServerEnvelope, ServerMessage, SetReady,
+    Snapshot, Timeline, VersionRange,
 };
 use lmp_core::time::{Epoch, PosMs, Rate, Rev};
 use lmp_core::timeline::position_at;
@@ -154,6 +155,7 @@ impl Session {
         let mut extensions = vec![
             RESYNC_REQUEST_EXTENSION.into(),
             MEMBER_JOINED_EXTENSION.into(),
+            MEMBER_LEFT_EXTENSION.into(),
         ];
         if self.drift_canaries {
             extensions.push(DRIFT_CANARY_EXTENSION.into());
@@ -347,6 +349,9 @@ impl Session {
                 if extension.name == MEMBER_JOINED_EXTENSION {
                     return self.apply_member_joined(epoch, rev, &extension);
                 }
+                if extension.name == MEMBER_LEFT_EXTENSION {
+                    return self.apply_member_left(epoch, rev, &extension);
+                }
                 if self.drift_canaries
                     && self.resync == ResyncState::Current
                     && self.version() == Some((epoch, rev))
@@ -373,17 +378,20 @@ impl Session {
         }
     }
 
+    fn accept_membership_update(&mut self, epoch: Epoch, rev: Rev) -> bool {
+        self.accept_update(epoch, rev)
+            && self
+                .last_applied
+                .is_some_and(|(_, applied_rev)| rev > applied_rev)
+    }
+
     fn apply_member_joined(
         &mut self,
         epoch: Epoch,
         rev: Rev,
         extension: &Extension,
     ) -> Result<(), SessionError> {
-        if !self.accept_update(epoch, rev)
-            || self
-                .last_applied
-                .is_some_and(|(_, applied_rev)| rev == applied_rev)
-        {
+        if !self.accept_membership_update(epoch, rev) {
             return Ok(());
         }
         let Some(client_id) = extension.joined_client_id() else {
@@ -416,6 +424,36 @@ impl Session {
                 buffered_until: None,
             },
         );
+        self.last_applied = Some((epoch, rev));
+        Ok(())
+    }
+
+    fn apply_member_left(
+        &mut self,
+        epoch: Epoch,
+        rev: Rev,
+        extension: &Extension,
+    ) -> Result<(), SessionError> {
+        if !self.accept_membership_update(epoch, rev) {
+            return Ok(());
+        }
+        let Some(client_id) = extension.left_client_id() else {
+            return self.invalid("member-left payload must contain one client ID");
+        };
+        let Some(snapshot) = &mut self.snapshot else {
+            return self.invalid("member left before Welcome");
+        };
+        if client_id == self.client_id || snapshot.host == Some(client_id) {
+            return self.invalid("member-left update cannot remove the receiver or host");
+        }
+        let Some(index) = snapshot
+            .members
+            .iter()
+            .position(|member| member.client_id == client_id)
+        else {
+            return self.invalid("member-left update named an absent member");
+        };
+        snapshot.members.remove(index);
         self.last_applied = Some((epoch, rev));
         Ok(())
     }

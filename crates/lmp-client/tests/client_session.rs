@@ -177,6 +177,92 @@ fn rejects_invalid_join_payload_and_a_second_join_for_a_known_member() -> TestRe
 }
 
 #[test]
+fn applies_a_departure_at_the_next_revision_and_requests_resync_on_a_gap() -> TestResult {
+    let leaving = ClientId([2; 16]);
+    let second = ClientId([3; 16]);
+    let mut expected = snapshot();
+    expected
+        .members
+        .extend([leaving, second].into_iter().map(|client_id| Member {
+            client_id,
+            ready: false,
+            buffered_until: None,
+        }));
+    let mut session = Session::new(expected.room.clone(), CLIENT);
+    assert!(matches!(
+        session.hello().body,
+        ClientMessage::Hello(hello)
+            if hello.caps.extensions.iter().any(|name| name == "x.lmp.member-left")
+    ));
+    welcome(&mut session, EPOCH, Rev(3), expected.clone(), 3_450)?;
+    clock_reply(&mut session, EPOCH)?;
+    assert_eq!(session.position(3_600 * MS), Some(PosMs(800)));
+    let departure = |rev, id: ClientId| {
+        encode(&Envelope::new(
+            EPOCH,
+            Rev(rev),
+            ServerMessage::Extension(Extension {
+                name: "x.lmp.member-left".into(),
+                payload: id.0.to_vec(),
+            }),
+        ))
+    };
+    let update = departure(4, leaving)?;
+    session.receive(&update, 3_550 * MS)?;
+    session.receive(&update, 3_551 * MS)?;
+    expected
+        .members
+        .retain(|member| member.client_id != leaving);
+    assert_eq!(session.snapshot(), Some(&expected));
+    assert_eq!(session.version(), Some((EPOCH, Rev(4))));
+    assert_eq!(session.position(3_600 * MS), Some(PosMs(800)));
+    assert!(session.take_resync_request().is_none());
+
+    session.receive(&departure(6, second)?, 3_552 * MS)?;
+    assert_eq!(session.snapshot(), Some(&expected));
+    assert_eq!(session.version(), Some((EPOCH, Rev(4))));
+    assert!(matches!(
+        session.take_resync_request().map(|request| request.body),
+        Some(ClientMessage::Extension(extension)) if extension.name == "x.lmp.resync"
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_departure_payloads_and_member_ids() -> TestResult {
+    let host = ClientId([2; 16]);
+    let mut state = snapshot();
+    state.host = Some(host);
+    state.members.push(Member {
+        client_id: host,
+        ready: false,
+        buffered_until: None,
+    });
+    for payload in [
+        vec![0; 15],
+        [9; 16].to_vec(),
+        host.0.to_vec(),
+        CLIENT.0.to_vec(),
+    ] {
+        let mut session = Session::new(state.room.clone(), CLIENT);
+        welcome(&mut session, EPOCH, Rev(3), state.clone(), 1_000)?;
+        let message = ServerMessage::Extension(Extension {
+            name: "x.lmp.member-left".into(),
+            payload,
+        });
+        let frame = encode(&Envelope::new(EPOCH, Rev(4), message))?;
+        assert!(matches!(
+            session.receive(&frame, 1_010 * MS),
+            Err(SessionError::InvalidMessage(_))
+        ));
+        assert_eq!(session.snapshot(), Some(&state));
+        assert_eq!(session.version(), Some((EPOCH, Rev(3))));
+        assert!(session.take_resync_request().is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn future_welcome_waits_for_the_room_anchor() -> TestResult {
     let mut state = snapshot();
     state.timeline.base_host_time = HostTime(2_000 * MS);

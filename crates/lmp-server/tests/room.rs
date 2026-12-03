@@ -163,6 +163,98 @@ fn sends_a_member_join_update_only_to_established_clients_that_advertised_it() {
 }
 
 #[test]
+fn sends_a_guest_departure_delta_and_supplies_snapshots_to_other_peers() {
+    let (inbox, mut room) = Room::new(RoomId("test-room".into()), RoomConfig::default());
+    let name = "x.lmp.member-left";
+    submit(&inbox, &mut room, hello_with_extensions(HOST, 0, &[name]));
+    take(&mut room, HOST);
+    submit(&inbox, &mut room, hello(GUEST, 1));
+    take(&mut room, GUEST);
+    take(&mut room, HOST);
+    submit(&inbox, &mut room, hello(NEWCOMER, 2));
+    for id in [HOST, GUEST, NEWCOMER] {
+        take(&mut room, id);
+    }
+    let pending = ClientId([4; 16]);
+    submit(
+        &inbox,
+        &mut room,
+        hello_with_extensions(pending, 3, &[name]),
+    );
+    take(&mut room, HOST);
+    take(&mut room, GUEST);
+
+    submit(
+        &inbox,
+        &mut room,
+        RoomInput::Disconnected {
+            client_id: NEWCOMER,
+        },
+    );
+    let update = read(&take(&mut room, HOST));
+    let legacy = read(&take(&mut room, GUEST));
+    let welcome = read(&take(&mut room, pending));
+    assert_eq!(update.rev, Rev(5));
+    assert_eq!((legacy.epoch, legacy.rev), (update.epoch, update.rev));
+    assert_eq!((welcome.epoch, welcome.rev), (update.epoch, update.rev));
+    assert!(matches!(
+        update.body,
+        ServerMessage::Extension(update) if update.name == name && update.payload == NEWCOMER.0
+    ));
+    assert!(
+        matches!(legacy.body, ServerMessage::Resync(resync) if resync.snapshot == room.snapshot())
+    );
+    assert!(
+        matches!(welcome.body, ServerMessage::Welcome(welcome) if welcome.snapshot == room.snapshot())
+    );
+    assert!(room.pop_for(NEWCOMER).is_none());
+    assert_eq!(room.snapshot().host, Some(HOST));
+}
+
+#[test]
+fn a_full_outbox_supersedes_a_pending_member_left_update_with_a_complete_snapshot() {
+    let (inbox, mut room) = Room::new(
+        RoomId("test-room".into()),
+        RoomConfig {
+            outbox_capacity: 1,
+            ..RoomConfig::default()
+        },
+    );
+    submit(
+        &inbox,
+        &mut room,
+        hello_with_extensions(HOST, 0, &["x.lmp.member-left"]),
+    );
+    take(&mut room, HOST);
+    submit(&inbox, &mut room, hello(GUEST, 1));
+    take(&mut room, HOST);
+    take(&mut room, GUEST);
+    submit(&inbox, &mut room, hello(NEWCOMER, 2));
+    for id in [HOST, GUEST, NEWCOMER] {
+        take(&mut room, id);
+    }
+
+    submit(
+        &inbox,
+        &mut room,
+        RoomInput::Disconnected { client_id: GUEST },
+    );
+    submit(
+        &inbox,
+        &mut room,
+        RoomInput::Disconnected {
+            client_id: NEWCOMER,
+        },
+    );
+    let update = read(&take(&mut room, HOST));
+    assert_eq!(update.rev, Rev(5));
+    assert!(
+        matches!(update.body, ServerMessage::Resync(resync) if resync.snapshot == room.snapshot())
+    );
+    assert!(room.pop_for(HOST).is_none());
+}
+
+#[test]
 fn a_full_outbox_supersedes_a_pending_member_join_update_with_a_complete_snapshot() {
     let (inbox, mut room) = Room::new(
         RoomId("test-room".into()),

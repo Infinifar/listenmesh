@@ -492,8 +492,8 @@ MUST NOT be clamped to it, and the media's real length wins.
    digits, `-` and `_`, at least a vendor and one name label, at most 128 bytes.
    Decoders MUST reject envelopes with invalid names.
 3. The `x.lmp.` namespace is reserved for this project. It includes
-   `x.lmp.host.reclaim` (§3.5), `x.lmp.resync` and `x.lmp.member-joined` (§6.1), and
-   `x.lmp.membership` (§6.7).
+   `x.lmp.host.reclaim` (§3.5), `x.lmp.resync`, `x.lmp.member-joined` and
+   `x.lmp.member-left` (§6.1), and `x.lmp.membership` (§6.7).
 4. Receivers that do not understand an extension MUST ignore it (and MUST NOT close the
    connection). Therefore an extension MUST NOT be required for correct operation of
    the core protocol.
@@ -534,6 +534,15 @@ MUST NOT be clamped to it, and the media's real length wins.
    already present at a new revision. Membership entries are keyed by ID.
    The newcomer still receives a complete `Welcome`, and peers without the
    capability or with an overflowed outbox receive a full snapshot.
+8. When a guest leaves, the server MAY send remaining clients that advertised
+   `x.lmp.member-left` an extension of that name in place of a membership snapshot.
+   Its payload is the departed guest's raw 16-byte `ClientId`. The envelope carries
+   the current epoch and the revision of the removal. At the next consecutive
+   revision, the recipient removes that ID from the member list. The recipient
+   ignores a replay at an already applied revision and requests `Resync` on a
+   gap, a malformed payload, or an ID that is absent or belongs to the host or
+   recipient. Peers without the capability or with an overflowed outbox receive
+   a full snapshot. Authority changes continue to use `HostChanged` and `Resync`.
 
 Implementation: [#6](https://github.com/Infinifar/listenmesh/issues/6).
 

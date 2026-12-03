@@ -9,9 +9,9 @@ use lmp_core::codec::{CodecError, MAX_MESSAGE_SIZE, encode, encode_shared};
 use lmp_core::message::{
     ClientEnvelope, ClientId, ClientMessage, Content, DRIFT_CANARY_EXTENSION, Envelope, Extension,
     HOST_RECLAIM_EXTENSION, Hello, HostChangeReason, HostChanged, HostMode, Intent,
-    MEMBER_JOINED_EXTENSION, Member, PROTOCOL_VERSION, PlayAction, PlaybackState, Probe,
-    ProbeReply, Profile, QueueChanged, QueueEntry, RESYNC_REQUEST_EXTENSION, Resync, RoomId,
-    ServerMessage, ServerRestarting, SetReady, Snapshot, Timeline, Welcome,
+    MEMBER_JOINED_EXTENSION, MEMBER_LEFT_EXTENSION, Member, PROTOCOL_VERSION, PlayAction,
+    PlaybackState, Probe, ProbeReply, Profile, QueueChanged, QueueEntry, RESYNC_REQUEST_EXTENSION,
+    Resync, RoomId, ServerMessage, ServerRestarting, SetReady, Snapshot, Timeline, Welcome,
 };
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 use lmp_core::timeline::position_at;
@@ -166,6 +166,7 @@ struct Connection {
     last_probe_at: Option<HostTime>,
     drift_canary: bool,
     supports_member_joined: bool,
+    supports_member_left: bool,
     resume_secret: Option<MembershipSecret>,
     resumed_in: Option<Epoch>,
     rtt: Option<Duration>,
@@ -193,6 +194,7 @@ impl Connection {
             last_probe_at: None,
             drift_canary: false,
             supports_member_joined: false,
+            supports_member_left: false,
             resume_secret,
             resumed_in: None,
             rtt: None,
@@ -616,16 +618,11 @@ impl Room {
         }
         let hz = hello.clock_req.max_probe_hz.min(MAX_PROBE_HZ);
         let probe_interval_ns = (hz > 0).then(|| NANOS_PER_SECOND.div_ceil(u64::from(hz)));
-        let drift_canary = hello
-            .caps
-            .extensions
-            .iter()
-            .any(|name| name == DRIFT_CANARY_EXTENSION);
-        let supports_member_joined = hello
-            .caps
-            .extensions
-            .iter()
-            .any(|name| name == MEMBER_JOINED_EXTENSION);
+        let supports_extension =
+            |extension: &str| hello.caps.extensions.iter().any(|name| name == extension);
+        let drift_canary = supports_extension(DRIFT_CANARY_EXTENSION);
+        let supports_member_joined = supports_extension(MEMBER_JOINED_EXTENSION);
+        let supports_member_left = supports_extension(MEMBER_LEFT_EXTENSION);
         let proof = admission
             .as_ref()
             .map_or(MembershipProof::default(), |admission| admission.proof);
@@ -648,6 +645,7 @@ impl Room {
                 existing.last_probe_at = None;
                 existing.drift_canary = drift_canary;
                 existing.supports_member_joined = supports_member_joined;
+                existing.supports_member_left = supports_member_left;
                 existing.resumed_in = Some(self.epoch);
             }
             self.note_host_activity(from, self.now);
@@ -688,6 +686,7 @@ impl Room {
                 probe_interval_ns,
                 drift_canary,
                 supports_member_joined,
+                supports_member_left,
                 resumed_in: resume_secret.map(|_| self.epoch),
                 ..Connection::new(
                     from,
@@ -726,7 +725,11 @@ impl Room {
         self.members.remove(&client_id);
         self.drift.member_left(client_id, false);
         self.rev = rev;
-        self.publish(None)?;
+        let left = self.frame_at(
+            rev,
+            ServerMessage::Extension(Extension::member_left(client_id)),
+        )?;
+        self.publish_with_fallback(Some(left), |member| member.supports_member_left)?;
         self.advance_playback(now)
     }
 
