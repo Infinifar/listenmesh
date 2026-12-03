@@ -523,6 +523,17 @@ across the original, split and merged catalogs. A separate copy of the split
 catalog started both nodes. Using `join-cluster`, a client read the saved track
 and a nonzero playback position from one room on each owner.
 
+A separate Rocky drill stopped the release node with `SIGKILL` while 5,000
+rooms of 20 members were active. All rooms had acknowledged the first
+control intent, and the second round was in progress. Rebalancing the
+crashed catalog moved 2,549 rooms to a second node. The digest of all 5,000
+room IDs and checkpoint payloads matched across the crash copy and both
+new shards. Fresh authenticated QUIC clients read the saved track in every
+room from its independently predicted owner. Each epoch advanced by one,
+and each restored envelope revision exceeded all recorded control revisions
+from the crashed run. The restored active timeline lagged the newest
+recorded control revision by one in 500 rooms.
+
 A five-minute fanout run used the Rocky release binaries from `6c674b7` with
 500 rooms of 200 members and 300 one-second rounds. The coordinator pinned
 the node to CPUs 208–223 and assigned four consecutive CPUs to each of four
