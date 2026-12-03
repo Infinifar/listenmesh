@@ -181,10 +181,15 @@ The [capacity runner](../crates/lmp-conformance/README.md#measure-capacity-on-on
 drives real QUIC client sessions and checks every member's applied timeline.
 On a Linux loopback host, 5,000 rooms with two members each measured 2.325 ms
 P99 over 15,000 intents after checkpoint batching, using the default one-second
-checkpoint interval. After adding the opt-in member-joined extension, a run
-of 224 rooms with 200 members each measured 3.837 ms P99 over 672 intents with
-separate CPU sets for the node and generator. The full-size run with 200
-members in each of 5,000 rooms is pending.
+checkpoint interval. In a follow-up with 224 rooms and 200 members per room,
+limiting the generator to 24 concurrent room fills reduced admission time
+from 60.109 s to 39.946 s. The grouped run measured 3.718 ms P99 over 672
+intents. The default run filled every room and hit a client silence timeout
+before it could report a P99. A grouped repeat filled in 39.402 s and measured
+4.073 ms P99. These runs used separate CPU sets for the node and generator.
+At 240 rooms with 200 members each, a run with eight parallel joins
+filled all 240 rooms in 45.808 s and hit a client silence timeout during
+measurement. The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:
 

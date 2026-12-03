@@ -57,7 +57,16 @@ async fn run_capacity(max_members: usize) -> TestResult<(Output, Option<String>)
             .args(["capacity", &address.to_string(), NAME])
             .arg(certificate)
             .arg(token_file)
-            .args(["2", "3", "--rounds", "2", "--round-ms", "350"])
+            .args([
+                "2",
+                "3",
+                "--parallel-rooms",
+                "1",
+                "--rounds",
+                "2",
+                "--round-ms",
+                "350",
+            ])
             .arg("--samples")
             .arg(&samples)
             .output(),
@@ -85,6 +94,7 @@ async fn measures_every_members_applied_control_update() -> TestResult {
         stdout.contains("rooms=2 members_per_room=3 connected=6"),
         "{stdout}"
     );
+    assert!(stdout.contains("parallel_rooms=1 "), "{stdout}");
     assert!(stdout.contains("intents=4 receipts=12"), "{stdout}");
     assert!(stdout.contains("p99_ms="), "{stdout}");
     let report = report.ok_or("missing complete measurements")?;

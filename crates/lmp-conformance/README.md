@@ -123,6 +123,12 @@ The P99 uses the nearest rank over these per-intent samples, with a strict
 50 ms threshold. The CSV records complete observations even when the measured
 P99 exceeds the threshold.
 
+Use `--parallel-rooms` to cap how many rooms each generator fills concurrently.
+By default it starts filling every room, subject to `--parallel-joins`, which
+limits individual connection attempts. Each room admits one member at a time.
+Filled rooms stay connected while the other rooms join. The runner measures
+intents once every room is full.
+
 For M4, give each load generator a disjoint range of the 5,000 room numbers
 using `--first-room` and the positional room count. Use 200 members per room,
 the same node address and certificate, and the same `--start-at` Unix second

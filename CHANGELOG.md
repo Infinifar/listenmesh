@@ -64,6 +64,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   Upgrade the client and server together.
 - Queued room checkpoints share immediate redb transactions under load.
 - Clients can opt into compact admission notifications for established room members.
+- Capacity runs can cap parallel room fills and surface disconnected clients
+  while a room is still admitting its members.
 
 ### Fixed
 

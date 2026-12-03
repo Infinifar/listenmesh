@@ -24,7 +24,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use crate::scenario::{Result, progress, require};
 
 const USAGE: &str = "Usage: lmp-conformance capacity ADDRESS TLS_NAME CERT_DER TOKEN ROOMS MEMBERS
-    [--first-room N] [--parallel-joins N] [--loopback-sources N]
+    [--first-room N] [--parallel-rooms N] [--parallel-joins N] [--loopback-sources N]
     [--rounds N] [--round-ms N] [--start-at UNIX_SECONDS] [--samples CSV]";
 const TARGET: Duration = Duration::from_millis(50);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -41,6 +41,7 @@ struct Config {
     rooms: u32,
     members: usize,
     first_room: u64,
+    parallel_rooms: usize,
     parallel_joins: usize,
     loopback_sources: u8,
     rounds: u32,
@@ -76,6 +77,7 @@ impl Config {
             rooms: string(rooms)?.parse()?,
             members: string(members)?.parse()?,
             first_room: 0,
+            parallel_rooms: usize::MAX,
             parallel_joins: 48,
             loopback_sources: 0,
             rounds: 3,
@@ -89,6 +91,7 @@ impl Config {
             };
             match name.to_str() {
                 Some("--first-room") => config.first_room = string(value)?.parse()?,
+                Some("--parallel-rooms") => config.parallel_rooms = string(value)?.parse()?,
                 Some("--parallel-joins") => config.parallel_joins = string(value)?.parse()?,
                 Some("--loopback-sources") => config.loopback_sources = string(value)?.parse()?,
                 Some("--rounds") => config.rounds = string(value)?.parse()?,
@@ -112,6 +115,10 @@ impl Config {
         require(
             config.parallel_joins > 0 && config.parallel_joins <= Semaphore::MAX_PERMITS,
             "invalid parallel join count",
+        )?;
+        require(
+            config.parallel_rooms > 0,
+            "--parallel-rooms must be positive",
         )?;
         require(
             config.rounds > 0 && config.round_ms > 0,
@@ -378,20 +385,25 @@ impl Room {
         let mut peers = JoinSet::new();
         let mut rev = Rev(0);
         for member in 0..count {
-            let mut session = load
-                .connect(
-                    usize::try_from(index)?,
-                    member,
-                    &id,
-                    client_id(number, member)?,
-                )
-                .await
-                .map_err(|error| format!("room {number} admitting member {member}: {error}"))?;
+            let connect = load.connect(
+                usize::try_from(index)?,
+                member,
+                &id,
+                client_id(number, member)?,
+            );
+            let mut session = tokio::select! {
+                biased;
+                stopped = peers.join_next(), if !peers.is_empty() => Err(peer_stopped(stopped)),
+                joined = connect => joined,
+            }
+            .map_err(|error| format!("room {number} admitting member {member}: {error}"))?;
             let snapshot = session.snapshot().ok_or("missing Welcome snapshot")?;
-            require(
-                snapshot.members.len() == member + 1 && snapshot.host == Some(host_id),
-                "Welcome did not confirm the expected room occupancy and host",
-            )?;
+            if snapshot.members.len() != member + 1 || snapshot.host != Some(host_id) {
+                return Err(format!(
+                    "room {number} admitting member {member}: Welcome reports {} of {} members and expected host present={}",
+                    snapshot.members.len(), member + 1, snapshot.host == Some(host_id),
+                ).into());
+            }
             if member == 0 {
                 require(
                     snapshot.queue.is_empty(),
@@ -400,9 +412,6 @@ impl Room {
                 prepare_track(&mut session).await?;
             }
             rev = session.version().ok_or("missing Welcome version")?.1;
-            if let Some(stopped) = peers.try_join_next() {
-                return Err(peer_stopped(Some(stopped)));
-            }
             let member_commands = host_commands.take();
             let updates = updates.clone();
             peers.spawn(async move {
@@ -581,21 +590,39 @@ async fn measure(config: Config) -> Result<()> {
     let started = Instant::now();
     let rooms = usize::try_from(load.config.rooms)?;
     let mut joining = JoinSet::new();
-    for index in 0..load.config.rooms {
+    let mut pending = 0..load.config.rooms;
+    let open_room = |index| {
         let load = Arc::clone(&load);
-        joining.spawn(async move { Room::open(&load, index).await });
+        async move { Room::open(&load, index).await }
+    };
+    for index in pending.by_ref().take(load.config.parallel_rooms) {
+        joining.spawn(open_room(index));
     }
+    let parallel_rooms = joining.len();
     let mut ready = Vec::with_capacity(rooms);
     while let Some(joined) = joining.join_next().await {
         ready.push(joined??);
         if ready.len().is_multiple_of(100) {
             progress(&format!("filled_rooms={}/{rooms}", ready.len()))?;
         }
+        if let Some(index) = pending.next() {
+            joining.spawn(open_room(index));
+        }
+    }
+    for room in &mut ready {
+        if let Some(stopped) = room.peers.try_join_next() {
+            return Err(format!(
+                "room {} lost a member before measurement: {}",
+                room.number,
+                peer_stopped(Some(stopped)),
+            )
+            .into());
+        }
     }
     let schedule = Schedule::new(&load.config)?;
     let members = load.config.members;
     progress(&format!(
-        "loaded rooms={rooms} members_per_room={members} connected={} join_seconds={:.3} admission_retries={} start_unix_ns={}",
+        "loaded rooms={rooms} members_per_room={members} connected={} join_seconds={:.3} admission_retries={} parallel_rooms={parallel_rooms} start_unix_ns={}",
         rooms.checked_mul(members).ok_or("member count overflows")?,
         started.elapsed().as_secs_f64(),
         load.admission_retries.load(Ordering::Relaxed),
