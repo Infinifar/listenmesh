@@ -3,8 +3,8 @@
 Companion to [`protocol.md` §7](protocol.md#7-media-alignment-algorithms). Status:
 **M2 implementation in progress**. The demo uses callback frame progress,
 device-reported timing, per-client latency correction and bounded rate changes.
-The 30-minute two-machine acceptance test is pending. See the [roadmap](roadmap.md)
-and issues [#3](https://github.com/Infinifar/listenmesh/issues/3) and
+The shared two-machine analog recording and listening check are pending. See
+the [roadmap](roadmap.md) and issues [#3](https://github.com/Infinifar/listenmesh/issues/3) and
 [#10](https://github.com/Infinifar/listenmesh/issues/10).
 
 ## 1. Why a media clock is mandatory
@@ -221,5 +221,21 @@ recorders captured the same virtual monitor from before playback started.
 Both players closed normally, and all 60 canaries were below 15 ms. Each
 recording contained all 1,800 marker pairs at 0.167 ms P95. After alignment,
 both recordings contained the same 256 consecutive zero frames on both
-channels. The 5.333 ms gap exceeded the continuity limit. The two-machine
-listening test is pending.
+channels. The 5.333 ms gap exceeded the continuity limit.
+
+A later run used two Linux machines joined over Tailscale. Each recorded its
+own 48 kHz PipeWire digital monitor at a 512-frame graph quantum, with both
+output offsets set to zero. The recorder timestamped each buffer on its local
+monotonic clock. Independent round-trip probes bounded each guest marker time
+between a local send and receive. The farther end of that interval from the
+matching host marker bounds the absolute skew without assuming symmetric delay.
+
+The 30-minute steady window contained all 1,800 marker pairs. The P95 of the
+per-marker bounds was 4.926 ms. All 60 canaries were below 15 ms and the
+histogram put their P95 at 1 ms or less. Each player applied slew between
+−416 and +416 ppm and reported zero output underruns. The longest low-level
+interval was 0.375 ms on both channels, and the buffer traces were continuous.
+Delayed TCP probes widened some individual intervals enough to leave the
+maximum skew during the earlier transitions unresolved. The separate UDP
+repeat measured those transitions with a tighter bound. The shared analog
+recording and listening check are pending.

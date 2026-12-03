@@ -57,6 +57,10 @@ rate corrections. A 10-minute Tailscale run between two Linux machines
 exercised late join, pause, resume and forward seek. Both local digital
 recordings contained all 612 expected shared markers. The longest low-level
 interval in the checked playback ranges was 0.375 ms on each machine.
+A two-machine repeat used timestamped PipeWire digital monitors and independent
+UDP clock probes. All 617 required marker pairs were present, including the
+first shared markers after late join, resume and seek. The largest upper bound
+on absolute skew was 5.591 ms with zero output offset on both players.
 The two-machine exit test with a shared analog recorder is pending.
 See the [CLI demo](../crates/lmp-cli/README.md) for launching separate processes.
 
@@ -98,6 +102,9 @@ The demo plays local FLAC and MP3 files alongside PCM WAV, applies device latenc
 offsets and exports canary-based drift histograms.
 The [measurement procedure](media-clock.md#7-desync-canary-and-acceptance)
 covers the recorder, marker fixture and P95 calculation.
+Two machines met the digital timing and continuity targets in a 30-minute
+steady-state run. The P95 upper bound across all 1,800 marker pairs was
+4.926 ms. The shared analog recording and listening check are pending.
 
 Acceptance criteria:
 
@@ -154,6 +161,10 @@ The local PipeWire run recorded all 81 shared markers with a maximum skew of
 0.583 ms. The first aligned pair after each fault was available within
 1.068 seconds. Replaying a copy with an inserted 80 ms audio gap failed the check.
 
+A repeat with native PipeWire recorded all 81 shared markers at a maximum
+skew of 0.229 ms. The first aligned pair after each fault was available within
+1.001 seconds. The longest low-level interval was 0.375 ms on each player.
+
 ```sh
 cargo build --locked -p lmp-cli
 python3 -B tools/m3_chaos.py --output-dir target/m3-evidence
@@ -192,9 +203,9 @@ and playback checks against a library built with Rust 1.100.1. Android
 libraries build for arm64-v8a and x86_64.
 
 [`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
-package. The unpacked archive passes 49 tests outside the workspace, and a
-fresh consumer builds against it with an empty Cargo cache. Publication to
-crates.io is pending.
+package. The unpacked archive passes 49 tests outside the workspace on
+Rust 1.88 and 1.100.1. A fresh consumer builds against it with an empty
+Cargo cache. Publication to crates.io is pending.
 
 The [capacity runner](../crates/lmp-conformance/README.md#measure-capacity-on-one-node)
 drives real QUIC client sessions and checks every member's applied timeline.
