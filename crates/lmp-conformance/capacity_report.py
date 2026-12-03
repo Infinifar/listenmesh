@@ -2,6 +2,7 @@
 """Verify and combine complete ListenMesh capacity measurements."""
 
 import argparse
+from collections import Counter
 import csv
 from pathlib import Path
 from string import hexdigits
@@ -17,8 +18,14 @@ TARGET_NS = 50_000_000
 MAX_U32 = (1 << 32) - 1
 
 
+def latency_summary(values):
+    ordered = sorted(values)
+    count = len(ordered)
+    return ordered[count - count // 100 - 1], ordered[-1]
+
+
 def measure(paths, first_room, rooms, members, rounds, start_at, *,
-            total_rooms=None, round_ms=None, run_id=None):
+            total_rooms=None, round_ms=None, run_id=None, expected_members=None):
     end_room = first_room + rooms
     if total_rooms is not None and not end_room <= total_rooms <= MAX_U32:
         raise ValueError("requested range or total room count is invalid")
@@ -54,6 +61,8 @@ def measure(paths, first_room, rooms, members, rounds, start_at, *,
                     raise ValueError(f"sample differs from the requested round interval at {at}")
                 if count < members or not first_room <= room < end_room:
                     raise ValueError(f"unexpected room or insufficient members at {at}")
+                if expected_members is not None and count != expected_members.get(room):
+                    raise ValueError(f"room {room} differs from planned membership at {at}")
                 if not 0 <= cycle < rounds or latency < 0:
                     raise ValueError(f"invalid round or latency at {at}")
                 sample_run = int(row["run_id"]) if coordinated else None
@@ -87,14 +96,23 @@ def measure(paths, first_room, rooms, members, rounds, start_at, *,
     expected = rooms * rounds
     if len(observations) != expected:
         raise ValueError(f"received {len(observations)} of {expected} required room samples")
-    ordered = sorted(observations.values())
-    p99 = ordered[expected - expected // 100 - 1]
+    p99, maximum = latency_summary(observations.values())
     print(
         f"rooms={rooms} min_members_per_room={min(member_counts.values())} "
         f"connected={sum(member_counts.values())} intents={expected} "
-        f"p99_ms={p99 / 1_000_000:.3f} max_ms={ordered[-1] / 1_000_000:.3f} "
+        f"p99_ms={p99 / 1_000_000:.3f} max_ms={maximum / 1_000_000:.3f} "
         f"p99_below_50_ms={str(p99 < TARGET_NS).lower()}"
     )
+    room_counts = Counter(member_counts.values())
+    if len(room_counts) > 1:
+        by_size = {count: [] for count in room_counts}
+        for (room, _), latency in observations.items():
+            by_size[member_counts[room]].append(latency)
+        for count in sorted(room_counts):
+            latencies = by_size[count]
+            class_p99, class_max = latency_summary(latencies)
+            print(f"members_per_room={count} rooms={room_counts[count]} intents={len(latencies)} "
+                  f"p99_ms={class_p99 / 1_000_000:.3f} max_ms={class_max / 1_000_000:.3f}")
     return p99 < TARGET_NS
 
 

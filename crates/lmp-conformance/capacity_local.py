@@ -25,19 +25,26 @@ SHUTDOWN_SECONDS = 20
 
 
 def plan_run(args):
-    per_worker, remainder = divmod(args.rooms, args.workers)
+    groups = args.room_group or [(args.rooms, args.members or 200, args.workers or 1)]
+    if any(workers > rooms for rooms, _, workers in groups) or sum(group[2] for group in groups) > 254:
+        raise ValueError("worker and source counts must fit the loopback address plan")
+    first_room = 0
+    workers = []
+    for rooms, members, count in groups:
+        per_worker, remainder = divmod(rooms, count)
+        for index in range(count):
+            count_for_worker = per_worker + (index < remainder)
+            workers.append({"first_room": first_room, "rooms": count_for_worker, "members": members})
+            first_room += count_for_worker
+    room_sizes = {members for _, members, _ in groups}
     return {
-        "rooms": args.rooms,
-        "members": args.members,
-        "connections": args.rooms * args.members,
+        "rooms": first_room,
+        "members": next(iter(room_sizes)) if len(room_sizes) == 1 else None,
+        "connections": sum(rooms * members for rooms, members, _ in groups),
         "rounds": args.rounds,
         "round_ms": args.round_ms,
         "worker_udp_recv_buffer": args.worker_udp_recv_buffer,
-        "workers": [
-            {"first_room": index * per_worker + min(index, remainder),
-             "rooms": per_worker + (index < remainder)}
-            for index in range(args.workers)
-        ],
+        "workers": workers,
     }
 
 
@@ -120,16 +127,17 @@ async def run_workers(args, plan, address, certificate, token, node, client_cpus
         ["--udp-recv-buffer", str(args.worker_udp_recv_buffer)]
         if args.worker_udp_recv_buffer is not None else []
     )
+    worker_count = len(plan["workers"])
     for index, allocation in enumerate(plan["workers"], start=1):
         log = output / f"worker-{index}.log"
         samples = output / f"worker-{index}.csv"
-        rooms = allocation["rooms"]
+        rooms, members = allocation["rooms"], allocation["members"]
         sources = [item for slot in range(1, args.sources + 1)
                    for item in ("--source-ip", f"127.0.{index}.{slot}")]
         process = await spawn([
-            *taskset(client_cpus[index - 1::args.workers]), args.worker, "capacity",
-            address, TLS_NAME, certificate, token, str(rooms), str(args.members),
-            "--first-room", str(allocation["first_room"]), "--total-rooms", str(args.rooms),
+            *taskset(client_cpus[index - 1::worker_count]), args.worker, "capacity",
+            address, TLS_NAME, certificate, token, str(rooms), str(members),
+            "--first-room", str(allocation["first_room"]), "--total-rooms", str(plan["rooms"]),
             "--parallel-joins", str(args.parallel_joins), "--parallel-rooms", str(args.parallel_rooms),
             "--rounds", str(args.rounds), "--round-ms", str(args.round_ms),
             "--wait-for-start", str(run_id), "--samples", samples, *worker_buffer, *sources,
@@ -138,11 +146,11 @@ async def run_workers(args, plan, address, certificate, token, node, client_cpus
         reports.append(samples)
         log.with_suffix(".pid").write_text(str(process.pid), encoding="ascii")
         if args.stagger:
-            await wait_for_worker(log, [node, *workers], rooms, args.members, run_id)
+            await wait_for_worker(log, [node, *workers], rooms, members, run_id)
 
     if not args.stagger:
         for allocation, (_, log) in zip(plan["workers"], workers, strict=True):
-            await wait_for_worker(log, [node, *workers], allocation["rooms"], args.members, run_id)
+            await wait_for_worker(log, [node, *workers], allocation["rooms"], allocation["members"], run_id)
 
     require_live([node, *workers])
     now = time.time_ns()
@@ -211,10 +219,16 @@ async def run(args, plan, node_cpus, client_cpus):
     if node[0].returncode != 0:
         raise RuntimeError(f"node exited unsuccessfully; see {node[1]}")
 
+    membership = {
+        room: worker["members"]
+        for worker in plan["workers"]
+        for room in range(worker["first_room"], worker["first_room"] + worker["rooms"])
+    }
     summary = StringIO()
     with redirect_stdout(summary):
-        passed = measure(reports, 0, args.rooms, args.members, args.rounds, start,
-                         total_rooms=args.rooms, round_ms=args.round_ms, run_id=run_id)
+        passed = measure(reports, 0, plan["rooms"], min(membership.values()), args.rounds, start,
+                         total_rooms=plan["rooms"], round_ms=args.round_ms, run_id=run_id,
+                         expected_members=membership)
     report = summary.getvalue()
     (output / "report.txt").write_text(report, encoding="utf-8")
     print(report, end="")
@@ -228,14 +242,25 @@ def positive(value):
     return number
 
 
+def room_group(value):
+    try:
+        rooms, members, workers = (positive(part) for part in value.split(":"))
+    except (ValueError, argparse.ArgumentTypeError):
+        raise argparse.ArgumentTypeError("expected ROOMS:MEMBERS:WORKERS with positive integers") from None
+    return rooms, members, workers
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node", type=Path, default=ROOT / "target/release/lmp")
     parser.add_argument("--worker", type=Path, default=ROOT / "target/release/lmp-conformance")
     parser.add_argument("--output", type=Path, help="new directory for the catalog, logs and samples")
-    parser.add_argument("--rooms", required=True, type=positive)
-    parser.add_argument("--members", type=positive, default=200)
-    parser.add_argument("--workers", type=positive, default=1)
+    occupancy = parser.add_mutually_exclusive_group(required=True)
+    occupancy.add_argument("--rooms", type=positive)
+    occupancy.add_argument("--room-group", action="append", type=room_group, metavar="ROOMS:MEMBERS:WORKERS",
+                           help="repeat to assign different room sizes across workers")
+    parser.add_argument("--members", type=positive, help="members per room with --rooms (default: 200)")
+    parser.add_argument("--workers", type=positive, help="worker count with --rooms (default: 1)")
     parser.add_argument("--max-connections", type=positive, help="reject a run above this connection count")
     parser.add_argument("--rounds", type=positive, default=3)
     parser.add_argument("--round-ms", type=positive, default=10_000)
@@ -250,13 +275,18 @@ def main():
     parser.add_argument("--stagger", action="store_true", help="wait for each worker before starting the next")
     parser.add_argument("--dry-run", action="store_true", help="print the plan without starting processes")
     args = parser.parse_args()
-    if args.workers > min(args.rooms, 254) or args.sources > 254:
+    if args.room_group and (args.members is not None or args.workers is not None):
+        parser.error("--members and --workers apply to --rooms; specify both in each --room-group")
+    if args.sources > 254:
         parser.error("worker and source counts must fit the loopback address plan")
-    if max(args.rooms, args.rounds, args.round_ms) > MAX_U32:
+    try:
+        plan = plan_run(args)
+    except ValueError as error:
+        parser.error(str(error))
+    if max(plan["rooms"], args.rounds, args.round_ms) > MAX_U32:
         parser.error("rooms, rounds and the round interval must fit unsigned 32-bit counters")
     if args.udp_recv_sockets > 255 or max(args.udp_recv_buffer, args.worker_udp_recv_buffer or 0) >= 1 << 31:
         parser.error("UDP receive socket count or buffer size is out of range")
-    plan = plan_run(args)
     if args.max_connections is not None and plan["connections"] > args.max_connections:
         parser.error(f"{plan['connections']} connections exceeds the connection limit of {args.max_connections}")
     if args.dry_run:
@@ -273,7 +303,7 @@ def main():
     node_cpus, client_cpus = [], []
     if args.node_cpus is not None:
         cpus = sorted(os.sched_getaffinity(0))
-        if len(cpus) < args.node_cpus + args.workers:
+        if len(cpus) < args.node_cpus + len(plan["workers"]):
             parser.error("CPU affinity must allow the node CPU count and one CPU per worker")
         node_cpus, client_cpus = cpus[:args.node_cpus], cpus[args.node_cpus:]
     try:

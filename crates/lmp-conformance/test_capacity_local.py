@@ -42,6 +42,29 @@ class CapacityLocalTest(unittest.TestCase):
         self.assertEqual(json.loads(run.stdout)["worker_udp_recv_buffer"], 4194304)
         self.assertFalse(self.output.exists())
 
+    def test_dry_run_preserves_membership_across_mixed_room_groups(self):
+        run = self.run_capacity(
+            "--dry-run", "--room-group", "454:200:4", "--room-group", "108:3:1",
+            "--room-group", "4438:2:2", "--max-connections", "100000",
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        plan = json.loads(run.stdout)
+        self.assertEqual((plan["rooms"], plan["connections"]), (5000, 100_000))
+        self.assertEqual([(worker["first_room"], worker["rooms"], worker["members"])
+                          for worker in plan["workers"]], [
+            (0, 114, 200), (114, 114, 200), (228, 113, 200), (341, 113, 200),
+            (454, 108, 3), (562, 2219, 2), (2781, 2219, 2),
+        ])
+        self.assertFalse(self.output.exists())
+
+    def test_mixed_room_groups_share_the_connection_limit(self):
+        run = self.run_capacity(
+            "--room-group", "2:200:1", "--room-group", "3:2:1", "--max-connections", "405",
+        )
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("406 connections exceeds the connection limit", run.stderr)
+        self.assertFalse(self.output.exists())
+
     def test_refuses_an_over_limit_run_before_creating_output(self):
         run = self.run_capacity("--rooms", "501", "--max-connections", "100000")
         self.assertEqual(run.returncode, 2)

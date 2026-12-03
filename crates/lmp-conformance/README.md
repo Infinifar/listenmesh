@@ -115,6 +115,17 @@ kernel receive buffer on each generator source socket. The default is the
 operating system's socket buffer. Each configured worker logs the smallest
 effective `udp_recv_buffer_bytes` across its sockets.
 
+For mixed occupancy, repeat `--room-group ROOMS:MEMBERS:WORKERS`. The groups
+use one global room schedule and share the connection limit. The coordinator
+checks each room's exact planned membership and reports P99 by room size
+alongside the pooled P99. The pooled P99 determines the exit status.
+
+```sh
+python3.11 -B crates/lmp-conformance/capacity_local.py --dry-run \
+  --room-group 454:200:4 --room-group 108:3:1 --room-group 4438:2:2 \
+  --max-connections 100000 --rounds 30 --round-ms 10000
+```
+
 Inspect a full M4 plan without starting any processes or opening sockets.
 
 ```sh

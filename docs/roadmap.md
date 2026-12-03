@@ -424,6 +424,25 @@ the 200-member rooms. Its 30-second measurement window included 61 node
 drops and zero generator drops. The scheduled disconnect phase lasted
 about 100 seconds after the common liveness tail.
 
+The coordinator's mixed room plan repeated the same occupancy over 30
+ten-second rounds on Rocky with the Rust 1.100.1 release binaries. The node
+used CPUs 144–159 and eight receive sockets. With round-robin CPU assignments
+across CPUs 160–181, the generators joined without retries and collected all
+3,000,000 member receipts for 150,000 intents. The pooled P99 was 262.792 ms,
+and the 200-member rooms measured 862.591 ms P99. Socket sampling recorded
+111,524 node UDP drops and 864,724 generator drops during measurement. The
+generator drops were confined to the four workers serving 200-member rooms.
+The combined cgroup peaked at 10.157 GiB.
+
+A follow-up gave each 200-member generator four consecutive CPUs within one
+L3 domain on CPUs 160–175. The three smaller generators used two CPUs each
+on 176–181. The node affinity, socket settings and 30-round schedule stayed
+the same. All 150,000 intents and 3,000,000 receipts completed with zero
+admission retries. Pooled P99 was 3.361 ms and the maximum was 54.361 ms.
+The 200-member rooms measured 8.843 ms P99 and 37.446 ms maximum. The node
+sampled 7,613 UDP drops during measurement and the seven generators sampled
+zero. All processes exited successfully, and the cgroup peaked at 10.130 GiB.
+
 Four sustained-fanout trials on Rocky admitted 500 rooms with 200 members
 each on one node. The four generators filled one at a time after two
 concurrent-admission attempts timed out. With 5-second rounds and 32 UDP

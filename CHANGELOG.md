@@ -79,6 +79,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   the common liveness window.
 - Distributed generators can wait for a coordinated start after admission.
   Their sample files identify the run for verification.
+- The loopback coordinator accepts mixed room occupancy, verifies the planned
+  membership of each room, and reports latency by room size.
 - Capacity generators can bind QUIC endpoints to explicitly configured local
   source addresses for runs across multiple hosts.
 - The recorded audio chaos test checks for dropouts between markers and verifies

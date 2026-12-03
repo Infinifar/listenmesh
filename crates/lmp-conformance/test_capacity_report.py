@@ -21,7 +21,7 @@ class CapacityReportTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
 
-    def samples(self, first, last, *, total=None, shifted_ms=0, start_ns=START * 10**9, run_id=None):
+    def samples(self, first, last, *, total=None, shifted_ms=0, start_ns=START * 10**9, run_id=None, members=200):
         path = self.directory / f"worker-{first}.csv"
         with path.open("w", encoding="utf-8", newline="") as output:
             writer = csv.writer(output)
@@ -29,7 +29,7 @@ class CapacityReportTest(unittest.TestCase):
             writer.writerow(columns if run_id is None else [*columns, "run_id"])
             for room in range(first, last):
                 for cycle in range(2):
-                    row = ["127.0.0.1:7443", "a" * 64, start_ns, INTERVAL, 200, room, cycle, 1_000]
+                    row = ["127.0.0.1:7443", "a" * 64, start_ns, INTERVAL, members, room, cycle, 1_000]
                     if total is not None:
                         offset = cycle * INTERVAL + room * INTERVAL // total + shifted_ms
                         row.extend([total, start_ns + offset * 10**6])
@@ -42,6 +42,22 @@ class CapacityReportTest(unittest.TestCase):
         paths = [self.samples(0, 2, total=ROOMS), self.samples(2, ROOMS, total=ROOMS)]
         with redirect_stdout(io.StringIO()):
             self.assertTrue(measure(paths, 0, ROOMS, 200, 2, START, total_rooms=ROOMS))
+
+    def test_reports_mixed_membership_and_checks_each_planned_room_size(self):
+        full = self.samples(0, 2, total=ROOMS)
+        small = self.samples(2, ROOMS, total=ROOMS, members=2)
+        membership = {0: 200, 1: 200, 2: 2, 3: 2, 4: 2}
+        with redirect_stdout(io.StringIO()) as report:
+            self.assertTrue(measure([full, small], 0, ROOMS, 2, 2, START, total_rooms=ROOMS,
+                                    expected_members=membership))
+        self.assertIn("connected=406", report.getvalue())
+        self.assertIn("members_per_room=200 rooms=2 intents=4 p99_ms=0.001", report.getvalue())
+        self.assertIn("members_per_room=2 rooms=3 intents=6 p99_ms=0.001", report.getvalue())
+
+        wrong_size = self.samples(0, 2, total=ROOMS, members=201)
+        with self.assertRaisesRegex(ValueError, "planned membership"):
+            measure([wrong_size, small], 0, ROOMS, 2, 2, START, total_rooms=ROOMS,
+                    expected_members=membership)
 
     def test_pools_only_samples_from_the_same_coordinated_run(self):
         first = self.samples(0, 2, total=ROOMS, run_id=713)
