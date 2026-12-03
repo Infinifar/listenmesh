@@ -87,8 +87,29 @@ rustup target add aarch64-linux-android x86_64-linux-android
 python3 -B sdk/build.py --android
 ```
 
-Include the generated `kotlin/jniLibs/` tree in your app's native libraries and
-use `net.java.dev.jna:jna:5.18.1@aar` for its Android runtime.
+Include the generated `kotlin/jniLibs/` tree in your app's native libraries.
+Use the JNA AAR and limit the packaged ABIs to those built by the SDK.
+Apps supporting API 23 also need [core library desugaring](https://developer.android.com/studio/write/java8-support#library-desugaring)
+because JNA uses Java 8 APIs introduced on Android in API 24. Add these
+settings to the app module's `build.gradle.kts`.
+
+```kotlin
+android {
+    defaultConfig {
+        ndk {
+            abiFilters += setOf("arm64-v8a", "x86_64")
+        }
+    }
+    compileOptions {
+        isCoreLibraryDesugaringEnabled = true
+    }
+}
+
+dependencies {
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+}
+```
 
 ### Timing and identity
 

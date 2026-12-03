@@ -211,7 +211,10 @@ The [Swift and Kotlin SDK](../sdk/README.md) exposes the core message, clock,
 timeline and drift APIs through UniFFI. Separate Swift 6.3.2 and Kotlin host
 consumers passed all 33 accepted wire vectors, 9 rejection cases, and clock
 and playback checks against a library built with Rust 1.100.1. Android
-libraries build for arm64-v8a and x86_64.
+libraries build for arm64-v8a and x86_64. An Android test APK passed the same
+Kotlin checks on x86_64 at API 23 and API 35, and through ARM64 translation
+at API 35. The app build enables core library desugaring and packages only
+the two SDK ABIs.
 
 [`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
 package. The unpacked archive passes 49 tests outside the workspace on
