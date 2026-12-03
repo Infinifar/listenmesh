@@ -142,6 +142,20 @@ vectors, and checks clock mapping, timeline projection and the drift controller.
 The `linux-sdk` GitLab job runs both host consumers on Linux and uploads the
 generated SDK, including the ARM64 iOS Swift package, as a build artifact.
 
+The `android-sdk` GitLab job packages the Kotlin consumer with both Android
+libraries and runs it on temporary KVM emulators. It tests x86_64 on Android
+API 23 and 35, and arm64-v8a through translation on API 35. The job uploads
+the Kotlin SDK, the smoke APK, and the emulator and instrumentation logs.
+
+To run the same check on x86-64 Linux, use Java 17, Gradle 9.6.1, and an
+`ANDROID_HOME` with command-line tools 16.0, SDK Platform 36, Build Tools 36.0.0,
+platform tools, the emulator, and Google APIs x86_64 system images for API 23 and 35.
+
+```sh
+python3 -B sdk/build.py --android
+python3 -B sdk/android/smoke.py
+```
+
 On an Apple Silicon Mac with Xcode and an iPhone simulator runtime, build the
 iOS package and run its application test.
 

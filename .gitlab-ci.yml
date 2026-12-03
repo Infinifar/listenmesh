@@ -80,3 +80,26 @@ linux-sdk:
     paths:
       - target/listenmesh-sdk/
     expire_in: 14 days
+
+android-sdk:
+  stage: build
+  timeout: 25m
+  script:
+    - export JAVA_HOME="${LISTENMESH_SDK_JAVA_HOME:?Configure Java 17 on the SDK runner}"
+    - export ANDROID_HOME="${LISTENMESH_ANDROID_TOOLS:?Configure the Android SDK on the runner}/sdk"
+    - export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+    - export PATH="$LISTENMESH_ANDROID_TOOLS/bin:$LISTENMESH_ANDROID_TOOLS/gradle-9.6.1/bin:$JAVA_HOME/bin:$PATH"
+    - export GRADLE_USER_HOME="$LISTENMESH_ANDROID_TOOLS/gradle-home"
+    - export GRADLE_OPTS="${LISTENMESH_ANDROID_GRADLE_OPTS:-}"
+    - cargo ndk --version
+    - python3.11 -B sdk/build.py --android --out-dir target/listenmesh-sdk-android
+    - python3.11 -B sdk/android/smoke.py --sdk-dir target/listenmesh-sdk-android
+  artifacts:
+    when: always
+    name: "listenmesh-sdk-android-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-sdk-android/kotlin/
+      - target/listenmesh-sdk-android/LICENSE-APACHE
+      - target/listenmesh-sdk-android/LICENSE-MIT
+      - target/listenmesh-android/
+    expire_in: 14 days

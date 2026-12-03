@@ -2,10 +2,14 @@ import io.github.infinifar.listenmesh.*
 import java.io.File
 
 fun main(args: Array<String>) {
+    File(args.single()).useLines { println(runSdkSmoke(it)) }
+}
+
+fun runSdkSmoke(lines: Sequence<String>): String {
     var accepted = 0
     var rejected = 0
-    File(args.single()).forEachLine { line ->
-        if (line.isBlank() || line.startsWith('#')) return@forEachLine
+    for (line in lines) {
+        if (line.isBlank() || line.startsWith('#')) continue
         val (name, hex) = line.split(' ', limit = 2)
         val bytes = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         try {
@@ -37,7 +41,7 @@ fun main(args: Array<String>) {
     }
     check(accepted > 0 && rejected > 0)
     checkPlayback()
-    println("Kotlin smoke passed $accepted wire vectors, $rejected rejection cases, and clock/playback checks")
+    return "Kotlin smoke passed $accepted wire vectors, $rejected rejection cases, and clock/playback checks"
 }
 
 private fun rejects(name: String, error: LmpException): Boolean = when (error) {

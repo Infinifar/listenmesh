@@ -1,0 +1,30 @@
+plugins {
+    id("com.android.application") version "9.4.1"
+}
+
+android {
+    namespace = "io.github.infinifar.listenmesh.verification"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "io.github.infinifar.listenmesh.verification"
+        minSdk = 23
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0"
+        ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
+    }
+
+    compileOptions {
+        isCoreLibraryDesugaringEnabled = true
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
+    }
+
+    packaging.jniLibs.useLegacyPackaging = false
+}
+
+dependencies {
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+}
