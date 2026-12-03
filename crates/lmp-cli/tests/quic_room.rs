@@ -25,6 +25,9 @@ use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::sync::oneshot;
 use tokio::time::{interval, sleep, timeout};
 
+#[cfg(any(unix, windows))]
+mod support;
+
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const NAME: &str = "listenmesh.test";
 const BUDGET: Duration = Duration::from_secs(10);
@@ -756,21 +759,20 @@ async fn planned_restart_delivers_the_notice_and_restores_authority_and_playback
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_killed_server_recovers_within_its_revision_window() -> TestResult {
     use std::process::Stdio;
 
     use quinn::rustls::pki_types::CertificateDer;
     use tokio::io::{AsyncBufReadExt as _, BufReader};
-    use tokio::process::Command;
 
     let dir = tempfile::tempdir()?;
     let certificate = dir.path().join("room.der");
     let state = dir.path().join("state");
     let room = RoomId("crash-recovery".into());
     let start = async |bind: SocketAddr, revisions: u32, delay_ms: u64| {
-        let mut server = Command::new(env!("CARGO_BIN_EXE_lmp"))
+        let mut server = support::lmp()
             .arg("serve")
             .arg(bind.to_string())
             .arg(&room.0)
@@ -782,7 +784,6 @@ async fn a_killed_server_recovers_within_its_revision_window() -> TestResult {
             .arg(revisions.to_string())
             .arg("--checkpoint-ms")
             .arg(delay_ms.to_string())
-            .kill_on_drop(true)
             .stdout(Stdio::piped())
             .spawn()?;
         let stdout = server.stdout.take().ok_or("missing server stdout")?;

@@ -49,7 +49,9 @@ GitLab's `windows-build` job cross-compiles the x64 MSVC workspace on Rocky
 and packages the test executables with a commit-bound SHA-256 manifest.
 Set `LISTENMESH_WINDOWS_NATIVE=1` on a pipeline with a `listenmesh-windows`
 PowerShell runner available to run that bundle on native Windows and archive
-the suite results.
+the suite results. The job verifies the release ZIP and runs CLI integration
+tests against its `lmp.exe`. The results identify the ZIP, binary hash and
+completed crash recovery and shard migration scenarios.
 
 ### Golden vectors
 

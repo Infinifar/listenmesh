@@ -1,6 +1,6 @@
 //! Exercise room placement, node crash recovery and offline room migration.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::error::Error;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
@@ -17,8 +17,12 @@ use quinn::rustls::pki_types::CertificateDer;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::time::timeout;
+
+mod support;
+
+use support::lmp;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const NAME: &str = "listenmesh.test";
@@ -113,12 +117,6 @@ impl Cluster {
     }
 }
 
-fn lmp() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_lmp"));
-    command.kill_on_drop(true);
-    command
-}
-
 fn success(output: Output) -> TestResult<Output> {
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
@@ -157,16 +155,23 @@ async fn fill(client: &mut QuicSession, label: &str, count: u32) -> TestResult {
     .await?
 }
 
+#[cfg(unix)]
 async fn stop(server: &mut Child) -> TestResult {
     let pid = server.id().ok_or("node already stopped")?;
     assert!(
-        Command::new("kill")
+        tokio::process::Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status()
             .await?
             .success()
     );
     assert!(timeout(TIMEOUT, server.wait()).await??.success());
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn stop(server: &mut Child) -> TestResult {
+    timeout(TIMEOUT, server.kill()).await??;
     Ok(())
 }
 
@@ -209,7 +214,14 @@ async fn rooms_recover_after_a_node_crash_and_move_to_the_new_owner() -> TestRes
         format!("alpha {}", cluster.alpha)
     );
     alpha.kill().await?;
-    let mut alpha = cluster.start("alpha", cluster.alpha, &[]).await?;
+    // Windows stops the node by terminating the child. Commit each revision
+    // during the migration setup so the last published state survives it.
+    let options: &[&str] = if cfg!(windows) {
+        &["--checkpoint-revs", "0"]
+    } else {
+        &[]
+    };
+    let mut alpha = cluster.start("alpha", cluster.alpha, options).await?;
     timeout(
         TIMEOUT,
         moving.reconnect(&alpha_endpoint, cluster.alpha, NAME),

@@ -122,7 +122,7 @@ windows-tests:
       artifacts: true
   script:
     - Expand-Archive -LiteralPath target/listenmesh-windows/windows-tests.zip -DestinationPath target/listenmesh-windows/unpacked
-    - pwsh -NoProfile -NonInteractive -File target/listenmesh-windows/unpacked/run-tests.ps1 -ExpectedRevision $env:CI_COMMIT_SHA -OutputDirectory target/listenmesh-windows-results
+    - pwsh -NoProfile -NonInteractive -File target/listenmesh-windows/unpacked/run-tests.ps1 -ExpectedRevision $env:CI_COMMIT_SHA -OutputDirectory target/listenmesh-windows-results -ReleaseDirectory target/listenmesh-cli-windows
   artifacts:
     when: always
     name: "listenmesh-windows-results-$CI_COMMIT_SHORT_SHA"

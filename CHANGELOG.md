@@ -16,7 +16,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 - CI: `fmt --check`, `clippy -D warnings`, tests on Linux/macOS/Windows,
   `rustdoc -D warnings`, MSRV check.
 - GitLab builds Windows x64 test bundles on Rocky and can run the bundles on
-  a tagged native Windows runner.
+  a tagged native Windows runner. The native job exercises crash recovery and
+  shard migration using the verified release ZIP.
 - GitLab packages `lmp-core` and verifies the standalone crate and its registry
   consumer before archiving the release candidate.
 - GitLab builds Linux and Windows x86-64 CLI release archives with source
