@@ -309,6 +309,12 @@ recorded 6,012 drops, all sampled during admission, and 3.105 ms P99. All three
 runs collected 300,000 member receipts and exited normally. The reported
 receive buffer was 425,984 bytes per socket.
 
+Another four-socket run on Rocky used the Rust 1.100.1 release build and
+admitted all 100,000 connections. The four generators collected 300,000
+member receipts for 1,500 intents. The pooled P99 was 12.457 ms, the maximum
+was 100.377 ms, and the cgroup peaked at 9.796 GiB. Node socket sampling recorded
+119,830 UDP drops, with 39,954 sampled within the 30-second measurement window.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:
