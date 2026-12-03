@@ -30,13 +30,21 @@ def tone(code):
     return samples.tobytes()
 
 
-def make_fixture(path, seconds):
+def make_fixture(path, seconds, *, continuous=False):
     if not 1 <= seconds <= MARKER_COUNT:
         raise ValueError(f"fixture duration must be 1–{MARKER_COUNT} seconds")
     tones = [tone(code) for code in range(CODE_COUNT)]
-    prefix = bytes(2 * (SAMPLE_RATE // 4))
-    gap = bytes(2 * (SAMPLE_RATE // 100))
-    suffix = bytes(2 * SAMPLE_RATE - len(prefix) - len(gap) - 2 * len(tones[0]))
+    background = bytes(2 * SAMPLE_RATE)
+    if continuous:
+        period = SAMPLE_RATE // 200
+        # Keep the background below the coded-marker detection threshold.
+        pilot = array.array("h", (round(700 * math.sin(math.tau * i / period)) for i in range(period)))
+        if sys.byteorder != "little":
+            pilot.byteswap()
+        background = pilot.tobytes() * 200
+    prefix = background[:2 * (SAMPLE_RATE // 4)]
+    gap = background[:2 * (SAMPLE_RATE // 100)]
+    suffix = background[:2 * SAMPLE_RATE - len(prefix) - len(gap) - 2 * len(tones[0])]
     with path.open("xb") as output, wave.open(output, "wb") as wav:
         wav.setparams((1, 2, SAMPLE_RATE, seconds * SAMPLE_RATE, "NONE", ""))
         for marker in range(seconds):
@@ -98,17 +106,22 @@ def marker_range(text):
     raise argparse.ArgumentTypeError(f"expected an inclusive START:END range within 0–{MARKER_COUNT - 1}")
 
 
-def read_stereo(path):
+def read_pcm(path, channels):
     with wave.open(str(path), "rb") as wav:
         rate = wav.getframerate()
-        if wav.getnchannels() != 2 or wav.getsampwidth() != 2 or rate < 44_100:
-            raise ValueError("expected a stereo 16-bit PCM capture at 44.1 kHz or higher")
+        if wav.getnchannels() != channels or wav.getsampwidth() != 2 or rate < 44_100:
+            layout = "stereo" if channels == 2 else f"{channels}-channel"
+            raise ValueError(f"expected a {layout} 16-bit PCM capture at 44.1 kHz or higher")
         samples = array.array("h", wav.readframes(wav.getnframes()))
-        if len(samples) != 2 * wav.getnframes():
+        if len(samples) != channels * wav.getnframes():
             raise ValueError("capture is truncated")
         if sys.byteorder != "little":
             samples.byteswap()
         return samples, rate
+
+
+def read_stereo(path):
+    return read_pcm(path, 2)
 
 
 def compare(path, ranges, threshold, p95_limit_ms):
@@ -117,11 +130,15 @@ def compare(path, ranges, threshold, p95_limit_ms):
     if p95_limit_ms is not None and (not math.isfinite(p95_limit_ms) or p95_limit_ms <= 0):
         raise ValueError("P95 limit must be finite and positive")
     expected = [marker for interval in ranges for marker in interval]
-    if expected != sorted(set(expected)):
+    if not expected or expected != sorted(set(expected)):
         raise ValueError("expected marker ranges must be disjoint and in playback order")
     samples, rate = read_stereo(path)
     left = detect_markers(samples[::2], rate, threshold)
     right = detect_markers(samples[1::2], rate, threshold)
+    return compare_markers(left, right, rate, expected, (interval.start for interval in ranges), p95_limit_ms)
+
+
+def compare_markers(left, right, rate, expected, report_starts, p95_limit_ms=None):
     expected_set = set(expected)
     window = set(range(expected[0], expected[-1] + 1))
     for label, track in [("left", left), ("right", right)]:
@@ -145,8 +162,7 @@ def compare(path, ranges, threshold, p95_limit_ms):
         f"paired_markers={len(expected)} max_abs_skew_ms={skew:.3f} worst_marker={worst} "
         f"p95_abs_skew_ms={p95:.3f} median_signed_skew_ms={statistics.median(signed):.3f}"
     )
-    for interval in ranges:
-        first = interval.start
+    for first in report_starts:
         print(
             f"marker={first} left_at_seconds={left[first] / rate:.6f} "
             f"right_at_seconds={right[first] / rate:.6f} signed_skew_ms={skew_ms(first):.3f}"

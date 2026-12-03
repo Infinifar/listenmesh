@@ -136,13 +136,22 @@ without closing its socket; restart the server) during playback: audio never sto
 surviving clients, every client re-converges to < 50 ms within 10 s of each event, and
 no client accepts a stale-epoch message.
 
-Run the local audio scenario on Linux with PipeWire, `pactl`, `parec`, and
-Python 3.10 or newer. The runner captures two virtual audio outputs. The
-session tests check rejection of stale epochs.
+Run the local audio scenario on Linux with PipeWire, `pactl`, `parec`, `paplay`,
+and Python 3.10 or newer. The fixture plays a quiet tone between coded markers,
+so the checker can detect silence between markers. The recording contains the
+two virtual outputs and a third channel with a cue issued after each fault.
+The check requires the first aligned pair after each cue to reach the recorder
+within 10 seconds of the fault. It also checks continuous playback across the
+scenario. The session tests check rejection of stale epochs.
+
+The local PipeWire run recorded all 81 shared markers with a maximum skew of
+0.708 ms. The first aligned pair after each fault was available within
+1.069 seconds. Replaying a copy with an inserted 80 ms audio gap failed the check.
 
 ```sh
 cargo build --locked -p lmp-cli
-python3 -B tools/m3_chaos.py
+python3 -B tools/m3_chaos.py --output-dir target/m3-evidence
+python3 -B tools/m3_chaos.py --verify-capture target/m3-evidence
 ```
 
 Issues: [#7](https://github.com/Infinifar/listenmesh/issues/7),

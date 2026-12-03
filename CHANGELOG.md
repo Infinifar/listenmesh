@@ -71,6 +71,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   verify each slot when pooling results from separate generators.
 - Capacity generators can bind QUIC endpoints to explicitly configured local
   source addresses for runs across multiple hosts.
+- The recorded audio chaos test checks for dropouts between markers and verifies
+  the playback alignment deadline after each failure.
 - Established native clients cap adaptive clock probing at 2 Hz during recent
   jitter or repeated losses.
 - Native and browser peers use separately sized tasks. Clock estimation ranks
