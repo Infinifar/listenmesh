@@ -6,7 +6,7 @@ criteria and a single **exit test** that decides whether it is done. Targets com
 [`protocol.md` §8](protocol.md#8-precision-targets); no results are claimed until
 measured.
 
-The development branch has reached M4. Native Windows and macOS CI and the
+The development branch has reached M4. Hosted Windows and macOS CI and the
 wired analog checks remain open from earlier milestones.
 
 ```mermaid
@@ -21,10 +21,15 @@ flowchart LR
 ## M0 — Scaffolding and spec
 
 Rust 1.100.1 cross-built all default-feature workspace targets for
-`x86_64-pc-windows-msvc`. Under Wine 11.23, 134 tests passed and 20 IPv4 QUIC
-tests failed during socket setup. An isolated build with the
+`x86_64-pc-windows-msvc`. On native Windows 10 build 19045.6466, all 23
+workspace test executables exited successfully and all 155 Windows-enabled
+tests passed with the locked dependencies. This includes 14 real QUIC room
+integration tests.
+
+In an earlier run under Wine 11.23, 134 tests passed and 20 IPv4 QUIC tests
+failed during socket setup. An isolated build with the
 [upstream `IPV6_V6ONLY` fix](https://github.com/quinn-rs/quinn/commit/17596dd)
-passed all 154 tests under the same Wine version. Native Windows and macOS CI
+passed all 154 tests under the same Wine version. Hosted Windows and macOS CI
 are pending. On Linux, Rust 1.88.0 passed the all-target, all-feature check and
 all 170 workspace tests.
 
