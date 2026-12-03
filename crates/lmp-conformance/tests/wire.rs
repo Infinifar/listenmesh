@@ -605,7 +605,10 @@ fn from_hex(s: &str) -> Vec<u8> {
 }
 
 fn fixture_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURE)
+    // Native test bundles set the package directory after extraction.
+    let package =
+        std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    PathBuf::from(package).join(FIXTURE)
 }
 
 fn encoded_vectors() -> BTreeMap<&'static str, Vec<u8>> {

@@ -2,7 +2,7 @@ workflow:
   rules:
     - if: '$CI_COMMIT_BRANCH'
 
-stages: [test, build]
+stages: [test, build, verify]
 
 default:
   tags: [listenmesh-rocky]
@@ -61,6 +61,45 @@ linux-build:
     paths:
       - target/release/lmp
       - target/release/lmp-conformance
+    expire_in: 14 days
+
+windows-build:
+  stage: build
+  timeout: 25m
+  script:
+    - export PATH="${LISTENMESH_WINDOWS_TOOLS:?Configure the Windows toolchain on the runner}/bin:$PATH"
+    - export XWIN_CACHE_DIR="$LISTENMESH_WINDOWS_TOOLS/windows-sdk"
+    - export XWIN_ARCH=x86_64
+    - mkdir -p target/listenmesh-windows
+    - cargo xwin build --workspace --all-targets --locked --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics > target/listenmesh-windows/cargo-artifacts.jsonl
+    - python3.11 -B tools/windows/package_tests.py target/listenmesh-windows/cargo-artifacts.jsonl target/listenmesh-windows/windows-tests.zip "$CI_COMMIT_SHA"
+  artifacts:
+    name: "listenmesh-windows-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-windows/windows-tests.zip
+    expire_in: 14 days
+
+windows-tests:
+  stage: verify
+  tags: [listenmesh-windows]
+  before_script: []
+  timeout: 15m
+  rules:
+    - if: '$LISTENMESH_WINDOWS_NATIVE == "1"'
+  variables:
+    GIT_STRATEGY: empty
+    FF_ENABLE_JOB_CLEANUP: "true"
+  needs:
+    - job: windows-build
+      artifacts: true
+  script:
+    - Expand-Archive -LiteralPath target/listenmesh-windows/windows-tests.zip -DestinationPath target/listenmesh-windows/unpacked
+    - pwsh -NoProfile -NonInteractive -File target/listenmesh-windows/unpacked/run-tests.ps1 -ExpectedRevision $env:CI_COMMIT_SHA -OutputDirectory target/listenmesh-windows-results
+  artifacts:
+    when: always
+    name: "listenmesh-windows-results-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-windows-results/
     expire_in: 14 days
 
 linux-sdk:

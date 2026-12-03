@@ -15,6 +15,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   and `lmp-cli`; pinned toolchain, shared lints, rustfmt and clippy configuration.
 - CI: `fmt --check`, `clippy -D warnings`, tests on Linux/macOS/Windows,
   `rustdoc -D warnings`, MSRV check.
+- GitLab builds Windows x64 test bundles on Rocky and can run the bundles on
+  a tagged native Windows runner.
 - Community files: contributing guide (incl. ADR process), code of conduct,
   security policy, issue and pull request templates.
 - `lmp-core`: core message set (`Envelope`, client/server messages, `Content`,
