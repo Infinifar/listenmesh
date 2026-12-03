@@ -162,7 +162,19 @@ python3 -B tools/m2_check.py capture.wav --room demo --first-marker 41 \
 Listen to the outputs for artifacts during slew and record the output paths and
 applied calibration values alongside the numeric results.
 
-In a 30-minute local PipeWire run, the acoustic P95 was 0.667 ms across all
-1,800 paired markers. All 60 accepted canaries were below 15 ms and the measured
-slew range was −416 to +416 ppm on both players. The two-machine capture and
-listening check are pending.
+The `audio_timing` exit line counts playback callbacks and output underrun
+notifications received from CPAL over the life of the stream. The maximum
+callback excess is the largest positive interval between consecutive callbacks
+that report a playback position, after subtracting the previous callback's
+buffer duration. The timestamp is the later callback's time on the client's
+local monotonic clock. A callback without a playback position resets the
+interval. When using PipeWire, compare these values with the playback node's
+`ERR` counter from `pw-top` and the recorded waveform. The counts cover
+different parts of the audio path.
+
+In a 30-minute run with two local PipeWire outputs, the recorded P95 was 0.667 ms
+across all 1,800 paired markers. All 60 accepted canaries were below 15 ms and
+the applied slew range was −416 to +416 ppm on both players. The host channel
+had a single 256-frame gap (5.333 ms at 48 kHz). Pausing the host process in a
+separate controlled run reproduced that gap length. The cause of the original
+gap and the two-machine capture and listening check are pending.

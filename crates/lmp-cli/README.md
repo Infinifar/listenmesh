@@ -44,10 +44,11 @@ The audio client reports buffer readiness when its preloaded file covers the
 current playhead or group seek target. While playing, `rendered_ms` and
 `expected_ms` refer to the same estimated device presentation time. Audio status
 also shows `resampled_blocks` and the cumulative applied slew range in ppm. A
-normal exit prints that range in `audio_summary` for the entire stream. Omit
-`--audio` for a playhead-only client with simulated seek readiness. Use
-`127.0.0.1` and separate terminals for a local test. For IPv6, enclose the address
-in brackets in the socket argument.
+normal exit prints that range in `audio_summary` and reports playback callback
+timing and CPAL underrun notifications in `audio_timing`. Omit `--audio` for a
+playhead-only client with simulated seek readiness. Use `127.0.0.1` and separate
+terminals for a local test. For IPv6, enclose the address in brackets in the socket
+argument.
 
 The client continues on its local playback schedule during a network interruption.
 After reconnecting, it probes the room clock again before switching to the new

@@ -75,6 +75,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   the playback alignment deadline after each failure.
 - The native audio client reports cumulative applied slew extrema. The M2 checker
   verifies those extrema, canary histograms and paired recording markers.
+- The native audio client's exit summary reports playback callback timing and
+  CPAL underrun notifications.
 - Established native clients cap adaptive clock probing at 2 Hz during recent
   jitter or repeated losses.
 - Native and browser peers use separately sized tasks. Clock estimation ranks

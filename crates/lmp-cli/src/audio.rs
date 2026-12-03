@@ -77,11 +77,69 @@ pub(super) struct AudioReport {
     pub resampling: ResamplingStats,
 }
 
+#[derive(Default)]
+pub(super) struct CallbackTiming {
+    pub callbacks: u64,
+    pub max_excess_ns: u64,
+    pub max_excess_at_ns: u64,
+    next_nominal_ns: Option<u64>,
+}
+
+impl CallbackTiming {
+    fn record(&mut self, now: u64, frames: usize, rate: u32) {
+        if let Some(nominal) = self.next_nominal_ns {
+            let excess = now.saturating_sub(nominal);
+            if excess > self.max_excess_ns {
+                self.max_excess_ns = excess;
+                self.max_excess_at_ns = now;
+            }
+        }
+        let frames = u64::try_from(frames).unwrap_or(u64::MAX);
+        let duration_ns = frames.saturating_mul(NANOS_PER_SECOND) / u64::from(rate);
+        self.next_nominal_ns = Some(now.saturating_add(duration_ns));
+        self.callbacks = self.callbacks.saturating_add(1);
+    }
+
+    fn idle(&mut self) {
+        self.next_nominal_ns = None;
+    }
+}
+
+struct StreamErrors {
+    failed: Arc<AtomicBool>,
+    xruns: u64,
+    final_count: Option<oneshot::Sender<u64>>,
+}
+
+impl StreamErrors {
+    fn record(&mut self, kind: cpal::ErrorKind) {
+        if kind == cpal::ErrorKind::Xrun {
+            self.xruns = self.xruns.saturating_add(1);
+        } else {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for StreamErrors {
+    fn drop(&mut self) {
+        if let Some(sender) = self.final_count.take() {
+            let _ = sender.send(self.xruns);
+        }
+    }
+}
+
+pub(super) struct AudioSummary {
+    pub resampling: ResamplingStats,
+    pub timing: CallbackTiming,
+}
+
 pub(super) struct Audio {
     stream: Stream,
     schedule: Input<Option<PlaybackSchedule>>,
     reports: Output<AudioReport>,
-    final_report: oneshot::Receiver<ResamplingStats>,
+    final_report: oneshot::Receiver<AudioSummary>,
+    final_xruns: oneshot::Receiver<u64>,
     failed: Arc<AtomicBool>,
     fingerprint: Fingerprint,
     duration: PosMs,
@@ -112,9 +170,10 @@ impl Audio {
             reports: publish,
             final_report: Some(complete),
             failed: Arc::clone(&failed),
+            timing: CallbackTiming::default(),
             renderer,
         };
-        let stream = match supported.sample_format() {
+        let (stream, final_xruns) = match supported.sample_format() {
             SampleFormat::F32 => callback.open::<f32>(&device, config),
             SampleFormat::F64 => callback.open::<f64>(&device, config),
             SampleFormat::I16 => callback.open::<i16>(&device, config),
@@ -129,6 +188,7 @@ impl Audio {
             schedule,
             reports,
             final_report,
+            final_xruns,
             failed,
             fingerprint,
             duration,
@@ -175,13 +235,15 @@ impl Audio {
         *self.reports.read()
     }
 
-    pub(super) async fn finish(self) -> AppResult<ResamplingStats> {
+    pub(super) async fn finish(self) -> AppResult<(AudioSummary, u64)> {
         drop(self.stream);
         let final_report = self.final_report.await?;
+        // An audio backend may deliver errors from a separate listener.
+        let xruns = self.final_xruns.await?;
         if self.failed.load(Ordering::Relaxed) {
             return Err("audio output or resampling failed".into());
         }
-        Ok(final_report)
+        Ok((final_report, xruns))
     }
 }
 
@@ -190,28 +252,35 @@ struct Callback {
     output_offset_ns: i64,
     updates: Output<Option<PlaybackSchedule>>,
     reports: Input<AudioReport>,
-    final_report: Option<oneshot::Sender<ResamplingStats>>,
+    final_report: Option<oneshot::Sender<AudioSummary>>,
     failed: Arc<AtomicBool>,
+    timing: CallbackTiming,
     renderer: Renderer,
 }
 
 impl Callback {
-    fn open<T>(mut self, device: &Device, config: StreamConfig) -> Result<Stream, cpal::Error>
+    fn open<T>(
+        mut self,
+        device: &Device,
+        config: StreamConfig,
+    ) -> Result<(Stream, oneshot::Receiver<u64>), cpal::Error>
     where
         T: SizedSample + FromSample<f32>,
     {
         let channels = usize::from(config.channels);
-        let stream_failed = Arc::clone(&self.failed);
-        device.build_output_stream(
+        let (complete, final_xruns) = oneshot::channel();
+        let mut errors = StreamErrors {
+            failed: Arc::clone(&self.failed),
+            xruns: 0,
+            final_count: Some(complete),
+        };
+        let stream = device.build_output_stream(
             config,
             move |out: &mut [T], info| self.render(out, channels, info),
-            move |error| {
-                if error.kind() != cpal::ErrorKind::Xrun {
-                    stream_failed.store(true, Ordering::Relaxed);
-                }
-            },
+            move |error| errors.record(error.kind()),
             None,
-        )
+        )?;
+        Ok((stream, final_xruns))
     }
 
     fn render<T: SizedSample + FromSample<f32>>(
@@ -230,10 +299,18 @@ impl Callback {
             .renderer
             .render(out, channels, playback_at, *self.updates.read());
         match output {
-            Ok(measurement) => self.reports.write(AudioReport {
-                measurement,
-                resampling: self.renderer.resampling,
-            }),
+            Ok(measurement) => {
+                if measurement.is_some() {
+                    self.timing
+                        .record(now, out.len() / channels, self.renderer.output_rate);
+                } else {
+                    self.timing.idle();
+                }
+                self.reports.write(AudioReport {
+                    measurement,
+                    resampling: self.renderer.resampling,
+                });
+            }
             Err(()) => {
                 out.fill(T::EQUILIBRIUM);
                 self.failed.store(true, Ordering::Relaxed);
@@ -246,7 +323,10 @@ impl Drop for Callback {
     fn drop(&mut self) {
         // Some backends can briefly retain the callback after stream drop.
         if let Some(sender) = self.final_report.take() {
-            let _ = sender.send(self.renderer.resampling);
+            let _ = sender.send(AudioSummary {
+                resampling: self.renderer.resampling,
+                timing: std::mem::take(&mut self.timing),
+            });
         }
     }
 }
@@ -495,6 +575,43 @@ mod tests {
         assert_eq!(presentation_time(u64::MAX, delay, 11_000_000), u64::MAX);
     }
 
+    #[test]
+    fn playback_timing_subtracts_the_previous_buffer_and_skips_idle_intervals() {
+        let mut timing = CallbackTiming::default();
+        timing.record(1_000_000_000, 240, 48_000);
+        timing.record(1_005_000_000, 480, 48_000);
+        timing.record(1_023_000_000, 120, 48_000);
+        timing.idle();
+        timing.record(30_000_000_000, 256, 48_000);
+
+        assert_eq!(timing.callbacks, 4);
+        assert_eq!(timing.max_excess_ns, 8_000_000);
+        assert_eq!(timing.max_excess_at_ns, 1_023_000_000);
+    }
+
+    #[test]
+    fn output_xruns_are_counted_and_other_stream_errors_remain_fatal() {
+        let (complete, mut final_xruns) = oneshot::channel();
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut errors = StreamErrors {
+            failed: Arc::clone(&failed),
+            xruns: 0,
+            final_count: Some(complete),
+        };
+        errors.record(cpal::ErrorKind::Xrun);
+        errors.record(cpal::ErrorKind::Xrun);
+        assert!(!failed.load(Ordering::Relaxed));
+
+        errors.record(cpal::ErrorKind::DeviceNotAvailable);
+        assert!(failed.load(Ordering::Relaxed));
+        assert!(matches!(
+            final_xruns.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(errors);
+        assert_eq!(final_xruns.try_recv().ok(), Some(2));
+    }
+
     fn fixture() -> Pcm {
         let mut samples = vec![-0.25; 22_050];
         samples.resize(44_100, 0.25);
@@ -639,6 +756,7 @@ mod tests {
             reports,
             final_report: Some(complete),
             failed: Arc::new(AtomicBool::new(false)),
+            timing: CallbackTiming::default(),
             renderer: Renderer::new(fixture(), 48_000)?,
         };
         callback.renderer.restart(PosMs(600));
@@ -653,7 +771,7 @@ mod tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         drop(callback);
-        assert_eq!(final_report.await?.blocks, blocks);
+        assert_eq!(final_report.await?.resampling.blocks, blocks);
         Ok(())
     }
 }

@@ -712,8 +712,14 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
         }
     }
     if let Some(audio) = audio {
-        let stats = audio.finish().await?;
-        writeln!(io::stdout().lock(), "audio_summary {stats}")?;
+        let (summary, xruns) = audio.finish().await?;
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "audio_summary {}", summary.resampling)?;
+        writeln!(
+            stdout,
+            "audio_timing playing_callbacks={} output_xruns={xruns} max_callback_excess_ns={} max_callback_excess_at_ns={}",
+            summary.timing.callbacks, summary.timing.max_excess_ns, summary.timing.max_excess_at_ns,
+        )?;
     }
     drop(client);
     active.endpoint.wait_idle().await;
