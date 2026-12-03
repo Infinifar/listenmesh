@@ -30,6 +30,14 @@ python3 -B crates/lmp-conformance/validate.py
 cargo test --locked -p lmp-conformance --test wire
 ```
 
+The browser codec uses the shared vectors for its outgoing frames and incoming
+server frames. The browser test also covers the capability offer for each
+transport and the padded clock probe datagram.
+
+```sh
+node --test tools/test_web_protocol.mjs
+```
+
 For an intentional wire change, add or update the cases in `tests/wire.rs`,
 regenerate the hex, JSON descriptions and layout, and update the protocol spec.
 The CI guard compares the generated layout, reference validation digest and

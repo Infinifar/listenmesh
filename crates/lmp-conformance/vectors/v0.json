@@ -98,6 +98,104 @@
       "rev": 0,
       "ver": 0
     },
+    "client.hello.websocket": {
+      "body": {
+        "Hello": {
+          "caps": {
+            "extensions": [
+              "x.lmp.membership",
+              "x.lmp.web-membership",
+              "x.lmp.resync",
+              "x.lmp.clock.stream"
+            ],
+            "host_modes": [
+              "SingleHost"
+            ],
+            "profiles": [
+              "ControlOnly"
+            ],
+            "versions": {
+              "max": 0,
+              "min": 0
+            }
+          },
+          "client_id": [
+            160,
+            161,
+            162,
+            163,
+            164,
+            165,
+            166,
+            167,
+            168,
+            169,
+            170,
+            171,
+            172,
+            173,
+            174,
+            175
+          ],
+          "clock_req": {
+            "max_probe_hz": 10,
+            "transport": "Stream"
+          }
+        }
+      },
+      "epoch": 0,
+      "rev": 0,
+      "ver": 0
+    },
+    "client.hello.webtransport": {
+      "body": {
+        "Hello": {
+          "caps": {
+            "extensions": [
+              "x.lmp.membership",
+              "x.lmp.web-membership",
+              "x.lmp.resync",
+              "x.lmp.clock.datagram"
+            ],
+            "host_modes": [
+              "SingleHost"
+            ],
+            "profiles": [
+              "ControlOnly"
+            ],
+            "versions": {
+              "max": 0,
+              "min": 0
+            }
+          },
+          "client_id": [
+            160,
+            161,
+            162,
+            163,
+            164,
+            165,
+            166,
+            167,
+            168,
+            169,
+            170,
+            171,
+            172,
+            173,
+            174,
+            175
+          ],
+          "clock_req": {
+            "max_probe_hz": 10,
+            "transport": "Datagram"
+          }
+        }
+      },
+      "epoch": 0,
+      "rev": 0,
+      "ver": 0
+    },
     "client.intent.pause_at": {
       "body": {
         "Intent": {
@@ -514,6 +612,19 @@
       },
       "epoch": 3,
       "rev": 17,
+      "ver": 0
+    },
+    "server.probe_reply.max": {
+      "body": {
+        "ProbeReply": {
+          "seq": 4294967295,
+          "t0": "18446744073709551613",
+          "t1": "18446744073709551614",
+          "t2": "18446744073709551615"
+        }
+      },
+      "epoch": "18446744073709551615",
+      "rev": "18446744073709551615",
       "ver": 0
     },
     "server.queue_changed": {

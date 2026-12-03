@@ -79,7 +79,7 @@ jobs:
       - run: python3 -B crates/lmp-conformance/test_capacity_report.py
       - run: python3 -B tools/test_m3_chaos.py
       - run: python3 -B tools/test_m2_check.py
-      - run: node --test tools/test_web_audio.mjs
+      - run: node --test tools/test_web_protocol.mjs tools/test_web_audio.mjs
       - name: Check wire changes against the protocol specification
         if: github.event_name != 'workflow_dispatch'
         env:

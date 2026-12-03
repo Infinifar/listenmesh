@@ -112,6 +112,30 @@ fn snapshot() -> Snapshot {
 
 fn client_vectors() -> Vec<(&'static str, ClientEnvelope)> {
     let e = |epoch, rev, body| Envelope::new(Epoch(epoch), Rev(rev), body);
+    let browser_hello = |transport, probe_extension: &str| {
+        e(
+            0,
+            0,
+            ClientMessage::Hello(Hello {
+                client_id: cid(0xA0),
+                caps: Caps {
+                    versions: VersionRange { min: 0, max: 0 },
+                    profiles: vec![Profile::ControlOnly],
+                    host_modes: vec![HostMode::SingleHost],
+                    extensions: vec![
+                        "x.lmp.membership".into(),
+                        "x.lmp.web-membership".into(),
+                        "x.lmp.resync".into(),
+                        probe_extension.into(),
+                    ],
+                },
+                clock_req: ClockRequest {
+                    transport,
+                    max_probe_hz: 10,
+                },
+            }),
+        )
+    };
     vec![
         (
             "client.extension",
@@ -163,6 +187,14 @@ fn client_vectors() -> Vec<(&'static str, ClientEnvelope)> {
                     },
                 }),
             ),
+        ),
+        (
+            "client.hello.webtransport",
+            browser_hello(ProbeTransport::Datagram, "x.lmp.clock.datagram"),
+        ),
+        (
+            "client.hello.websocket",
+            browser_hello(ProbeTransport::Stream, "x.lmp.clock.stream"),
         ),
         (
             "client.probe",
@@ -355,6 +387,19 @@ fn server_vectors() -> Vec<(&'static str, ServerEnvelope)> {
                     t0: 1_000_000_007,
                     t1: HostTime(86_400_000_250_000),
                     t2: HostTime(86_400_000_260_000),
+                }),
+            ),
+        ),
+        (
+            "server.probe_reply.max",
+            e(
+                u64::MAX,
+                u64::MAX,
+                ServerMessage::ProbeReply(ProbeReply {
+                    seq: u32::MAX,
+                    t0: u64::MAX - 2,
+                    t1: HostTime(u64::MAX - 1),
+                    t2: HostTime(u64::MAX),
                 }),
             ),
         ),

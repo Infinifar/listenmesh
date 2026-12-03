@@ -209,9 +209,10 @@ bound of 10.364 ms and a P95 bound of 7.781 ms. The same-region test with a
 shared analog recorder remains pending.
 
 The [conformance harness](../crates/lmp-conformance/README.md) checks the
-canonical wire bytes with an independent Python codec. Its native QUIC runner
-exercises join, seek suspension, host failover and planned restart against
-separate server and client processes.
+canonical wire bytes with an independent Python codec. The browser codec uses
+the same vectors, including both Hello offers and full-width clock values.
+The native QUIC runner exercises join, seek suspension, host failover and
+planned restart against separate server and client processes.
 
 The [Swift and Kotlin SDK](../sdk/README.md) exposes the core message, clock,
 timeline and drift APIs through UniFFI. Separate Swift 6.3.2 and Kotlin host
