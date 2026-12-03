@@ -184,7 +184,8 @@ separate server and client processes.
 The [Swift and Kotlin SDK](../sdk/README.md) exposes the core message, clock,
 timeline and drift APIs through UniFFI. Separate Swift 6.3.2 and Kotlin host
 consumers passed all 33 accepted wire vectors, 9 rejection cases, and clock
-and playback checks. Android libraries build for arm64-v8a and x86_64.
+and playback checks against a library built with Rust 1.100.1. Android
+libraries build for arm64-v8a and x86_64.
 
 [`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
 package. Publication to crates.io is pending.
@@ -281,6 +282,12 @@ the run ID in their samples. In a Rocky loopback run, the first generator
 held 19,200 connections while the second filled for another 9.79 seconds.
 The verifier pooled all 576 intents across 38,400 connected members, with
 115,200 receipts and 3.377 ms P99.
+
+One Rocky node completed 500 rooms with 200 members each. Four generators
+collected all 300,000 receipts for 1,500 intents. P99 was 3.870 ms and the
+maximum was 14.324 ms. The combined cgroup peaked at 9.67 GiB. An initial run
+hit the client silence limit before measurement. The repeat used fewer
+concurrent joins, more source addresses, and a quieter CPU set.
 
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
