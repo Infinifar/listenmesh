@@ -140,13 +140,15 @@ Run the local audio scenario on Linux with PipeWire, `pactl`, `parec`, `paplay`,
 and Python 3.10 or newer. The fixture plays a quiet tone between coded markers,
 so the checker can detect silence between markers. The recording contains the
 two virtual outputs and a third channel with a cue issued after each fault.
+The runner waits until both players report rendering past the first required
+marker before triggering the host failure.
 The check requires the first aligned pair after each cue to reach the recorder
 within 10 seconds of the fault. It also checks continuous playback across the
 scenario. The session tests check rejection of stale epochs.
 
 The local PipeWire run recorded all 81 shared markers with a maximum skew of
-0.708 ms. The first aligned pair after each fault was available within
-1.069 seconds. Replaying a copy with an inserted 80 ms audio gap failed the check.
+0.583 ms. The first aligned pair after each fault was available within
+1.068 seconds. Replaying a copy with an inserted 80 ms audio gap failed the check.
 
 ```sh
 cargo build --locked -p lmp-cli

@@ -43,11 +43,12 @@ def stop_process(process):
             process.wait(timeout=3)
 
 
-def wait_log(player, pattern, deadline, offset=0):
+def wait_log(player, pattern, deadline, offset=0, *, match_filter=None):
     process, log = player
     while time.monotonic() < deadline:
-        if match := re.search(pattern, log.read_text()[offset:]):
-            return match
+        for match in re.finditer(pattern, log.read_text()[offset:]):
+            if match_filter is None or match_filter(match):
+                return match
         if process.poll() is not None:
             break
         time.sleep(0.04)
@@ -300,7 +301,14 @@ def run_chaos(binary, output_dir=None):
             )
             wait_log(player, r"position_ms=\d+", time.monotonic() + 8)
             players.append(player)
-        time.sleep(4)
+        # The fixture's first required marker starts a quarter second into its slot.
+        fault_after_ms = (EXPECTED_MARKERS.start + 1) * 1000
+        ready_by = time.monotonic() + 8
+        for player in players:
+            wait_log(
+                player, r"\brendered_ms=(\d+)\b", ready_by,
+                match_filter=lambda match: int(match[1]) >= fault_after_ms,
+            )
 
         deputy_offsets = [len(log.read_text()) for _, log in players]
         killed_at = record_event("host_sigkill", host[0].kill)

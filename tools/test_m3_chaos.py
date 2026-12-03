@@ -4,13 +4,27 @@
 import array
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
+from unittest.mock import Mock
 
 import m3_chaos
 from m1_audio import SAMPLE_RATE, detect_markers, make_fixture, read_pcm
 
 
 class CaptureEvidenceTests(unittest.TestCase):
+    def test_waits_for_rendered_progress_before_triggering_a_fault(self):
+        with TemporaryDirectory() as directory:
+            log = Path(directory) / "player.log"
+            log.write_text("position_ms=5010 rendered_ms=4999\nposition_ms=5020 rendered_ms=5000\n")
+            process = Mock()
+            process.poll.return_value = 0
+            match = m3_chaos.wait_log(
+                (process, log), r"\brendered_ms=(\d+)\b", time.monotonic() + 1,
+                match_filter=lambda match: int(match[1]) >= 5000,
+            )
+        self.assertEqual(match[1], "5000")
+
     def test_detects_a_dropout_between_still_paired_markers(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "pilot.wav"
