@@ -369,6 +369,15 @@ checkpoints to a second owner. A reverse rebalance moved the same count
 back. The room IDs and checkpoint payloads produced identical SHA-256
 digests before the split, across the two shards, and after the merge.
 
+A paired repeat kept the same node binary and mixed load while testing a
+20 ms minimum spacing between room disconnect slots. The baseline sampled
+409,954 node drops and 527,312 generator drops during disconnect. The paced
+run sampled zero drops in that phase. Both runs collected all 300,000
+receipts. The paced run measured 3.260 ms pooled P99 and 5.866 ms P99 in
+the 200-member rooms. Its 30-second measurement window included 61 node
+drops and zero generator drops. The scheduled disconnect phase lasted
+about 100 seconds after the common liveness tail.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

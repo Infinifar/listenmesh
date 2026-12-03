@@ -117,9 +117,12 @@ staggered across its generator's rooms. The defaults are three intents per room,
 10 seconds apart. Each sample starts at the scheduled issue time and ends once
 the slowest connected member, including the host, applies the identical timeline
 anchor. Members stay connected through the measurement window and the following
-client silence interval. Rooms then disconnect in their scheduled slot order,
-spread across one more round. The runner reports admission retries and fails if a
-room cannot fill, a member stops, or an intent lacks a matching observation.
+client silence interval. Each room then closes together at its global room slot.
+Disconnect slots are scheduled at least 20 ms apart, with the original intent
+spacing used when it is longer. Allow at least 100 seconds for the disconnect
+schedule with 5,000 rooms. The runner reports admission retries and fails if a
+room cannot fill, a member stops before its slot, or an intent lacks a matching
+observation.
 The P99 uses the nearest rank over these per-intent samples, with a strict
 50 ms threshold. The CSV records complete observations even when the measured
 P99 exceeds the threshold.
@@ -139,8 +142,8 @@ For M4, give each load generator a disjoint range of the 5,000 room numbers
 using `--first-room` and the positional room count. Pass `--total-rooms 5000`
 to every generator. The room numbers start at zero, and each generator uses
 those global room numbers to schedule intents evenly across each round. The
-slot for a room is the same for any partition of the generators, including
-during disconnect. Use 200 members per room, the same node address and
+intent and disconnect slots are the same for any partition of the generators.
+Use 200 members per room, the same node address and
 certificate, and the same `--start-at` Unix second from synchronized generator
 clocks. Allow enough lead time to join all members. Distribute the generators
 across source IPs and keep

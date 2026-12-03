@@ -259,6 +259,44 @@ async fn measures_every_members_applied_control_update() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generator_waits_for_its_global_room_disconnect_slot() -> TestResult {
+    let start_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3;
+    let start = start_at.to_string();
+    let (output, report, finished_at) = run_capacity(
+        3,
+        &[(
+            1,
+            &[
+                "--total-rooms",
+                "5000",
+                "--first-room",
+                "100",
+                "--start-at",
+                &start,
+            ],
+        )],
+    )
+    .await?
+    .pop()
+    .ok_or("missing generator result")?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        output.status.success() || stderr.contains("measured P99 is at least 50 ms"),
+        "{stderr}"
+    );
+    assert_eq!(report.ok_or("missing measurements")?.lines().count(), 3);
+    let liveness_end =
+        UNIX_EPOCH + Duration::from_secs(start_at + 7) + Duration::from_millis(2 * ROUND_MS);
+    // The preceding 100 global room slots take at least 2 seconds.
+    let room_disconnect = liveness_end + Duration::from_secs(2);
+    assert!(
+        finished_at + Duration::from_millis(50) >= room_disconnect,
+        "the generator exited before its room's minimum global disconnect slot"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admission_failure_cannot_report_a_capacity_result() -> TestResult {
     let (output, report, _) = run_capacity(2, &[(2, &[])])
         .await?

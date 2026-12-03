@@ -34,6 +34,7 @@ const SAMPLE_COLUMNS: &str =
 const TARGET: Duration = Duration::from_millis(50);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 const LIVENESS_TAIL: Duration = Duration::from_secs(5);
+const MIN_ROOM_DISCONNECT_SLOT_MS: u64 = 20;
 const SOURCE_BURST: usize = 32;
 const SOURCE_INTERVAL: Duration = Duration::from_millis(125);
 const MAX_ADMISSION_RETRIES: u32 = 6;
@@ -568,13 +569,8 @@ impl Room {
                 }
             }
         }
-        // Spread connection closes across the global room slots after the
-        // common liveness window.
-        let disconnect_at = schedule
-            .liveness_end
-            .checked_add(schedule.issue_offset(self.number, 0))
-            .ok_or("disconnect slot is out of range")?;
-        self.stay_connected(disconnect_at).await?;
+        self.stay_connected(schedule.disconnect_at(self.number)?)
+            .await?;
         Ok((self.number, samples))
     }
 }
@@ -632,6 +628,15 @@ impl Schedule {
         let interval = u64::from(self.round_ms);
         let slot = interval * index / u64::from(self.rooms);
         Duration::from_millis(interval * u64::from(round) + slot)
+    }
+
+    fn disconnect_at(self, room: u64) -> Result<Instant> {
+        // Preserve slow schedules and keep dense room ranges from closing in a burst.
+        let paced = Duration::from_millis((room - self.first_room) * MIN_ROOM_DISCONNECT_SLOT_MS);
+        let offset = self.issue_offset(room, 0).max(paced);
+        self.liveness_end
+            .checked_add(offset)
+            .ok_or_else(|| "disconnect time is out of range".into())
     }
 }
 
