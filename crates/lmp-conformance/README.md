@@ -146,6 +146,11 @@ reported `udp_recv_buffer_bytes` value alongside the generator settings. On
 Linux, `--udp-recv-sockets` controls how many receive queues feed the endpoint.
 Record that count and sum drop counters across the node's sockets.
 
+For loopback runs, record the node's and generators' CPU sets, host CPU
+activity, and last-level cache domains. On Linux, `lscpu -e=CPU,NODE,CACHE`
+shows the topology. Separate cache domains can reduce interference when
+the node and generators share a machine.
+
 For M4, give each load generator a disjoint range of the 5,000 room numbers
 using `--first-room` and the positional room count. Pass `--total-rooms 5000`
 to every generator. The room numbers start at zero, and each generator uses

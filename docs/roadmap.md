@@ -419,6 +419,23 @@ background activity varied across the trials on the shared host.
 | 50,000 | 8 | 2 of 4 | 546,892 |
 | 50,000 | 32 | 2 of 4 | 738,797 |
 
+A follow-up assigned the node and generators to separate L3 cache domains
+within one NUMA node on Rocky. Two diagnostic runs at 50,000 receipts/s each
+collected all 1,500,000 receipts. P99 was 3.620 ms with adaptive probes and
+3.051 ms with probes held to 1 Hz after cold start. Both sampled zero UDP
+drops. A run with adaptive probes collected all 3,000,000 receipts for 15,000
+intents at 100,000 receipts/s and measured 5.598 ms P99.
+
+A paired repeat used the unmodified Rust 1.100.1 release binaries, CPUs
+208–239, eight receive sockets, and a 30-second schedule. With the node and
+generator CPUs interleaved across both L3 domains, three generators timed
+out in the first round. The sampler recorded 320,164 node UDP drops before
+the first timeout. Assigning CPUs 208–223 to the node and 224–239 to the
+generators completed all 15,000 intents and 3,000,000 receipts. P99 was
+7.138 ms and the maximum was 36.527 ms. The node sampled 1,970 UDP drops
+during measurement. The 1-second rounds across 500 rooms exercised the
+500-intent/s cadence of 10-second rounds across 5,000 rooms.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:
