@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Run a coordinated capacity measurement against a private IPv4 loopback node."""
+
+import argparse
+import asyncio
+from contextlib import redirect_stdout, suppress
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import sys
+import time
+
+from capacity_report import MAX_U32, measure
+
+
+ROOT = Path(__file__).resolve().parents[2]
+TLS_NAME = "capacity.listenmesh.test"
+READY_INTERVAL = 0.05
+START_LEAD_SECONDS = 4
+SHUTDOWN_SECONDS = 20
+
+
+def plan_run(args):
+    per_worker, remainder = divmod(args.rooms, args.workers)
+    return {
+        "rooms": args.rooms,
+        "members": args.members,
+        "connections": args.rooms * args.members,
+        "rounds": args.rounds,
+        "round_ms": args.round_ms,
+        "workers": [
+            {"first_room": index * per_worker + min(index, remainder),
+             "rooms": per_worker + (index < remainder)}
+            for index in range(args.workers)
+        ],
+    }
+
+
+def taskset(cpus):
+    return ["taskset", "-c", ",".join(map(str, cpus))] if cpus else []
+
+
+async def spawn(command, log, *, stdin=asyncio.subprocess.DEVNULL):
+    with log.open("xb") as output:
+        return await asyncio.create_subprocess_exec(
+            *command, stdin=stdin, stdout=output, stderr=asyncio.subprocess.STDOUT,
+        )
+
+
+def require_live(children):
+    for process, log in children:
+        if process.returncode is not None:
+            raise RuntimeError(f"process exited with code {process.returncode}; see {log}")
+
+
+async def wait_for_line(log, prefix, children):
+    with log.open("rb") as stream:
+        while True:
+            require_live(children)
+            offset = stream.tell()
+            line = stream.readline()
+            if line.endswith(b"\n"):
+                if line.startswith(prefix):
+                    return line.decode("utf-8").strip()
+                continue
+            stream.seek(offset)
+            await asyncio.sleep(READY_INTERVAL)
+
+
+async def stop(process):
+    if process.returncode is not None:
+        return
+    with suppress(ProcessLookupError):
+        process.terminate()
+    try:
+        await asyncio.wait_for(process.wait(), SHUTDOWN_SECONDS)
+    except TimeoutError:
+        with suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+
+
+async def init_node(args, output):
+    catalog = output / "catalog"
+    topology = output / "nodes.txt"
+    log = output / "rebalance.log"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        address = f"127.0.0.1:{reservation.getsockname()[1]}"
+        topology.write_text(f"bench {address}\n", encoding="ascii")
+        process = await spawn([args.node, "rebalance", catalog, topology], log)
+        try:
+            if await process.wait() != 0:
+                raise RuntimeError(f"could not initialize the node catalog; see {log}")
+        finally:
+            await stop(process)
+    return address, catalog
+
+
+async def wait_for_worker(log, children, rooms, members, run_id):
+    line = await wait_for_line(log, b"ready ", children)
+    ready = dict(field.split("=", 1) for field in line.split()[1:])
+    for key, value in (("rooms", rooms), ("members_per_room", members),
+                       ("connected", rooms * members), ("run_id", run_id)):
+        if ready.get(key) != str(value):
+            raise RuntimeError(f"unexpected {key} in readiness report; see {log}")
+    print(f"{log.stem} {line}", flush=True)
+
+
+async def run_workers(args, plan, address, certificate, token, node, client_cpus, workers):
+    output = args.output
+    run_id = secrets.randbits(64)
+    reports = []
+    for index, allocation in enumerate(plan["workers"], start=1):
+        log = output / f"worker-{index}.log"
+        samples = output / f"worker-{index}.csv"
+        rooms = allocation["rooms"]
+        sources = [item for slot in range(1, args.sources + 1)
+                   for item in ("--source-ip", f"127.0.{index}.{slot}")]
+        process = await spawn([
+            *taskset(client_cpus[index - 1::args.workers]), args.worker, "capacity",
+            address, TLS_NAME, certificate, token, str(rooms), str(args.members),
+            "--first-room", str(allocation["first_room"]), "--total-rooms", str(args.rooms),
+            "--parallel-joins", str(args.parallel_joins), "--parallel-rooms", str(args.parallel_rooms),
+            "--rounds", str(args.rounds), "--round-ms", str(args.round_ms),
+            "--wait-for-start", str(run_id), "--samples", samples, *sources,
+        ], log, stdin=asyncio.subprocess.PIPE)
+        workers.append((process, log))
+        reports.append(samples)
+        log.with_suffix(".pid").write_text(str(process.pid), encoding="ascii")
+        if args.stagger:
+            await wait_for_worker(log, [node, *workers], rooms, args.members, run_id)
+
+    if not args.stagger:
+        for allocation, (_, log) in zip(plan["workers"], workers, strict=True):
+            await wait_for_worker(log, [node, *workers], allocation["rooms"], args.members, run_id)
+
+    require_live([node, *workers])
+    now = time.time_ns()
+    start = now // 1_000_000_000 + START_LEAD_SECONDS
+    start_monotonic = time.monotonic_ns() + start * 1_000_000_000 - now
+    release = dict(run_id=run_id, start_at=start, start_monotonic_ns=start_monotonic,
+                   connected=plan["connections"])
+    (output / "release.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+    print(f"release run_id={run_id} start_at={start} start_monotonic_ns={start_monotonic} "
+          f"connected={plan['connections']}", flush=True)
+    start_signal = f"{start}\n".encode("ascii")
+    for process, _ in workers:
+        process.stdin.write(start_signal)
+    for process, _ in workers:
+        await process.stdin.drain()
+        process.stdin.close()
+
+    statuses = await asyncio.gather(*(process.wait() for process, _ in workers))
+    print(f"worker_statuses={statuses}", flush=True)
+    for status, (_, log) in zip(statuses, workers, strict=True):
+        # A slow worker can write a complete CSV. The pooled samples decide P99.
+        if status and not (status == 1 and log.read_text(encoding="utf-8", errors="replace")
+                           .rstrip().endswith('Error: "measured P99 is at least 50 ms"')):
+            raise RuntimeError(f"generator exited with code {status}; see {log}")
+    require_live([node])
+    return reports, start, run_id
+
+
+async def run(args, plan, node_cpus, client_cpus):
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    output = args.output
+    output.mkdir(mode=0o700, parents=True)
+    (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    token = output / "join.token"
+    with os.fdopen(os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as secret:
+        secret.write(secrets.token_bytes(32))
+    certificate = output / "node.der"
+    workers = []
+    node = None
+    try:
+        async with asyncio.timeout(args.timeout):
+            address, catalog = await init_node(args, output)
+            node_log = output / "node.log"
+            process = await spawn([
+                *taskset(node_cpus), args.node, "serve-node", address, catalog, "bench", TLS_NAME, certificate,
+                "--join-token-file", token, "--udp-recv-buffer", str(args.udp_recv_buffer),
+                "--udp-recv-sockets", str(args.udp_recv_sockets),
+            ], node_log)
+            node = (process, node_log)
+            node_log.with_suffix(".pid").write_text(str(process.pid), encoding="ascii")
+            line = await wait_for_line(node_log, b"listening=", [node])
+            if line.split()[0] != f"listening={address}":
+                raise RuntimeError(f"node bound an unexpected address; see {node_log}")
+            if f"udp_recv_sockets={args.udp_recv_sockets}" not in line.split():
+                raise RuntimeError(f"node reported an unexpected receive socket count; see {node_log}")
+            print(line, flush=True)
+            reports, start, run_id = await run_workers(
+                args, plan, address, certificate, token, node, client_cpus, workers,
+            )
+    finally:
+        await asyncio.gather(*(stop(process) for process, _ in workers))
+        if node is not None:
+            await stop(node[0])
+            print(f"node_status={node[0].returncode}", flush=True)
+    if node[0].returncode != 0:
+        raise RuntimeError(f"node exited unsuccessfully; see {node[1]}")
+
+    summary = StringIO()
+    with redirect_stdout(summary):
+        passed = measure(reports, 0, args.rooms, args.members, args.rounds, start,
+                         total_rooms=args.rooms, round_ms=args.round_ms, run_id=run_id)
+    report = summary.getvalue()
+    (output / "report.txt").write_text(report, encoding="utf-8")
+    print(report, end="")
+    return 0 if passed else 1
+
+
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--node", type=Path, default=ROOT / "target/release/lmp")
+    parser.add_argument("--worker", type=Path, default=ROOT / "target/release/lmp-conformance")
+    parser.add_argument("--output", type=Path, help="new directory for the catalog, logs and samples")
+    parser.add_argument("--rooms", required=True, type=positive)
+    parser.add_argument("--members", type=positive, default=200)
+    parser.add_argument("--workers", type=positive, default=1)
+    parser.add_argument("--max-connections", type=positive, help="reject a run above this connection count")
+    parser.add_argument("--rounds", type=positive, default=3)
+    parser.add_argument("--round-ms", type=positive, default=10_000)
+    parser.add_argument("--parallel-joins", type=positive, default=1)
+    parser.add_argument("--parallel-rooms", type=positive, default=8)
+    parser.add_argument("--sources", type=positive, default=64, help="loopback source addresses per worker")
+    parser.add_argument("--udp-recv-buffer", type=positive, default=4_194_304)
+    parser.add_argument("--udp-recv-sockets", type=positive, default=1)
+    parser.add_argument("--node-cpus", type=positive, help="reserve this many eligible CPUs for the node")
+    parser.add_argument("--timeout", type=positive, default=600, help="run deadline in seconds")
+    parser.add_argument("--stagger", action="store_true", help="wait for each worker before starting the next")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan without starting processes")
+    args = parser.parse_args()
+    if args.workers > min(args.rooms, 254) or args.sources > 254:
+        parser.error("worker and source counts must fit the loopback address plan")
+    if max(args.rooms, args.rounds, args.round_ms) > MAX_U32:
+        parser.error("rooms, rounds and the round interval must fit unsigned 32-bit counters")
+    if args.udp_recv_sockets > 255 or args.udp_recv_buffer >= 1 << 31:
+        parser.error("UDP receive socket count or buffer size is out of range")
+    plan = plan_run(args)
+    if args.max_connections is not None and plan["connections"] > args.max_connections:
+        parser.error(f"{plan['connections']} connections exceeds the connection limit of {args.max_connections}")
+    if args.dry_run:
+        print(json.dumps(plan, indent=2))
+        return 0
+    if sys.version_info < (3, 11):
+        parser.error("live capacity runs require Python 3.11 or later")
+    if args.output is None:
+        parser.error("--output is required for a live run")
+    args.output, args.node, args.worker = (path.resolve() for path in (args.output, args.node, args.worker))
+    for binary in (args.node, args.worker):
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            parser.error(f"executable is unavailable: {binary}")
+    node_cpus, client_cpus = [], []
+    if args.node_cpus is not None:
+        cpus = sorted(os.sched_getaffinity(0))
+        if len(cpus) < args.node_cpus + args.workers:
+            parser.error("CPU affinity must allow the node CPU count and one CPU per worker")
+        node_cpus, client_cpus = cpus[:args.node_cpus], cpus[args.node_cpus:]
+    try:
+        return asyncio.run(run(args, plan, node_cpus, client_cpus))
+    except asyncio.CancelledError:
+        print("capacity run terminated", file=sys.stderr)
+        return 143
+    except KeyboardInterrupt:
+        return 130
+    except TimeoutError:
+        print(f"capacity run timed out after {args.timeout} seconds", file=sys.stderr)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"capacity run failed: {error}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

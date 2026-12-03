@@ -17,10 +17,15 @@ TARGET_NS = 50_000_000
 MAX_U32 = (1 << 32) - 1
 
 
-def measure(paths, first_room, rooms, members, rounds, start_at, *, total_rooms=None):
+def measure(paths, first_room, rooms, members, rounds, start_at, *,
+            total_rooms=None, round_ms=None, run_id=None):
     end_room = first_room + rooms
     if total_rooms is not None and not end_room <= total_rooms <= MAX_U32:
         raise ValueError("requested range or total room count is invalid")
+    if round_ms is not None and not 0 < round_ms <= MAX_U32:
+        raise ValueError("requested round interval is invalid")
+    if run_id is not None and not 0 <= run_id < 1 << 64:
+        raise ValueError("requested run ID is invalid")
     schedule = None
     member_counts = {}
     observations = {}
@@ -45,13 +50,17 @@ def measure(paths, first_room, rooms, members, rounds, start_at, *, total_rooms=
                     raise ValueError(f"invalid node or schedule at {at}")
                 if start_at is not None and start != start_at * 1_000_000_000:
                     raise ValueError(f"sample differs from the requested start time at {at}")
+                if round_ms is not None and interval != round_ms:
+                    raise ValueError(f"sample differs from the requested round interval at {at}")
                 if count < members or not first_room <= room < end_room:
                     raise ValueError(f"unexpected room or insufficient members at {at}")
                 if not 0 <= cycle < rounds or latency < 0:
                     raise ValueError(f"invalid round or latency at {at}")
-                run_id = int(row["run_id"]) if coordinated else None
-                if run_id is not None and not 0 <= run_id < 1 << 64:
+                sample_run = int(row["run_id"]) if coordinated else None
+                if sample_run is not None and not 0 <= sample_run < 1 << 64:
                     raise ValueError(f"invalid run ID at {at}")
+                if run_id is not None and sample_run != run_id:
+                    raise ValueError(f"sample differs from the requested run ID at {at}")
                 planned_rooms = None
                 if global_schedule:
                     planned_rooms = int(row["total_rooms"])
@@ -65,7 +74,7 @@ def measure(paths, first_room, rooms, members, rounds, start_at, *, total_rooms=
                     offset_ms = cycle * interval + room * interval // planned_rooms
                     if int(row["scheduled_unix_ns"]) != start + offset_ms * 1_000_000:
                         raise ValueError(f"incorrect scheduled issue time at {at}")
-                current_schedule = (node, pin, start, interval, planned_rooms, run_id)
+                current_schedule = (node, pin, start, interval, planned_rooms, sample_run)
                 if schedule is None:
                     schedule = current_schedule
                 if schedule != current_schedule or member_counts.setdefault(room, count) != count:
@@ -97,6 +106,8 @@ def main():
     parser.add_argument("--total-rooms", type=int, help="require the global schedule for this many rooms")
     parser.add_argument("--members", type=int, default=200)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--round-ms", type=int, help="expected interval between rounds in milliseconds")
+    parser.add_argument("--run-id", type=int, help="expected coordinated run ID")
     parser.add_argument("--start-at", type=int, help="expected common Unix start in seconds")
     args = parser.parse_args()
     if min(args.rooms, args.members, args.rounds) < 1 or args.first_room < 0:
@@ -104,7 +115,7 @@ def main():
     try:
         passed = measure(
             args.samples, args.first_room, args.rooms, args.members, args.rounds, args.start_at,
-            total_rooms=args.total_rooms,
+            total_rooms=args.total_rooms, round_ms=args.round_ms, run_id=args.run_id,
         )
     except (TypeError, ValueError, OSError, csv.Error) as error:
         parser.error(str(error))

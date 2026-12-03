@@ -57,6 +57,23 @@ class CapacityReportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "scheduled issue time"):
             measure(paths, 0, ROOMS, 200, 2, START, total_rooms=ROOMS)
 
+    def test_requires_the_requested_round_interval(self):
+        path = self.samples(0, ROOMS, total=ROOMS)
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(measure([path], 0, ROOMS, 200, 2, START, round_ms=INTERVAL))
+        with self.assertRaisesRegex(ValueError, "round interval"):
+            measure([path], 0, ROOMS, 200, 2, START, round_ms=INTERVAL * 2)
+
+    def test_requires_the_requested_coordinated_run(self):
+        path = self.samples(0, ROOMS, total=ROOMS, run_id=713)
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(measure([path], 0, ROOMS, 200, 2, START, run_id=713))
+        with self.assertRaisesRegex(ValueError, "requested run ID"):
+            measure([path], 0, ROOMS, 200, 2, START, run_id=714)
+        path = self.samples(0, ROOMS, total=ROOMS)
+        with self.assertRaisesRegex(ValueError, "requested run ID"):
+            measure([path], 0, ROOMS, 200, 2, START, run_id=713)
+
     def test_legacy_samples_cannot_verify_a_global_schedule(self):
         paths = [self.samples(0, 2), self.samples(2, ROOMS)]
         with redirect_stdout(io.StringIO()):

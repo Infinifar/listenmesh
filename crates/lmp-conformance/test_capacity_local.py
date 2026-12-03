@@ -1,0 +1,71 @@
+"""Exercise the loopback capacity runner's preflight without opening sockets."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+RUNNER = Path(__file__).with_name("capacity_local.py")
+
+
+class CapacityLocalTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.output = Path(directory.name) / "capacity"
+
+    def run_capacity(self, *options):
+        return subprocess.run(
+            [sys.executable, "-B", RUNNER, "--output", self.output, *options],
+            text=True, capture_output=True, timeout=20,
+        )
+
+    def test_dry_run_partitions_the_full_m4_schedule_without_launching(self):
+        run = self.run_capacity("--dry-run", "--rooms", "5000", "--workers", "32")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        plan = json.loads(run.stdout)
+        self.assertEqual(plan["connections"], 1_000_000)
+        self.assertEqual(plan["members"], 200)
+        self.assertEqual((plan["rounds"], plan["round_ms"]), (3, 10_000))
+        rooms = [room for worker in plan["workers"]
+                 for room in range(worker["first_room"], worker["first_room"] + worker["rooms"])]
+        self.assertEqual(rooms, list(range(5000)))
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_an_over_limit_run_before_creating_output(self):
+        run = self.run_capacity("--rooms", "501", "--max-connections", "100000")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("exceeds the connection limit", run.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_failed_worker_stops_node_before_releasing_the_run(self):
+        node = self.output.parent / "node"
+        node.write_text(
+            "#!/usr/bin/env python3\n"
+            "import signal\n"
+            "import sys\n"
+            "if sys.argv[1] == 'rebalance':\n"
+            "    sys.exit(0)\n"
+            "signal.alarm(10)\n"
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+            "print(f'listening={sys.argv[2]} udp_recv_sockets=1', flush=True)\n"
+            "signal.pause()\n",
+            encoding="utf-8",
+        )
+        node.chmod(0o700)
+        run = self.run_capacity("--node", node, "--worker", "/bin/false", "--rooms", "1", "--timeout", "5")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("node_status=0", run.stdout)
+        self.assertFalse((self.output / "release.json").exists())
+        self.assertFalse((self.output / "report.txt").exists())
+        pid = int((self.output / "node.pid").read_text(encoding="ascii"))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

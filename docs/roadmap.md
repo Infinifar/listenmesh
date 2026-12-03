@@ -444,6 +444,14 @@ generators completed all 15,000 intents and 3,000,000 receipts. P99 was
 during measurement. The 1-second rounds across 500 rooms exercised the
 500-intent/s cadence of 10-second rounds across 5,000 rooms.
 
+The Linux loopback coordinator releases a common start after all generators
+report full membership. It checks the run ID, round interval and per-room
+schedule when pooling samples. On Rocky, four generators filled 5,000 rooms
+with five members each and collected all 75,000 receipts for 15,000 intents.
+The 10-second rounds measured 2.322 ms P99 and 6.029 ms maximum, and all
+processes exited normally. Three attempts with 500 rooms of 200 members and
+one with 5,000 rooms of 20 members timed out before the common start.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

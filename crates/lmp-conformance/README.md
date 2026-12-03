@@ -93,11 +93,37 @@ verify the server's wire output and the client membership seen by the room.
 
 ## Measure capacity on one node
 
-Build both release binaries. Initialize a private one-node catalog and run the
-node with authenticated membership and its default checkpoint policy.
+For a Linux loopback run, build both release binaries and run the coordinator
+with Python 3.11 or later. On Rocky Linux hosts whose `python3` points to
+Python 3.9, invoke `python3.11` explicitly.
 
 ```sh
 cargo build --release --locked -p lmp-cli -p lmp-conformance
+work=$(mktemp -d)
+python3 -B crates/lmp-conformance/capacity_local.py --output "$work/run" \
+  --rooms 32 --members 200 --workers 2 --max-connections 6400 --sources 32
+```
+
+The coordinator starts a private node and checks every generator's reported
+membership before releasing a common start. It writes per-process logs and CSVs,
+the plan and release timestamp, and `report.txt` once it verifies all samples. Use
+`--stagger` to fill generators one at a time. With `taskset`, use `--node-cpus`
+to assign the first CPUs in the allowed set to the node and divide the rest
+across generators. Use `--udp-recv-sockets` and `--udp-recv-buffer` for the
+node's socket settings.
+
+Inspect a full M4 plan without starting any processes or opening sockets.
+
+```sh
+python3 -B crates/lmp-conformance/capacity_local.py --dry-run \
+  --rooms 5000 --members 200 --workers 32 --rounds 3 --round-ms 10000
+```
+
+Use the manual commands below to start a node separately or to run generators
+on multiple hosts. Initialize a private catalog with authenticated membership
+and the default checkpoint policy.
+
+```sh
 work=$(mktemp -d)
 printf 'bench 127.0.0.1:7443\n' > "$work/nodes.txt"
 (umask 077 && head -c 32 /dev/urandom > "$work/join.token")
@@ -183,7 +209,7 @@ budget. Omit the option to use normal route selection with one endpoint. Use
 `--loopback-sources` on its own for a local IPv4 loopback test.
 
 ```sh
-python3 -B crates/lmp-conformance/capacity_report.py --start-at "$start" --total-rooms 5000 \
+python3 -B crates/lmp-conformance/capacity_report.py --start-at "$start" --total-rooms 5000 --round-ms 10000 \
   results/worker-*.csv
 ```
 
@@ -195,5 +221,7 @@ zero. For a complete 500-room distributed run, pass both `--rooms 500` and
 `--total-rooms 500` with that run's start time. The other defaults require at
 least 200 members per room and three complete rounds. For historical CSVs,
 use the room range and membership from that run.
+Use `--round-ms` to require the planned interval and `--run-id` to require the
+ID supplied to `--wait-for-start`.
 
 Licensed under either of MIT or Apache-2.0 at your option.
