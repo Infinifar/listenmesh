@@ -122,7 +122,11 @@ fn server_config(
     tls.alpn_protocols = vec![ALPN.to_vec()];
 
     let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(transport_config(1));
+    let mut transport = transport_config(1);
+    // Each native peer carries control frames and clock probes. A one-datagram
+    // transmit avoids reserving a segmentation batch for every connection.
+    transport.enable_segmentation_offload(false);
+    config.transport_config(Arc::new(transport));
     Ok(config)
 }
 
@@ -149,18 +153,18 @@ pub fn client_endpoint(
     tls.alpn_protocols = vec![ALPN.to_vec()];
 
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport_config(0));
+    config.transport_config(Arc::new(transport_config(0)));
     let mut endpoint = Endpoint::client(bind)?;
     endpoint.set_default_client_config(config);
     Ok(endpoint)
 }
 
-fn transport_config(peer_bidi_streams: u8) -> Arc<TransportConfig> {
+fn transport_config(peer_bidi_streams: u8) -> TransportConfig {
     let mut config = TransportConfig::default();
     config
         .max_concurrent_bidi_streams(peer_bidi_streams.into())
         .max_concurrent_uni_streams(0_u8.into())
         .datagram_receive_buffer_size(Some(PROBE_DATAGRAM_BUFFER_BYTES))
         .datagram_send_buffer_size(PROBE_DATAGRAM_BUFFER_BYTES);
-    Arc::new(config)
+    config
 }

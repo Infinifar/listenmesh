@@ -73,6 +73,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   indices into the observation window to reduce per-session heap use.
 - Native QUIC send buffers share the room's encoded control frames during
   normal broadcasts and planned restarts.
+- Native QUIC servers send one datagram per transmit to limit per-connection
+  UDP packet assembly buffers.
 
 ### Fixed
 

@@ -40,6 +40,9 @@ No async runtime is used in M0.
 Runtime and transport choices are recorded in
 [ADR-0007](adr/0007-quinn-tokio-room-transport.md).
 
+Native servers use a single datagram per Quinn transmit. This bounds the
+per-connection packet assembly buffer while carrying control frames and probes.
+
 QUIC membership authentication (M3) uses [subtle](https://docs.rs/subtle/2.6.1/subtle/)
 2.6's constant-time equality API for admission and resume credentials.
 

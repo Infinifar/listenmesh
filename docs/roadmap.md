@@ -206,6 +206,15 @@ connections. The following unprofiled 264-room run completed at 16.485 ms P99.
 A 272-room run connected 54,400 members, collected all 163,200 receipts for 816
 intents, and measured 11.915 ms P99. The node and generator exited normally in
 both runs.
+
+At 38,400 connections, disabling UDP segmentation offload reduced sampled
+steady node live heap by about 216 MiB. With segmentation offload disabled
+on the native server, the release build completed 280 rooms with 200 members
+each, collected all 168,000 receipts, and measured 14.804 ms P99. The baseline
+at the same room count hit the local memory limit during measurement.
+A 284-room run hit a Welcome timeout during admission. A repeat using four
+parallel joins and 16 concurrent room fills completed at 7.654 ms P99 with all
+170,400 receipts. The node and generator exited normally.
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

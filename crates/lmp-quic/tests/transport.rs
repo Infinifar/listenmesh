@@ -77,10 +77,18 @@ async fn one_stream_carries_multiple_frames_and_datagrams_stay_separate()
 }
 
 #[tokio::test]
-async fn control_send_buffer_retains_the_shared_frame() -> Result<(), Box<dyn Error>> {
+async fn server_transmits_the_shared_control_frame_one_datagram_at_a_time()
+-> Result<(), Box<dyn Error>> {
     let (client, server) = loopback_pair().await?;
     tokio::time::timeout(TIMEOUT, async {
-        let (mut send, _) = client.open_bi().await?;
+        let (mut request, mut recv) = client.open_bi().await?;
+        write_frame(&mut request, b"open").await?;
+        request.finish()?;
+        let (mut send, mut incoming) = server.accept_bi().await?;
+        assert_eq!(
+            read_frame(&mut incoming).await?.as_deref(),
+            Some(b"open".as_slice())
+        );
         assert!(matches!(
             write_shared_frame(&mut send, Arc::from([])).await,
             Err(FrameError::Empty)
@@ -90,6 +98,7 @@ async fn control_send_buffer_retains_the_shared_frame() -> Result<(), Box<dyn Er
             Err(FrameError::TooLarge { .. })
         ));
 
+        let before_response = server.stats().udp_tx;
         let payload: Arc<[u8]> = vec![13; MAX_MESSAGE_SIZE].into();
         write_shared_frame(&mut send, Arc::clone(&payload)).await?;
         // The current-thread runtime cannot drive the peer until this task yields.
@@ -97,7 +106,6 @@ async fn control_send_buffer_retains_the_shared_frame() -> Result<(), Box<dyn Er
         write_frame(&mut send, b"last").await?;
         send.finish()?;
 
-        let (_, mut recv) = server.accept_bi().await?;
         assert_eq!(read_frame(&mut recv).await?.as_deref(), Some(&*payload));
         assert_eq!(
             read_frame(&mut recv).await?.as_deref(),
@@ -106,6 +114,12 @@ async fn control_send_buffer_retains_the_shared_frame() -> Result<(), Box<dyn Er
         assert_eq!(read_frame(&mut recv).await?, None);
         assert_eq!(send.stopped().await?, None);
         assert_eq!(Arc::strong_count(&payload), 1);
+        let sent = server.stats().udp_tx;
+        assert!(
+            sent.datagrams - before_response.datagrams > 1,
+            "the frame must span multiple datagrams"
+        );
+        assert_eq!(sent.datagrams, sent.ios);
         Ok(())
     })
     .await?
