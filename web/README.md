@@ -26,6 +26,10 @@ use the host's playback controls. Audio bytes stay on each device. A client
 matches the current track by SHA-256 before it plays. If the room server uses
 `--join-token-file`, select a private copy of that 32-byte file before joining.
 
+The audio player slews by up to ±0.005× from the room rate. It seeks after
+three consecutive errors from 12 ms to below 220 ms, or one error of at least
+220 ms. A sample below 12 ms clears the strike count.
+
 `serve-web` gives browsers their own persistent single-room listener. Its two
 transports share the room timeline, queue and membership. During a planned
 restart of that listener, use the same port and state directory. A browser

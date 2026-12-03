@@ -2,6 +2,9 @@ import { hex, RATE_SCALE } from "./protocol.mjs";
 
 const SCHEDULE_AHEAD_SECONDS = 0.025;
 const MAX_SLEW = 0.005;
+const SLEW_BOUNDARY_SECONDS = 0.012;
+const SEEK_BOUNDARY_SECONDS = 0.220;
+const SEEK_STRIKES = 3;
 
 // Schedule the local copy against the predicted device output time.
 export class RoomAudio {
@@ -105,14 +108,17 @@ export class RoomAudio {
         const buffer = this.#file.buffer;
         const active = this.#current;
         if (key === active?.key) {
-            if (!active.source) return;
+            if (!active.source || key === this.#pending?.key) return;
             const wanted = startPosition + Math.max(0, now - target) * rate;
             const rendered = active.position + (now - active.rateSince) * active.rate;
             const error = rendered - wanted;
+            const absoluteError = Math.abs(error);
             if (wanted >= buffer.duration) return;
-            if (Math.abs(error) < 0.220 && rendered < buffer.duration) {
-                const slew = Math.abs(error) < 0.002 ? 0 : Math.max(-MAX_SLEW, Math.min(MAX_SLEW, -error / 2));
-                const adjusted = rate * (1 + slew);
+            active.strikes = absoluteError < SLEW_BOUNDARY_SECONDS ? 0 : active.strikes + 1;
+            if (absoluteError < SEEK_BOUNDARY_SECONDS && active.strikes < SEEK_STRIKES && rendered < buffer.duration) {
+                const fraction = Math.max(-1, Math.min(1, -error / SLEW_BOUNDARY_SECONDS));
+                const slew = absoluteError < 0.002 ? 0 : MAX_SLEW * fraction;
+                const adjusted = rate + slew;
                 if (Math.abs(adjusted - active.rate) >= 0.00001) {
                     active.source.playbackRate.setValueAtTime(adjusted, now);
                     Object.assign(active, { position: rendered, rateSince: now, rate: adjusted });
@@ -139,6 +145,6 @@ export class RoomAudio {
             source.connect(context.destination);
             source.start(when, position);
         }
-        this.#pending = { key, entry: track.entry, source, target, when, position, rate, rateSince: when };
+        this.#pending = { key, entry: track.entry, source, target, when, position, rate, rateSince: when, strikes: 0 };
     }
 }
