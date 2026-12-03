@@ -77,6 +77,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   normal broadcasts and planned restarts.
 - Native QUIC servers send one datagram per transmit to limit per-connection
   UDP packet assembly buffers.
+- Native clients allocate receive error payloads on demand and use less
+  spare capacity when the member list grows.
 
 ### Fixed
 

@@ -223,6 +223,11 @@ intents at 4.938 ms P99. Two generators completed 240 rooms with 200 members
 each and produced 144,000 receipts at 4.797 ms P99. At 284 rooms with 200
 members each, the four-generator attempt hit the client silence limit during
 admission and the two-generator attempt reached the local memory guard.
+
+Reducing spare member-list capacity and receive queue slot sizes cut the
+generator's sampled steady live heap by about 216 MiB at 38,400 connections.
+Two generators completed 256 full rooms with all 153,600 receipts at 30.456 ms
+P99. Combined node and generator RSS peaked at 5.205 GiB.
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:

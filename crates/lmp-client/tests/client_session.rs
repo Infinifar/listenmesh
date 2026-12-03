@@ -122,6 +122,39 @@ fn applies_member_join_at_the_next_revision_and_requests_resync_on_a_gap() -> Te
 }
 
 #[test]
+fn member_join_limits_roster_growth() -> TestResult {
+    let mut state = snapshot();
+    state.members = (0..199u8)
+        .map(|id| Member {
+            client_id: ClientId([id; 16]),
+            ready: false,
+            buffered_until: None,
+        })
+        .collect();
+    let mut session = Session::new(state.room.clone(), CLIENT);
+    welcome(&mut session, EPOCH, Rev(3), state, 1_000)?;
+    let initial = &session.snapshot().ok_or("missing initial roster")?.members;
+    assert_eq!(initial.len(), initial.capacity());
+    let join = ServerMessage::Extension(Extension::member_joined(ClientId([199; 16])));
+    session.receive(&encode(&Envelope::new(EPOCH, Rev(4), join))?, 1_010 * MS)?;
+
+    let members = &session.snapshot().ok_or("missing joined roster")?.members;
+    assert!(
+        members
+            .iter()
+            .map(|member| member.client_id)
+            .eq((0..200u8).map(|id| ClientId([id; 16])))
+    );
+    assert!(
+        members.capacity() <= 300,
+        "allocated {} member slots",
+        members.capacity()
+    );
+    assert_eq!(session.version(), Some((EPOCH, Rev(4))));
+    Ok(())
+}
+
+#[test]
 fn rejects_invalid_join_payload_and_a_second_join_for_a_known_member() -> TestResult {
     for payload in [vec![0; 15], CLIENT.0.to_vec()] {
         let expected = snapshot();

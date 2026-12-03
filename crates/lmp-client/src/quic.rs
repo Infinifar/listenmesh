@@ -32,6 +32,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_QUEUE_CAPACITY: usize = 8;
 const SERVER_SILENCE_NS: u64 = 5_000_000_000;
 
+// A receive queue slot normally carries a frame. Allocate the larger error
+// payload only when a stream task reports a failure.
+type ControlEvent = Result<Vec<u8>, Box<QuicClientError>>;
+
 /// Why the QUIC client could not join or drive the room session.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -120,7 +124,7 @@ pub struct QuicSession {
     restart_jitter_ns: u64,
     restart_fallback_ns: Option<u64>,
     last_server_activity_ns: u64,
-    inbound: Receiver<Result<Vec<u8>, QuicClientError>>,
+    inbound: Receiver<ControlEvent>,
     outbound: Sender<Vec<u8>>,
     pending_resync: Option<Vec<u8>>,
     stream_tasks: JoinSet<()>,
@@ -627,7 +631,7 @@ impl QuicSession {
             .map(|deadline| Duration::from_nanos(deadline.saturating_sub(self.clock.now_ns())));
         let deadline_elapsed = tokio::select! {
             control = self.inbound.recv() => {
-                let bytes = control.ok_or(QuicClientError::ControlClosed)??;
+                let bytes = control.ok_or(QuicClientError::ControlClosed)?.map_err(|error| *error)?;
                 if let Some(received_at) = Self::apply_control(&mut self.session, &self.clock, &bytes)? {
                     self.last_server_activity_ns = received_at;
                 }
@@ -728,12 +732,12 @@ impl Drop for QuicSession {
     }
 }
 
-async fn read_control(mut recv: RecvStream, events: Sender<Result<Vec<u8>, QuicClientError>>) {
+async fn read_control(mut recv: RecvStream, events: Sender<ControlEvent>) {
     loop {
         let event = match read_frame(&mut recv).await {
             Ok(Some(bytes)) => Ok(bytes),
-            Ok(None) => Err(QuicClientError::ControlClosed),
-            Err(error) => Err(error.into()),
+            Ok(None) => Err(Box::new(QuicClientError::ControlClosed)),
+            Err(error) => Err(Box::new(error.into())),
         };
         let closed = event.is_err();
         if events.send(event).await.is_err() || closed {
@@ -745,11 +749,11 @@ async fn read_control(mut recv: RecvStream, events: Sender<Result<Vec<u8>, QuicC
 async fn write_control(
     mut send: SendStream,
     mut output: Receiver<Vec<u8>>,
-    events: Sender<Result<Vec<u8>, QuicClientError>>,
+    events: Sender<ControlEvent>,
 ) {
     while let Some(bytes) = output.recv().await {
         if let Err(error) = write_frame(&mut send, &bytes).await {
-            let _ = events.send(Err(error.into())).await;
+            let _ = events.send(Err(Box::new(error.into()))).await;
             break;
         }
     }
@@ -759,5 +763,21 @@ async fn wait_for_deadline(delay: Option<Duration>) {
     match delay {
         Some(delay) => sleep(delay).await,
         None => pending::<()>().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::size_of;
+
+    use super::ControlEvent;
+
+    #[test]
+    fn control_events_fit_in_a_frame_sized_queue_slot() {
+        let slot = size_of::<ControlEvent>();
+        assert!(
+            slot <= size_of::<Vec<u8>>() + size_of::<usize>(),
+            "slot uses {slot} bytes"
+        );
     }
 }

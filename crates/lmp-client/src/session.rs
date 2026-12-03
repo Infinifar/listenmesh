@@ -402,6 +402,12 @@ impl Session {
                 Ordering::Less => {}
             }
         }
+        if snapshot.members.len() == snapshot.members.capacity() {
+            // Each session retains its own roster. Leave half a roster of
+            // spare capacity so admission updates can still amortize growth.
+            let spare = snapshot.members.len().div_ceil(2).max(1);
+            snapshot.members.reserve_exact(spare);
+        }
         snapshot.members.insert(
             insert_at,
             Member {
