@@ -19,6 +19,14 @@ flowchart LR
 
 **Current milestone.**
 
+Rust 1.100.1 cross-built all default-feature workspace targets for
+`x86_64-pc-windows-msvc`. Under Wine 11.23, 134 tests passed and 20 IPv4 QUIC
+tests failed during socket setup. An isolated build with the
+[upstream `IPV6_V6ONLY` fix](https://github.com/quinn-rs/quinn/commit/17596dd)
+passed all 154 tests under the same Wine version. Native Windows and macOS CI
+are pending. On Linux, Rust 1.88.0 passed the all-target, all-feature check and
+all 170 workspace tests.
+
 Acceptance criteria:
 
 - Cargo workspace with `lmp-core`, `lmp-server`, `lmp-client`, `lmp-conformance`,
