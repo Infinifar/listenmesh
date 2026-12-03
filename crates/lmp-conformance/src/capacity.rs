@@ -1,5 +1,6 @@
 //! Measure live reference clients on a single authenticated QUIC node.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufWriter, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -25,7 +26,7 @@ use crate::scenario::{Result, progress, require};
 
 const USAGE: &str = "Usage: lmp-conformance capacity ADDRESS TLS_NAME CERT_DER TOKEN ROOMS MEMBERS
     [--first-room N] [--total-rooms N] [--parallel-rooms N] [--parallel-joins N]
-    [--loopback-sources N]
+    [--loopback-sources N | --source-ip IP ...]
     [--rounds N] [--round-ms N] [--start-at UNIX_SECONDS] [--samples CSV]";
 const SAMPLE_COLUMNS: &str =
     "node,certificate_sha256,start_unix_ns,round_ms,members,room,round,latency_ns";
@@ -47,7 +48,7 @@ struct Config {
     total_rooms: Option<u32>,
     parallel_rooms: usize,
     parallel_joins: usize,
-    loopback_sources: u8,
+    source_addresses: Vec<IpAddr>,
     rounds: u32,
     round_ms: u32,
     start_at: Option<u64>,
@@ -84,12 +85,13 @@ impl Config {
             total_rooms: None,
             parallel_rooms: usize::MAX,
             parallel_joins: 48,
-            loopback_sources: 0,
+            source_addresses: Vec::new(),
             rounds: 3,
             round_ms: 10_000,
             start_at: None,
             samples: None,
         };
+        let mut loopback_sources = None;
         for option in options.chunks(2) {
             let [name, value] = option else {
                 return Err(format!("missing value for {:?}", option[0]).into());
@@ -99,7 +101,8 @@ impl Config {
                 Some("--total-rooms") => config.total_rooms = Some(string(value)?.parse()?),
                 Some("--parallel-rooms") => config.parallel_rooms = string(value)?.parse()?,
                 Some("--parallel-joins") => config.parallel_joins = string(value)?.parse()?,
-                Some("--loopback-sources") => config.loopback_sources = string(value)?.parse()?,
+                Some("--loopback-sources") => loopback_sources = Some(string(value)?.parse()?),
+                Some("--source-ip") => config.source_addresses.push(string(value)?.parse()?),
                 Some("--rounds") => config.rounds = string(value)?.parse()?,
                 Some("--round-ms") => config.round_ms = string(value)?.parse()?,
                 Some("--start-at") => config.start_at = Some(string(value)?.parse()?),
@@ -137,14 +140,57 @@ impl Config {
             config.rounds > 0 && config.round_ms > 0,
             "invalid intent schedule",
         )?;
-        require(
-            config.loopback_sources < u8::MAX
-                && (config.loopback_sources == 0
-                    || matches!(config.address.ip(), IpAddr::V4(ip) if ip.is_loopback())),
-            "--loopback-sources requires an IPv4 loopback destination and at most 254 sources",
-        )?;
+        config.source_addresses =
+            source_addresses(config.address, loopback_sources, config.source_addresses)?;
         Ok(config)
     }
+}
+
+fn source_addresses(
+    destination: SocketAddr,
+    loopback_sources: Option<u8>,
+    addresses: Vec<IpAddr>,
+) -> Result<Vec<IpAddr>> {
+    require(
+        loopback_sources.is_none() || addresses.is_empty(),
+        "cannot combine --source-ip and --loopback-sources",
+    )?;
+    let loopback_sources = loopback_sources.unwrap_or(0);
+    if loopback_sources > 0 {
+        require(
+            loopback_sources < u8::MAX
+                && matches!(destination.ip(), IpAddr::V4(ip) if ip.is_loopback()),
+            "--loopback-sources requires an IPv4 loopback destination and at most 254 sources",
+        )?;
+        return Ok((1..=loopback_sources)
+            .map(|index| Ipv4Addr::new(127, 0, 0, index).into())
+            .collect());
+    }
+    if addresses.is_empty() {
+        let wildcard = if destination.is_ipv4() {
+            Ipv4Addr::UNSPECIFIED.into()
+        } else {
+            Ipv6Addr::UNSPECIFIED.into()
+        };
+        return Ok(vec![wildcard]);
+    }
+    let destination_ip = destination.ip();
+    require(
+        destination_ip == destination_ip.to_canonical()
+            && addresses.iter().all(|&ip| {
+                ip.is_ipv4() == destination.is_ipv4()
+                    && ip == ip.to_canonical()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
+            }),
+        "--source-ip requires a concrete unicast IP in the destination's native address family",
+    )?;
+    require(
+        addresses.iter().collect::<BTreeSet<_>>().len() == addresses.len(),
+        "--source-ip addresses must be unique",
+    )?;
+    Ok(addresses)
 }
 
 pub(crate) fn run(args: &[OsString]) -> Result<()> {
@@ -204,24 +250,19 @@ impl Load {
         let token: [u8; 32] = std::fs::read(&config.token)?
             .try_into()
             .map_err(|_| "join token file must contain exactly 32 bytes")?;
-        let addresses: Vec<IpAddr> = if config.loopback_sources != 0 {
-            (1..=config.loopback_sources)
-                .map(|index| Ipv4Addr::new(127, 0, 0, index).into())
-                .collect()
-        } else if config.address.is_ipv4() {
-            vec![Ipv4Addr::UNSPECIFIED.into()]
-        } else {
-            vec![Ipv6Addr::UNSPECIFIED.into()]
-        };
-        let sources = addresses
-            .into_iter()
-            .map(|ip| {
-                Ok::<_, lmp_quic::EndpointError>(Source {
-                    endpoint: client_endpoint(SocketAddr::new(ip, 0), certificate.clone())?,
+        let sources = config
+            .source_addresses
+            .iter()
+            .copied()
+            .map(|ip| -> Result<_> {
+                let endpoint = client_endpoint(SocketAddr::new(ip, 0), certificate.clone())
+                    .map_err(|error| format!("could not bind source {ip}: {error}"))?;
+                Ok(Source {
+                    endpoint,
                     next_room: Mutex::new(Instant::now()),
                 })
             })
-            .collect::<std::result::Result<_, _>>()?;
+            .collect::<Result<_>>()?;
         Ok(Self {
             joins: Semaphore::new(config.parallel_joins),
             config,

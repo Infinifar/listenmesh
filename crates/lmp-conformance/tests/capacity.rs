@@ -145,8 +145,19 @@ async fn admission_failure_cannot_report_a_capacity_result() -> TestResult {
 async fn independent_generators_use_the_same_global_room_slots() -> TestResult {
     let start_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 5;
     let start = start_at.to_string();
+    let mut explicit_source_options = vec![
+        "--total-rooms",
+        "5",
+        "--start-at",
+        &start,
+        "--source-ip",
+        "127.0.0.1",
+    ];
+    if cfg!(target_os = "linux") {
+        explicit_source_options.extend(["--source-ip", "127.0.0.2"]);
+    }
     let workers: &[(u32, &[&str])] = &[
-        (2, &["--total-rooms", "5", "--start-at", &start]),
+        (2, &explicit_source_options),
         (
             3,
             &[
@@ -197,5 +208,103 @@ async fn independent_generators_use_the_same_global_room_slots() -> TestResult {
         })
         .collect();
     assert_eq!(observations, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_ambiguous_or_unusable_source_options() -> TestResult {
+    let ipv4 = "127.0.0.1:7443";
+    let invalid_source =
+        "--source-ip requires a concrete unicast IP in the destination's native address family";
+    let conflicting_options = "cannot combine --source-ip and --loopback-sources";
+    for (address, options, reason) in [
+        (
+            ipv4,
+            &["--source-ip", "127.0.0.1", "--source-ip", "127.0.0.1"][..],
+            "--source-ip addresses must be unique",
+        ),
+        (ipv4, &["--source-ip", "::1"][..], invalid_source),
+        (ipv4, &["--source-ip", "0.0.0.0"][..], invalid_source),
+        (ipv4, &["--source-ip", "224.0.0.1"][..], invalid_source),
+        (
+            ipv4,
+            &["--source-ip", "255.255.255.255"][..],
+            invalid_source,
+        ),
+        (
+            "[::1]:7443",
+            &["--source-ip", "::ffff:127.0.0.1"][..],
+            invalid_source,
+        ),
+        (
+            "[::ffff:127.0.0.1]:7443",
+            &["--source-ip", "::1"][..],
+            invalid_source,
+        ),
+        (
+            ipv4,
+            &["--source-ip", "127.0.0.1", "--loopback-sources", "1"][..],
+            conflicting_options,
+        ),
+        (
+            ipv4,
+            &["--source-ip", "127.0.0.1", "--loopback-sources", "0"][..],
+            conflicting_options,
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_lmp-conformance"))
+            .args(["capacity", address, NAME, "cert", "token", "1", "1"])
+            .args(options)
+            .output()
+            .await?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success());
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn outgoing_quic_connections_use_each_explicit_source() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let certificate = directory.path().join("node.der");
+    let token_file = directory.path().join("join.token");
+    std::fs::write(&certificate, tls.cert.der())?;
+    std::fs::write(&token_file, [7; 32])?;
+    let endpoint = server_endpoint(
+        "127.0.0.1:0".parse()?,
+        tls.cert.der().clone(),
+        quinn::rustls::pki_types::PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+    )?;
+    let address = endpoint.local_addr()?.to_string();
+    let mut generator = Command::new(env!("CARGO_BIN_EXE_lmp-conformance"))
+        .kill_on_drop(true)
+        .args(["capacity", &address, NAME])
+        .arg(&certificate)
+        .arg(&token_file)
+        .args([
+            "2",
+            "1",
+            "--source-ip",
+            "127.0.0.2",
+            "--source-ip",
+            "127.0.0.3",
+        ])
+        .spawn()?;
+
+    let mut sources = timeout(BUDGET, async {
+        let first = endpoint.accept().await.ok_or("missing first connection")?;
+        let second = endpoint.accept().await.ok_or("missing second connection")?;
+        Ok::<_, Box<dyn Error + Send + Sync>>([
+            first.remote_address().ip(),
+            second.remote_address().ip(),
+        ])
+    })
+    .await??;
+    generator.kill().await?;
+    sources.sort_unstable();
+    assert_eq!(sources.map(|ip| ip.to_string()), ["127.0.0.2", "127.0.0.3"]);
     Ok(())
 }

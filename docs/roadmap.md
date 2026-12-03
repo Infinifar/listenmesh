@@ -171,8 +171,9 @@ exercises join, seek suspension, host failover and planned restart against
 separate server and client processes.
 
 The [Swift and Kotlin SDK](../sdk/README.md) exposes the core message, clock,
-timeline and drift APIs through UniFFI. Both host consumers pass the wire
-vectors, and Android libraries build for arm64-v8a and x86_64.
+timeline and drift APIs through UniFFI. Separate Swift 6.3.2 and Kotlin host
+consumers passed all 33 accepted wire vectors, 9 rejection cases, and clock
+and playback checks. Android libraries build for arm64-v8a and x86_64.
 
 [`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
 package. Publication to crates.io is pending.
@@ -223,6 +224,11 @@ intents at 4.938 ms P99. Two generators completed 240 rooms with 200 members
 each and produced 144,000 receipts at 4.797 ms P99. At 284 rooms with 200
 members each, the four-generator attempt hit the client silence limit during
 admission and the two-generator attempt reached the local memory guard.
+
+Generators can bind QUIC endpoints to configured source addresses on routed
+networks. In a Linux network namespace, two generators with 64 explicit source
+addresses each filled 192 rooms of 200 members and collected all 115,200 member
+receipts at 3.323 ms P99. A separate check verified IPv6 source binding.
 
 Reducing spare member-list capacity and receive queue slot sizes cut the
 generator's sampled steady live heap by about 216 MiB at 38,400 connections.

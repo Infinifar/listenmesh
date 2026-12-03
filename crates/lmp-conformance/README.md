@@ -144,6 +144,15 @@ their combined `--parallel-joins` at or below the node's 128 pending handshakes.
 Each generator uses the agreed start time as the room namespace. A run without
 `--start-at` uses a fresh namespace and starts after its own joins complete.
 
+On routed networks, repeat `--source-ip IP` to bind the generator's QUIC endpoints
+to distinct unicast addresses already configured on that host. Use IPv4 or IPv6
+to match the node. IPv6 literals must work without an interface scope ID. For
+example, `--source-ip 192.0.2.10 --source-ip 192.0.2.11` distributes connections
+across those two local addresses. The node applies its admission budgets to the
+source addresses it observes. If NAT maps several addresses to one, they share a
+budget. Omit the option to use normal route selection with one endpoint. Use
+`--loopback-sources` on its own for a local IPv4 loopback test.
+
 ```sh
 python3 -B crates/lmp-conformance/capacity_report.py --start-at "$start" --total-rooms 5000 \
   results/worker-*.csv
