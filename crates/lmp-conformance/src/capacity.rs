@@ -547,7 +547,13 @@ impl Room {
                 }
             }
         }
-        self.stay_connected(schedule.end).await?;
+        // Spread connection closes across the global room slots after the
+        // common liveness window.
+        let disconnect_at = schedule
+            .liveness_end
+            .checked_add(schedule.issue_offset(self.number, 0))
+            .ok_or("disconnect slot is out of range")?;
+        self.stay_connected(disconnect_at).await?;
         Ok((self.number, samples))
     }
 }
@@ -555,7 +561,7 @@ impl Room {
 #[derive(Clone, Copy)]
 struct Schedule {
     start: Instant,
-    end: Instant,
+    liveness_end: Instant,
     start_unix_ns: u128,
     first_room: u64,
     rooms: u32,
@@ -586,12 +592,12 @@ impl Schedule {
             .checked_add(wait)
             .ok_or("start time is out of range")?;
         let width = Duration::from_millis(u64::from(config.round_ms) * u64::from(config.rounds));
-        let end = start
+        let liveness_end = start
             .checked_add(width + SAMPLE_TIMEOUT + LIVENESS_TAIL)
             .ok_or("measurement window is out of range")?;
         Ok(Self {
             start,
-            end,
+            liveness_end,
             start_unix_ns: wall_start.duration_since(UNIX_EPOCH)?.as_nanos(),
             first_room: config.total_rooms.map_or(config.first_room, |_| 0),
             rooms: config.total_rooms.unwrap_or(config.rooms),

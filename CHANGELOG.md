@@ -69,6 +69,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   while a room is still admitting its members.
 - Distributed capacity runs schedule intents by global room number and can
   verify each slot when pooling results from separate generators.
+- Capacity generators reuse the global room slots to spread disconnects after
+  the common liveness window.
 - Capacity generators can bind QUIC endpoints to explicitly configured local
   source addresses for runs across multiple hosts.
 - The recorded audio chaos test checks for dropouts between markers and verifies

@@ -18,11 +18,12 @@ use tokio::time::timeout;
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const NAME: &str = "capacity.listenmesh.test";
 const BUDGET: Duration = Duration::from_secs(15);
+const ROUND_MS: u64 = 703;
 
 async fn run_capacity(
     max_members: usize,
     workers: &[(u32, &[&str])],
-) -> TestResult<Vec<(Output, Option<String>)>> {
+) -> TestResult<Vec<(Output, Option<String>, SystemTime)>> {
     let directory = tempfile::tempdir()?;
     let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
     let certificate = directory.path().join("node.der");
@@ -63,25 +64,19 @@ async fn run_capacity(
             .arg(&certificate)
             .arg(&token_file)
             .arg(rooms.to_string())
-            .args([
-                "3",
-                "--parallel-rooms",
-                "1",
-                "--rounds",
-                "2",
-                "--round-ms",
-                "353",
-            ])
+            .args(["3", "--parallel-rooms", "1", "--rounds", "2", "--round-ms"])
+            .arg(ROUND_MS.to_string())
             .args(options)
             .arg("--samples")
             .arg(&samples);
         jobs.spawn(async move {
             let output = command.output().await?;
+            let finished_at = SystemTime::now();
             let report = samples
                 .exists()
                 .then(|| std::fs::read_to_string(samples))
                 .transpose()?;
-            Ok::<_, io::Error>((output, report))
+            Ok::<_, io::Error>((output, report, finished_at))
         });
     }
     let result = timeout(BUDGET, async {
@@ -100,7 +95,7 @@ async fn run_capacity(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn measures_every_members_applied_control_update() -> TestResult {
-    let (output, report) = run_capacity(3, &[(2, &[])])
+    let (output, report, _) = run_capacity(3, &[(2, &[])])
         .await?
         .pop()
         .ok_or("missing generator result")?;
@@ -128,7 +123,7 @@ async fn measures_every_members_applied_control_update() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admission_failure_cannot_report_a_capacity_result() -> TestResult {
-    let (output, report) = run_capacity(2, &[(2, &[])])
+    let (output, report, _) = run_capacity(2, &[(2, &[])])
         .await?
         .pop()
         .ok_or("missing generator result")?;
@@ -171,7 +166,9 @@ async fn independent_generators_use_the_same_global_room_slots() -> TestResult {
         ),
     ];
     let mut observations = Vec::new();
-    for (output, report) in run_capacity(3, workers).await? {
+    let liveness_end =
+        UNIX_EPOCH + Duration::from_secs(start_at + 7) + Duration::from_millis(2 * ROUND_MS);
+    for (output, report, finished_at) in run_capacity(3, workers).await? {
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
             output.status.success() || stderr.contains("measured P99 is at least 50 ms"),
@@ -183,26 +180,30 @@ async fn independent_generators_use_the_same_global_room_slots() -> TestResult {
             rows.next()
                 .is_some_and(|header| header.ends_with(",total_rooms,scheduled_unix_ns"))
         );
+        let mut last_room = 0;
         for row in rows {
             let fields: Vec<_> = row.split(',').collect();
             assert_eq!(fields.len(), 10);
             assert_eq!(fields[2].parse::<u64>()?, start_at * 1_000_000_000);
-            assert_eq!(fields[3], "353");
+            assert_eq!(fields[3].parse::<u64>()?, ROUND_MS);
             assert_eq!(fields[4], "3");
             assert_eq!(fields[8], "5");
-            observations.push((
-                fields[5].parse::<u64>()?,
-                fields[6].parse::<u64>()?,
-                fields[9].parse::<u64>()?,
-            ));
+            let room = fields[5].parse::<u64>()?;
+            last_room = last_room.max(room);
+            observations.push((room, fields[6].parse::<u64>()?, fields[9].parse::<u64>()?));
         }
+        let last_slot = Duration::from_millis(last_room * ROUND_MS / 5);
+        assert!(
+            finished_at + Duration::from_millis(30) >= liveness_end + last_slot,
+            "the generator exited before its final room's global disconnect slot"
+        );
     }
     observations.sort_unstable();
     let expected: Vec<_> = (0..5)
-        .zip([0, 70, 141, 211, 282])
+        .zip([0, 140, 281, 421, 562])
         .flat_map(|(room, slot)| {
             (0..2).map(move |round| {
-                let time = start_at * 1_000_000_000 + (round * 353 + slot) * 1_000_000;
+                let time = start_at * 1_000_000_000 + (round * ROUND_MS + slot) * 1_000_000;
                 (room, round, time)
             })
         })

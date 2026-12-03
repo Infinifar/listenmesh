@@ -270,6 +270,12 @@ generator live heap by 14.61 MiB at 4,800 connections. Both release builds
 collected all 14,400 receipts. P99 was 2.068 ms in the baseline run and
 3.789 ms after the change.
 
+The runner now spreads room disconnects across the global slots after the
+common liveness window. On Rocky Linux, both 38,400-connection runs collected
+all 115,200 receipts. Generator UDP socket drops sampled during disconnect
+fell from 116,213 to zero. Sampled peak combined RSS rose from 3,775 to
+3,825 MiB and P99 moved from 2.911 to 4.936 ms.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:
