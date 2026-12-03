@@ -355,6 +355,20 @@ drops in the second eight-socket trial occurred on one queue. The combined
 node and generator cgroup peaked between 9.855 and 9.860 GiB across the four
 runs.
 
+A mixed-occupancy run on Rocky exercised 5,000 rooms and 100,000 connections
+simultaneously. It included 454 rooms with 200 members, 108 with three, and
+4,438 with two. Seven generators collected 300,000 receipts for 15,000 intents.
+Pooled P99 was 3.301 ms, and the 200-member rooms measured 15.305 ms P99.
+With eight receive sockets, the cgroup peaked at 10.090 GiB. The socket sampler
+recorded zero drops during the 30-second measurement. During the first
+1.4 seconds of room disconnects after the liveness window, it recorded
+371,147 node drops and 654,982 generator drops.
+
+An offline rebalance of a copy of that catalog moved 2,590 of the 5,000
+checkpoints to a second owner. A reverse rebalance moved the same count
+back. The room IDs and checkpoint payloads produced identical SHA-256
+digests before the split, across the two shards, and after the merge.
+
 The full-size run with 200 members in each of 5,000 rooms is pending.
 
 Acceptance criteria:
