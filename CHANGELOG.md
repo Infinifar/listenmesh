@@ -51,6 +51,7 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   and automatic CLI reconnection through an updated routing table.
 - Sharded nodes can request a UDP receive buffer and report the installed size.
 - On Linux a node can read several UDP receive queues through one QUIC endpoint.
+- Native audio clients can request a playback callback buffer duration.
 - `serve-web` with WebTransport and WebSocket on a persistent browser room,
   transport-aware clock weighting, and a browser demo for matching local audio.
 - Language-neutral wire vectors with rejection cases, a standalone Python codec,

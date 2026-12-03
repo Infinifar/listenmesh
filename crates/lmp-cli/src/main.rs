@@ -5,7 +5,7 @@
 use std::error::Error;
 use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::num::{NonZeroU8, NonZeroUsize};
+use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
@@ -52,7 +52,7 @@ const USAGE: &str = "Usage:
                 [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
   lmp join <server-addr> <room> <tls-name> <certificate.der>
            [--join-token-file <path>] [--reclaim-host]
-           [--audio <path>] [--output-offset-ms <signed-ms>]
+           [--audio <path>] [--output-offset-ms <signed-ms>] [--output-buffer-ms <ms>]
            [--track <local-id>] [--seek-after <seconds> <position-ms>]
            [--pause-after <seconds>] [--resume-after <seconds>] [--seconds <seconds>]
   lmp join-cluster <routing-file> <room> <tls-name> <certificate-dir> [join options]
@@ -61,6 +61,7 @@ The first client becomes host. --track adds a local content reference and starts
 its room timeline. --audio plays a matching local PCM WAV, FLAC or MP3 file.
 --wav is an alias for --audio.
 --output-offset-ms adds a measured residual delay to the device prediction.
+--output-buffer-ms requests an audio callback buffer duration.
 A join token file contains exactly 32 raw bytes.
 --state-dir persists the room and TLS identity across server restarts.
 --checkpoint-revs bounds crash loss in revisions (default 16).
@@ -165,6 +166,7 @@ struct JoinOptions {
     join_token_file: Option<PathBuf>,
     reclaim_host: bool,
     output_offset_ms: Option<i32>,
+    output_buffer_ms: Option<NonZeroU32>,
     track: Option<String>,
     seek: Option<(Duration, PosMs)>,
     pause_after: Option<Duration>,
@@ -203,6 +205,9 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
             "--output-offset-ms" => {
                 options.output_offset_ms = Some(value(&mut args, &arg)?.parse()?);
             }
+            "--output-buffer-ms" => {
+                options.output_buffer_ms = Some(value(&mut args, &arg)?.parse()?);
+            }
             "--track" => options.track = Some(value(&mut args, "--track")?),
             "--seek-after" => {
                 let after = seconds(&mut args, &arg)?;
@@ -224,6 +229,9 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
     }
     if options.audio.is_none() && options.output_offset_ms.is_some() {
         return Err("--output-offset-ms requires --audio".into());
+    }
+    if options.audio.is_none() && options.output_buffer_ms.is_some() {
+        return Err("--output-buffer-ms requires --audio".into());
     }
     Ok(options)
 }
@@ -523,6 +531,7 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
                 pcm,
                 client.clock(),
                 options.output_offset_ms.unwrap_or_default(),
+                options.output_buffer_ms,
             )
         })
         .transpose()?;
@@ -805,5 +814,40 @@ async fn main() -> ExitCode {
             let _ = writeln!(io::stderr().lock(), "lmp: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppResult, join_options};
+
+    #[test]
+    fn output_buffer_requires_audio_and_a_positive_duration() -> AppResult {
+        let options = join_options(
+            ["--audio", "track.wav", "--output-buffer-ms", "25"]
+                .map(str::to_owned)
+                .into_iter(),
+        )?;
+        assert_eq!(
+            options.output_buffer_ms.map(std::num::NonZeroU32::get),
+            Some(25)
+        );
+        let missing_audio =
+            join_options(["--output-buffer-ms", "25"].map(str::to_owned).into_iter())
+                .err()
+                .ok_or("output buffer was accepted without audio")?;
+        assert_eq!(
+            missing_audio.to_string(),
+            "--output-buffer-ms requires --audio"
+        );
+        assert!(
+            join_options(
+                ["--audio", "track.wav", "--output-buffer-ms", "0"]
+                    .map(str::to_owned)
+                    .into_iter()
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }

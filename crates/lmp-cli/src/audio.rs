@@ -1,6 +1,7 @@
 //! Local PCM playback for the control-only LAN demo.
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -10,7 +11,8 @@ use std::time::Duration;
 use audioadapter_buffers::direct::InterleavedSlice;
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use cpal::{
-    Device, FromSample, OutputCallbackInfo, SampleFormat, SizedSample, Stream, StreamConfig,
+    BufferSize, Device, FromSample, OutputCallbackInfo, SampleFormat, SizedSample, Stream,
+    StreamConfig, SupportedBufferSize,
 };
 use lmp_client::quic::QuicSession;
 use lmp_client::session::DriftMeasurement;
@@ -146,16 +148,22 @@ pub(super) struct Audio {
 }
 
 impl Audio {
-    pub(super) fn open(pcm: Pcm, clock: MonotonicClock, output_offset_ms: i32) -> AppResult<Self> {
+    pub(super) fn open(
+        pcm: Pcm,
+        clock: MonotonicClock,
+        output_offset_ms: i32,
+        output_buffer_ms: Option<NonZeroU32>,
+    ) -> AppResult<Self> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or("no default audio output device")?;
         let supported = device.default_output_config()?;
         let mut config = supported.config();
-        if let cpal::SupportedBufferSize::Range { min, max } = *supported.buffer_size() {
-            config.buffer_size =
-                cpal::BufferSize::Fixed((config.sample_rate / 100).clamp(min, max));
-        }
+        config.buffer_size = output_buffer_size(
+            config.sample_rate,
+            *supported.buffer_size(),
+            output_buffer_ms,
+        )?;
         let (schedule, updates) = triple_buffer(&None);
         let (publish, reports) = triple_buffer(&AudioReport::default());
         let (complete, final_report) = oneshot::channel();
@@ -245,6 +253,23 @@ impl Audio {
         }
         Ok((final_report, xruns))
     }
+}
+
+fn output_buffer_size(
+    sample_rate: u32,
+    supported: SupportedBufferSize,
+    requested: Option<NonZeroU32>,
+) -> AppResult<BufferSize> {
+    let millis = requested.map_or(10, NonZeroU32::get);
+    let frames = (u64::from(sample_rate) * u64::from(millis) / 1_000).max(1);
+    let frames = match supported {
+        SupportedBufferSize::Range { min, max } => frames.clamp(u64::from(min), u64::from(max)),
+        SupportedBufferSize::Unknown if requested.is_none() => return Ok(BufferSize::Default),
+        SupportedBufferSize::Unknown => frames,
+    };
+    Ok(BufferSize::Fixed(u32::try_from(frames).map_err(
+        |_| "requested output buffer exceeds the frame limit",
+    )?))
 }
 
 struct Callback {
@@ -564,6 +589,41 @@ mod tests {
     use super::*;
     use lmp_core::message::Timeline;
     use lmp_core::time::HostTime;
+
+    #[test]
+    fn output_buffer_converts_duration_to_frames_within_the_device_range() -> AppResult {
+        let range = SupportedBufferSize::Range {
+            min: 128,
+            max: 2_048,
+        };
+        assert_eq!(
+            output_buffer_size(48_000, range, None)?,
+            BufferSize::Fixed(480)
+        );
+        assert_eq!(
+            output_buffer_size(48_000, range, NonZeroU32::new(25))?,
+            BufferSize::Fixed(1_200)
+        );
+        assert_eq!(
+            output_buffer_size(48_000, range, NonZeroU32::new(1))?,
+            BufferSize::Fixed(128)
+        );
+        assert_eq!(
+            output_buffer_size(48_000, range, NonZeroU32::new(100))?,
+            BufferSize::Fixed(2_048)
+        );
+        let unknown = SupportedBufferSize::Unknown;
+        assert_eq!(
+            output_buffer_size(48_000, unknown, None)?,
+            BufferSize::Default
+        );
+        assert_eq!(
+            output_buffer_size(48_000, unknown, NonZeroU32::new(25))?,
+            BufferSize::Fixed(1_200)
+        );
+        assert!(output_buffer_size(48_000, unknown, NonZeroU32::new(u32::MAX)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn calibrated_presentation_time_uses_the_device_prediction_and_signed_offset() {

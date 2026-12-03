@@ -184,3 +184,18 @@ had a single 256-frame gap (5.333 ms at 48 kHz). Pausing the host process in a
 separate controlled run reproduced that gap length. The continuity check
 flags that interval in the original capture. The cause of the gap and the
 two-machine capture and listening check are pending.
+
+In a controlled Linux loopback comparison, eight injected delays of 7 to 45 ms
+in ALSA writes produced five intervals of zero samples lasting at least 1 ms
+with a 10 ms callback buffer request. With `--output-buffer-ms 25`, only the
+45 ms delay produced such an interval. Both configurations recorded all 24
+shared markers in the write-delay capture. Pausing the entire process caused
+gaps with either buffer request.
+
+A second 30-minute loopback run used a 25 ms request on the host and the
+default 10 ms request on the guest. All 60 canary samples were below 15 ms and both
+players stayed within the slew limit. The recording failed the marker check.
+The guest's marker 1409 decoded as another copy of 385, and marker 1416 was
+missing. The longest low-level intervals were 10.667 ms on the host and
+74.667 ms on the guest. The players reported one and 15 CPAL underruns,
+respectively.

@@ -73,6 +73,13 @@ residual delay on each client. To export drift histograms, add
 `--metrics-addr 127.0.0.1:9000` to `serve`. The [media clock guide](../../docs/media-clock.md#7-desync-canary-and-acceptance)
 describes the metrics and the 30-minute test.
 
+With `--audio`, `--output-buffer-ms 25` requests 25 ms of frames per audio
+callback. The client fits the request to the device's reported range when
+available. By default it requests about 10 ms within that range, or leaves
+the buffer size to the backend when the range is unknown. The device may
+round the request. A larger buffer can absorb longer write delays and may
+increase output latency.
+
 ## Restart a room
 
 Use a fixed listening address and a private state directory when starting the
