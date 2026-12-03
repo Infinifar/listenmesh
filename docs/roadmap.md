@@ -188,8 +188,11 @@ The [browser demo](../web/README.md) joins the same persistent room over
 WebTransport or WebSocket. Chromium loopback tests cover fallback with only
 TCP reachable, WebSocket reconnect after link loss, and restart notice plus
 close 1012 on both transports. Two WebSocket browser processes have passed
-the 50 ms skew threshold in a shared PipeWire capture. The same-region
-test with two machines and a shared analog recorder remains pending.
+the 50 ms skew threshold in a shared PipeWire capture. A 10-minute WebSocket
+run on two Linux machines over Tailscale recorded all 616 required marker
+pairs across late join, pause, resume and seek. Timestamped digital monitors
+and independent UDP clock probes gave a maximum absolute skew bound of
+16.786 ms. The same-region test with a shared analog recorder remains pending.
 
 The [conformance harness](../crates/lmp-conformance/README.md) checks the
 canonical wire bytes with an independent Python codec. Its native QUIC runner
