@@ -139,7 +139,8 @@ python3 -B sdk/smoke.py kotlin --jna /path/to/jna-5.18.1.jar
 
 Each test compiles a separate consumer, runs the accepted and rejected wire
 vectors, and checks clock mapping, timeline projection and the drift controller.
-The CI suite runs both host consumers on Linux.
+The `linux-sdk` GitLab job runs both host consumers on Linux and uploads the
+generated SDK, including the ARM64 iOS Swift package, as a build artifact.
 
 On an Apple Silicon Mac with Xcode and an iPhone simulator runtime, build the
 iOS package and run its application test.

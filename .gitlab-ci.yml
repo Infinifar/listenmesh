@@ -62,3 +62,21 @@ linux-build:
       - target/release/lmp
       - target/release/lmp-conformance
     expire_in: 14 days
+
+linux-sdk:
+  stage: build
+  timeout: 25m
+  script:
+    - export JAVA_HOME="${LISTENMESH_SDK_JAVA_HOME:?Configure Java 17 on the SDK runner}"
+    - export PATH="${LISTENMESH_SDK_PATH:?Configure Swift and Kotlin on the SDK runner}:$JAVA_HOME/bin:$PATH"
+    - swift --version
+    - kotlinc -version
+    - python3.11 -B sdk/build.py --ios
+    - swift package --package-path target/listenmesh-sdk/swift/ios --scratch-path target/listenmesh-sdk-swiftpm describe
+    - python3.11 -B sdk/smoke.py swift
+    - python3.11 -B sdk/smoke.py kotlin --jna "${LISTENMESH_JNA_JAR:?Configure JNA on the SDK runner}"
+  artifacts:
+    name: "listenmesh-sdk-linux-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-sdk/
+    expire_in: 14 days
