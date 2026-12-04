@@ -134,6 +134,33 @@ async def wait_for_worker(log, children, rooms, members, run_id):
     print(f"{log.stem} {line}", flush=True)
 
 
+async def wait_for_results(node, workers):
+    server, node_log = node
+    node_exit = asyncio.create_task(server.wait())
+    pending = {asyncio.create_task(process.wait()): (index, log)
+               for index, (process, log) in enumerate(workers)}
+    statuses = [None] * len(workers)
+    try:
+        while pending:
+            completed, _ = await asyncio.wait((node_exit, *pending), return_when=asyncio.FIRST_COMPLETED)
+            if node_exit in completed:
+                raise RuntimeError(f"node exited during measurement with code {node_exit.result()}. See {node_log}")
+            for task in completed:
+                index, log = pending.pop(task)
+                status = task.result()
+                # A slow worker can write a complete CSV. The pooled samples decide P99.
+                if status and not (status == 1 and log.read_text(encoding="utf-8", errors="replace")
+                                   .rstrip().endswith('Error: "measured P99 is at least 50 ms"')):
+                    raise RuntimeError(f"generator exited with code {status}. See {log}")
+                statuses[index] = status
+    finally:
+        tasks = (node_exit, *pending)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return statuses
+
+
 async def run_workers(args, plan, address, certificate, token, node, worker_cpus, workers):
     output = args.output
     run_id = secrets.randbits(64)
@@ -182,13 +209,8 @@ async def run_workers(args, plan, address, certificate, token, node, worker_cpus
         await process.stdin.drain()
         process.stdin.close()
 
-    statuses = await asyncio.gather(*(process.wait() for process, _ in workers))
+    statuses = await wait_for_results(node, workers)
     print(f"worker_statuses={statuses}", flush=True)
-    for status, (_, log) in zip(statuses, workers, strict=True):
-        # A slow worker can write a complete CSV. The pooled samples decide P99.
-        if status and not (status == 1 and log.read_text(encoding="utf-8", errors="replace")
-                           .rstrip().endswith('Error: "measured P99 is at least 50 ms"')):
-            raise RuntimeError(f"generator exited with code {status}; see {log}")
     require_live([node])
     return reports, start, run_id
 

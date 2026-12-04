@@ -106,8 +106,13 @@ python3 -B crates/lmp-conformance/capacity_local.py --output "$work/run" \
 
 The coordinator starts a private node and checks every generator's reported
 membership before releasing a common start. It writes per-process logs and CSVs,
-the plan and release timestamp, and `report.txt` once it verifies all samples. Use
-`--stagger` to fill generators one at a time. With `taskset`, use `--node-cpus`
+the plan and release timestamp, and `report.txt` once it verifies all samples.
+A node exit or generator failure during measurement stops the remaining test
+processes and reports the failing process's exit code and log. A generator that
+finishes with a local P99 over the limit still contributes its complete CSV to
+the pooled calculation.
+
+Use `--stagger` to fill generators one at a time. With `taskset`, use `--node-cpus`
 to assign the first eligible CPUs to the node. The coordinator divides the
 rest across generators in round-robin order by default. Set
 `--worker-cpu-counts 4,4,4,4` to give four generators successive groups of
