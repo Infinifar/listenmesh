@@ -1,15 +1,14 @@
 # ListenMesh
 
-**ListenMesh Protocol (LMP)** is an open protocol and SDK for synchronized group
-listening over a LAN or the internet. Clients connect to a reachable room server
-that coordinates the queue, room clock, and playback timeline.
+**ListenMesh Protocol (LMP)** is an open protocol and SDK for listening together
+over a LAN or the internet. A shared room server synchronizes track selection,
+playback state, and playback position across devices.
 
 ## Media sources
 
-Each client obtains and decodes the selected track independently. An integrating
-music app can play a local file or stream and buffer the track from its existing
-music server. The room shares [track references](docs/adr/0003-opaque-content-references.md)
-and playback state.
+Each client gets its audio from a local file or streams it from its music
+server. The room identifies the selected track using
+[track references](docs/adr/0003-opaque-content-references.md).
 
 The v0.1.0 [native CLI](crates/lmp-cli/README.md) and [browser demo](web/README.md)
 use matching local files on each device. The CLI plays WAV, FLAC and MP3 files,
