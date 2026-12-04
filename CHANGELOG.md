@@ -121,6 +121,7 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Fixed
 
+- Build the iOS smoke app for ARM64 on Apple Silicon simulators.
 - Release assembly accepts integral totals from PowerShell's Windows test
   receipt and records the verified integer count in the release manifest.
 - The local capacity coordinator stops remaining test processes when the node
