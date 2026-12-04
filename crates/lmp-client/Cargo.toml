@@ -14,8 +14,15 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+getrandom.workspace = true
 lmp-core.workspace = true
+lmp-quic.workspace = true
+quinn.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+lmp-server.workspace = true
 
 [lints]
 workspace = true

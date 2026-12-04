@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/lmp-core",
+    "crates/lmp-ffi",
+    "crates/lmp-quic",
     "crates/lmp-server",
     "crates/lmp-client",
     "crates/lmp-conformance",
@@ -21,7 +23,8 @@ categories = ["network-programming", "multimedia::audio"]
 
 [workspace.dependencies]
 # Internal crates.
-lmp-core = { path = "crates/lmp-core", version = "0.0.0" }
+lmp-core = { path = "crates/lmp-core", version = "0.1.0" }
+lmp-quic = { path = "crates/lmp-quic", version = "0.0.0" }
 lmp-server = { path = "crates/lmp-server", version = "0.0.0" }
 lmp-client = { path = "crates/lmp-client", version = "0.0.0" }
 lmp-conformance = { path = "crates/lmp-conformance", version = "0.0.0" }
@@ -32,6 +35,46 @@ serde = { version = "1.0", default-features = false, features = ["derive", "allo
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 thiserror = { version = "2.0", default-features = false }
 quanta = "0.13"
+
+# Swift and Kotlin bindings (ADR-0014).
+uniffi = { version = "=0.32.2", default-features = false }
+
+# Native transport and CLI demo (ADR-0007).
+bytes = "1.9"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+socket2 = "0.6"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
+getrandom = { version = "0.4.3", features = ["std"] }
+subtle = "2.6"
+
+# Browser transport bindings (ADR-0013).
+web-transport-quinn = { version = "0.11.12", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+# Planned-restart checkpoints (ADR-0010).
+fs4 = "1.1"
+rustix = "1.1"
+tempfile = "3.27"
+
+# Revision-bounded room checkpoints (ADR-0011).
+redb = "2.6.4"
+
+# Local WAV playback (ADR-0008).
+audioadapter-buffers = "5.2"
+cpal = { version = "0.18.2", default-features = false }
+hound = "3.5.1"
+ring = "0.17"
+rubato = { version = "5.1", default-features = false }
+triple_buffer = "9.0.1"
+
+# Media decoding and diagnostics (M2).
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+metrics-util = { version = "0.20", default-features = false }
+symphonia = { version = "0.6.1", default-features = false, features = ["flac", "mp3", "id3v2"] }
 
 # Dev-only.
 proptest = "1.12"

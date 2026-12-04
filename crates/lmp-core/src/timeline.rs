@@ -1,25 +1,23 @@
-//! L3 timeline derivation (`docs/protocol.md` §6.4, ADR-0002).
-//!
-//! Clients never receive an authoritative "current position". They derive it
-//! locally from the [`Timeline`] and the room clock:
-//!
-//! ```text
-//! pos(t) = base_pos_ms + (t − base_host_time) · rate
-//! ```
-//!
-//! **Status: skeleton.** Implementation is tracked in
-//! [#4](https://github.com/Infinifar/listenmesh/issues/4).
+//! Derive the media position from a timeline and the room clock.
 
 use crate::message::Timeline;
-use crate::time::{HostTime, PosMs};
+use crate::time::{HostTime, PosMs, Rate};
 
-/// Derives the media position at room-clock time `room_now`.
+const NANOS_PER_MILLISECOND: u128 = 1_000_000;
+
+/// Returns the media position in whole milliseconds at room time `room_now`.
 ///
-/// Before `base_host_time` the position is `base_pos_ms` (a scheduled
-/// timeline has not started yet). The result saturates and is never clamped
-/// to the content's `duration_hint` (ADR-0003).
+/// At and before `base_host_time`, or at any time when the rate is zero, the
+/// result is `base_pos_ms`. Playback advance is rounded down to whole
+/// milliseconds. The result saturates at `u64::MAX` without consulting the
+/// media duration (see protocol §6.4).
 #[must_use]
-pub fn position_at(_timeline: &Timeline, _room_now: HostTime) -> PosMs {
-    // TODO(M1, #4): fixed-point derivation, saturating, property-tested.
-    todo!("timeline derivation (M1, #4)")
+pub fn position_at(timeline: &Timeline, room_now: HostTime) -> PosMs {
+    let elapsed_ns = room_now
+        .as_nanos()
+        .saturating_sub(timeline.base_host_time.as_nanos());
+    let advance_ms = u128::from(elapsed_ns) * u128::from(timeline.rate.as_micros())
+        / (NANOS_PER_MILLISECOND * u128::from(Rate::SCALE));
+    let position_ms = u128::from(timeline.base_pos_ms.0) + advance_ms;
+    PosMs(u64::try_from(position_ms).unwrap_or(u64::MAX))
 }

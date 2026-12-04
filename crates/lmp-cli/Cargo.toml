@@ -1,6 +1,6 @@
 [package]
 name = "lmp-cli"
-description = "ListenMesh Protocol (LMP) demo command-line tool (placeholder)."
+description = "ListenMesh Protocol (LMP) LAN audio demo."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,33 @@ categories.workspace = true
 readme = "README.md"
 publish = false
 
+[features]
+pipewire-audio = ["cpal/pipewire", "cpal/realtime-dbus"]
+
 [dependencies]
+audioadapter-buffers.workspace = true
+cpal.workspace = true
+getrandom.workspace = true
+hound.workspace = true
+lmp-client.workspace = true
+lmp-core.workspace = true
+lmp-quic.workspace = true
+lmp-server.workspace = true
+metrics-exporter-prometheus.workspace = true
+metrics-util.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+rubato.workspace = true
+symphonia.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "signal"] }
+triple_buffer.workspace = true
+
+[dev-dependencies]
+redb.workspace = true
+socket2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

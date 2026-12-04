@@ -16,7 +16,7 @@
 //!   appended, and only together with a version/capability bump;
 //! - struct fields MUST NOT be reordered, removed, or retyped.
 //!
-//! The byte-exact golden vectors in `tests/golden/` enforce this.
+//! The byte-exact golden vectors in `lmp-conformance/vectors/` enforce this.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -30,6 +30,21 @@ use crate::time::{Epoch, HostTime, PosMs, Rate, Rev};
 /// `0` denotes the pre-1.0 draft; drafts MAY change incompatibly. See
 /// `docs/protocol.md` §9.
 pub const PROTOCOL_VERSION: u16 = 0;
+
+/// Optional empty-payload request for a fresh room snapshot (§6.1).
+pub const RESYNC_REQUEST_EXTENSION: &str = "x.lmp.resync";
+
+/// Opt-in notification of a newly admitted member (§6.1).
+pub const MEMBER_JOINED_EXTENSION: &str = "x.lmp.member-joined";
+
+/// Opt-in notification of a departing guest (§6.1).
+pub const MEMBER_LEFT_EXTENSION: &str = "x.lmp.member-left";
+
+/// Empty-payload request to reclaim authority after an authenticated reconnect (§3.5).
+pub const HOST_RECLAIM_EXTENSION: &str = "x.lmp.host.reclaim";
+
+/// Opt-in server request for one device-clock drift report (§7.3).
+pub const DRIFT_CANARY_EXTENSION: &str = "x.lmp.canary";
 
 /// Every LMP message is wrapped in an envelope.
 ///
@@ -466,6 +481,60 @@ pub struct Extension {
 impl Extension {
     /// Maximum length of an extension name in bytes.
     pub const MAX_NAME_LEN: usize = 128;
+
+    /// Announces a new unready member to clients that opted into roster updates.
+    #[must_use]
+    pub fn member_joined(client_id: ClientId) -> Self {
+        Self {
+            name: MEMBER_JOINED_EXTENSION.into(),
+            payload: client_id.0.to_vec(),
+        }
+    }
+
+    /// Returns the identity from a complete member-joined payload.
+    #[must_use]
+    pub fn joined_client_id(&self) -> Option<ClientId> {
+        if self.name != MEMBER_JOINED_EXTENSION {
+            return None;
+        }
+        Some(ClientId(self.payload.as_slice().try_into().ok()?))
+    }
+
+    /// Announces the departure of a guest to clients that opted in.
+    #[must_use]
+    pub fn member_left(client_id: ClientId) -> Self {
+        Self {
+            name: MEMBER_LEFT_EXTENSION.into(),
+            payload: client_id.0.to_vec(),
+        }
+    }
+
+    /// Returns the identity from a complete member-left payload.
+    #[must_use]
+    pub fn left_client_id(&self) -> Option<ClientId> {
+        if self.name != MEMBER_LEFT_EXTENSION {
+            return None;
+        }
+        Some(ClientId(self.payload.as_slice().try_into().ok()?))
+    }
+
+    /// Requests a drift report with the given sequence, encoded as four little-endian bytes.
+    #[must_use]
+    pub fn drift_canary(seq: u32) -> Self {
+        Self {
+            name: DRIFT_CANARY_EXTENSION.into(),
+            payload: seq.to_le_bytes().to_vec(),
+        }
+    }
+
+    /// Returns the sequence of a well-formed drift canary request.
+    #[must_use]
+    pub fn drift_canary_seq(&self) -> Option<u32> {
+        if self.name != DRIFT_CANARY_EXTENSION {
+            return None;
+        }
+        Some(u32::from_le_bytes(self.payload.as_slice().try_into().ok()?))
+    }
 
     /// Validates an extension name: `x.<vendor>(.<segment>)+`, where every
     /// label is non-empty and made of ASCII lowercase letters, digits, `-` or

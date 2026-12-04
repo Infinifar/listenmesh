@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ListenMesh room</title>
+<style>
+    :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+    body { max-width: 42rem; margin: 3rem auto; padding: 0 1.25rem; }
+    form, section { display: grid; gap: 0.8rem; margin-block: 1.5rem; }
+    label { display: grid; gap: 0.25rem; }
+    button, input { font: inherit; padding: 0.45rem; }
+    .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: end; }
+    #position { max-width: 8rem; }
+    #error { color: light-dark(#a12323, #ff9f9f); }
+    [hidden] { display: none; }
+</style>
+<main>
+    <h1>ListenMesh room</h1>
+    <form id="join">
+        <label>Room server <input id="origin" type="url" placeholder="https://room.example:4433" required></label>
+        <label>Room <input id="room" value="demo" required></label>
+        <label>Join token file (optional) <input id="token" type="file"></label>
+        <div class="actions"><button type="submit">Join room</button></div>
+    </form>
+    <p id="status" role="status">Disconnected</p>
+    <p id="error" role="alert" hidden></p>
+    <section id="playback" hidden>
+        <p id="track"></p>
+        <label>Local audio file <input id="file" type="file" accept="audio/*"></label>
+        <div class="actions">
+            <button id="add">Add to queue</button>
+            <button id="play">Play</button>
+            <button id="pause">Pause</button>
+            <label>Position (s) <input id="position" type="number" min="0" step="0.1" value="0"></label>
+            <button id="seek">Seek</button>
+            <button id="leave">Leave room</button>
+        </div>
+    </section>
+</main>
+<script type="module" src="./app.mjs"></script>
+</html>

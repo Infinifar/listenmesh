@@ -1,0 +1,253 @@
+"""Exercise capacity preflight and process supervision with local fixtures."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from textwrap import dedent
+import unittest
+
+
+RUNNER = Path(__file__).with_name("capacity_local.py")
+
+
+class CapacityLocalTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.output = Path(directory.name) / "capacity"
+
+    def run_capacity(self, *options):
+        return subprocess.run(
+            [sys.executable, "-B", RUNNER, "--output", self.output, *options],
+            text=True, capture_output=True, timeout=20,
+        )
+
+    def executable(self, name, source):
+        path = self.output.parent / name
+        path.write_text(f"#!{sys.executable}\n" + source, encoding="utf-8")
+        path.chmod(0o700)
+        return path
+
+    def node(self, after_listening="signal.pause()\n"):
+        return self.executable("node", dedent("""\
+            from pathlib import Path
+            import signal
+            import sys
+            import time
+
+            if sys.argv[1] == 'rebalance':
+                sys.exit(0)
+            signal.alarm(12)
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            output = Path(sys.argv[3]).parent
+            print(f'listening={sys.argv[2]} udp_recv_sockets=1', flush=True)
+            """) + after_listening)
+
+    def worker(self, after_start, before_ready=""):
+        setup = dedent("""\
+            import csv
+            from pathlib import Path
+            import signal
+            import sys
+            import time
+
+            signal.alarm(12)
+            rooms, members = map(int, sys.argv[6:8])
+            options = dict(zip(sys.argv[8::2], sys.argv[9::2], strict=True))
+            samples = Path(options['--samples'])
+            first_room = int(options['--first-room'])
+            run_id = options['--wait-for-start']
+            """)
+        ready = dedent("""\
+            print(f'ready rooms={rooms} members_per_room={members} '
+                  f'connected={rooms * members} run_id={run_id}', flush=True)
+            start = int(sys.stdin.readline()) * 1_000_000_000
+            samples.with_suffix('.started').touch()
+            """)
+        return self.executable("worker", setup + before_ready + ready + after_start)
+
+    def assert_children_reaped(self, names):
+        for name in names:
+            path = self.output / f"{name}.pid"
+            pid = int(path.read_text(encoding="ascii"))
+            with self.subTest(process=name), self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_dry_run_partitions_the_full_m4_schedule_without_launching(self):
+        run = self.run_capacity("--dry-run", "--rooms", "5000", "--workers", "32")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        plan = json.loads(run.stdout)
+        self.assertEqual(plan["connections"], 1_000_000)
+        self.assertEqual(plan["members"], 200)
+        self.assertEqual((plan["rounds"], plan["round_ms"]), (3, 10_000))
+        rooms = [room for worker in plan["workers"]
+                 for room in range(worker["first_room"], worker["first_room"] + worker["rooms"])]
+        self.assertEqual(rooms, list(range(5000)))
+        self.assertFalse(self.output.exists())
+
+    def test_dry_run_records_the_worker_receive_buffer(self):
+        run = self.run_capacity("--dry-run", "--rooms", "5", "--worker-udp-recv-buffer", "4194304")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["worker_udp_recv_buffer"], 4194304)
+        self.assertFalse(self.output.exists())
+
+    def test_dry_run_records_explicit_worker_cpu_counts(self):
+        run = self.run_capacity("--dry-run", "--rooms", "4", "--workers", "2", "--node-cpus", "2",
+                                "--worker-cpu-counts", "4,1")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["cpu_counts"], {"node": 2, "workers": [4, 1]})
+        self.assertFalse(self.output.exists())
+
+    def test_dry_run_records_how_many_workers_admit_together(self):
+        for options, expected in (((), 4), (("--stagger",), 1), (("--parallel-workers", "2"), 2)):
+            with self.subTest(options=options):
+                run = self.run_capacity("--dry-run", "--rooms", "4", "--workers", "4", *options)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout).get("parallel_workers"), expected)
+                self.assertFalse(self.output.exists())
+
+    def test_rejects_invalid_worker_cpu_counts(self):
+        for options, message in (
+            (("--worker-cpu-counts", "1,1"), "requires --node-cpus"),
+            (("--node-cpus", "1", "--worker-cpu-counts", "2"), "one count per worker"),
+            (("--node-cpus", "1", "--worker-cpu-counts", "1,0"), "comma-separated positive CPU counts"),
+        ):
+            with self.subTest(options=options):
+                run = self.run_capacity("--dry-run", "--rooms", "4", "--workers", "2", *options)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn(message, run.stderr)
+                self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "requires Linux CPU affinity")
+    def test_live_plan_records_nonoverlapping_cpu_sets_in_worker_order(self):
+        eligible = sorted(os.sched_getaffinity(0))
+        if len(eligible) < 4:
+            self.skipTest("requires four eligible CPUs")
+        run = self.run_capacity("--rooms", "2", "--workers", "2", "--node-cpus", "1", "--worker-cpu-counts", "1,2",
+                                "--node", "/bin/false", "--worker", "/bin/false")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("could not initialize the node catalog", run.stderr)
+        plan = json.loads((self.output / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["cpu_affinity"], {"node": eligible[:1], "workers": [eligible[1:2], eligible[2:4]]})
+
+    def test_dry_run_preserves_membership_across_mixed_room_groups(self):
+        run = self.run_capacity(
+            "--dry-run", "--room-group", "454:200:4", "--room-group", "108:3:1",
+            "--room-group", "4438:2:2", "--max-connections", "100000",
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        plan = json.loads(run.stdout)
+        self.assertEqual((plan["rooms"], plan["connections"]), (5000, 100_000))
+        self.assertEqual([(worker["first_room"], worker["rooms"], worker["members"])
+                          for worker in plan["workers"]], [
+            (0, 114, 200), (114, 114, 200), (228, 113, 200), (341, 113, 200),
+            (454, 108, 3), (562, 2219, 2), (2781, 2219, 2),
+        ])
+        self.assertFalse(self.output.exists())
+
+    def test_mixed_room_groups_share_the_connection_limit(self):
+        run = self.run_capacity(
+            "--room-group", "2:200:1", "--room-group", "3:2:1", "--max-connections", "405",
+        )
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("406 connections exceeds the connection limit", run.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_an_over_limit_run_before_creating_output(self):
+        run = self.run_capacity("--rooms", "501", "--max-connections", "100000")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("exceeds the connection limit", run.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_failed_worker_stops_node_before_releasing_the_run(self):
+        run = self.run_capacity("--node", self.node(), "--worker", "/bin/false", "--rooms", "1", "--timeout", "5")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("node_status=0", run.stdout)
+        self.assertFalse((self.output / "release.json").exists())
+        self.assertFalse((self.output / "report.txt").exists())
+        self.assert_children_reaped(("node", "worker-1"))
+
+    def test_admission_waits_for_each_group_before_starting_the_next(self):
+        before_ready = dedent("""\
+            group_start = first_room // 2 * 2
+            if not all((samples.parent / f'ready-{i}').is_file() for i in range(group_start)):
+                sys.exit(24)
+            (samples.parent / f'launched-{first_room}').touch()
+            if first_room < 4:
+                partner = first_room ^ 1
+                while not (samples.parent / f'launched-{partner}').is_file():
+                    time.sleep(0.01)
+                time.sleep(0.15)
+            (samples.parent / f'ready-{first_room}').touch()
+            """)
+        worker = self.worker("if first_room == 4:\n    sys.exit(29)\nsignal.pause()\n", before_ready)
+        run = self.run_capacity("--node", self.node(), "--worker", worker, "--rooms", "5", "--members", "2",
+                                "--workers", "5", "--parallel-workers", "2", "--timeout", "5")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("generator exited with code 29", run.stderr)
+        release = json.loads((self.output / "release.json").read_text(encoding="ascii"))
+        self.assertEqual(release["connected"], 10)
+        self.assert_children_reaped(("node", *(f"worker-{i}" for i in range(1, 6))))
+
+    def test_failed_worker_reaps_other_processes_after_releasing_the_run(self):
+        worker = self.worker(dedent("""\
+            if first_room == 0:
+                while not (samples.parent / 'worker-2.started').is_file():
+                    time.sleep(0.01)
+                sys.exit(23)
+            signal.pause()
+            """))
+        run = self.run_capacity("--node", self.node(), "--worker", worker, "--rooms", "2", "--members", "2",
+                                "--workers", "2", "--timeout", "4")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("generator exited with code 23", run.stderr)
+        self.assertIn("worker-1.log", run.stderr)
+        self.assertTrue((self.output / "release.json").is_file())
+        self.assertFalse((self.output / "report.txt").exists())
+        self.assert_children_reaped(("node", "worker-1", "worker-2"))
+
+    def test_node_exit_reaps_worker_even_when_node_returns_success(self):
+        node = self.node(dedent("""\
+            while not (output / 'worker-1.started').is_file():
+                time.sleep(0.01)
+            sys.exit(0)
+            """))
+        run = self.run_capacity("--node", node, "--worker", self.worker("signal.pause()\n"),
+                                "--rooms", "1", "--members", "2", "--timeout", "4")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("node exited during measurement with code 0", run.stderr)
+        self.assertIn("node.log", run.stderr)
+        self.assertTrue((self.output / "release.json").is_file())
+        self.assertFalse((self.output / "report.txt").exists())
+        self.assert_children_reaped(("node", "worker-1"))
+
+    def test_pools_complete_samples_from_a_worker_with_a_failing_local_p99(self):
+        worker = self.worker(dedent("""\
+            interval, total = int(options['--round-ms']), int(options['--total-rooms'])
+            with samples.open('w', encoding='utf-8', newline='') as output:
+                writer = csv.writer(output)
+                writer.writerow(('node', 'certificate_sha256', 'start_unix_ns', 'round_ms', 'members',
+                                 'room', 'round', 'latency_ns', 'total_rooms', 'scheduled_unix_ns', 'run_id'))
+                for room in range(first_room, first_room + rooms):
+                    scheduled = start + room * interval // total * 1_000_000
+                    latency = 51_000_000 if room == 0 else 1_000_000
+                    writer.writerow((sys.argv[2], 'ab' * 32, start, interval, members, room, 0,
+                                     latency, total, scheduled, run_id))
+            if first_room == 0:
+                print('Error: "measured P99 is at least 50 ms"', file=sys.stderr)
+                sys.exit(1)
+            """))
+        run = self.run_capacity("--node", self.node(), "--worker", worker, "--rooms", "100", "--members", "2",
+                                "--workers", "2", "--rounds", "1", "--timeout", "4")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("worker_statuses=[1, 0]", run.stdout)
+        report = (self.output / "report.txt").read_text(encoding="ascii")
+        self.assertIn("p99_ms=1.000 max_ms=51.000 p99_below_50_ms=true", report)
+        self.assert_children_reaped(("node", "worker-1", "worker-2"))
+
+
+if __name__ == "__main__":
+    unittest.main()

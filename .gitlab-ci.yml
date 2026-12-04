@@ -1,0 +1,205 @@
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+stages: [test, build, verify]
+
+default:
+  tags: [listenmesh-rocky]
+  interruptible: true
+  before_script:
+    - export PATH="$HOME/.cargo/bin:$PATH"
+    - rustc --version
+
+variables:
+  CARGO_BUILD_JOBS: "8"
+  CARGO_INCREMENTAL: "0"
+  RUST_TEST_THREADS: "4"
+
+linux-tests:
+  stage: test
+  timeout: 25m
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - cargo fmt --all --check
+    - cargo build --workspace --all-targets --locked
+    - cargo test --workspace --locked
+    - cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+    - RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+    - python3.11 -B crates/lmp-conformance/validate.py
+    - python3.11 -B crates/lmp-conformance/test_capacity_report.py
+    - python3.11 -B crates/lmp-conformance/test_capacity_local.py
+    - python3.11 -B tools/test_package_cli.py
+    - python3.11 -B tools/test_prepare_release.py
+    - python3.11 -B tools/test_m3_chaos.py
+    - python3.11 -B tools/test_m2_check.py
+    - |
+      base=${CI_COMMIT_BEFORE_SHA:-}
+      if [[ -n "$base" && ! "$base" =~ ^0+$ ]]; then
+        python3.11 -B crates/lmp-conformance/check_wire_change.py "$base"
+      fi
+    - node --test tools/test_web_protocol.mjs tools/test_web_audio.mjs
+    - timeout 90s target/debug/lmp-conformance target/debug/lmp target/debug/lmp
+    - timeout 180s bash tools/test_web_browser.sh
+
+linux-msrv:
+  stage: test
+  timeout: 25m
+  variables:
+    # Keep in sync with workspace.package.rust-version in Cargo.toml.
+    MSRV: "1.88.0"
+  script:
+    - rustc "+$MSRV" --version
+    - cargo "+$MSRV" check --workspace --all-targets --all-features --locked
+    - cargo "+$MSRV" test --workspace --all-features --locked
+
+linux-build:
+  stage: build
+  timeout: 25m
+  script:
+    - cargo build --release --locked -p lmp-cli -p lmp-conformance
+    - python3.11 -B tools/package_cli.py target/release target/listenmesh-cli-linux x86_64-unknown-linux-gnu "$CI_COMMIT_SHA"
+    - |
+      (
+        cd target/listenmesh-cli-linux
+        prefix="listenmesh-cli-${CI_COMMIT_SHA:0:12}-x86_64-unknown-linux-gnu"
+        sha256sum --check "$prefix.tar.gz.sha256"
+        smoke=$(mktemp -d)
+        trap 'rm -rf -- "$smoke"' EXIT
+        tar -xzf "$prefix.tar.gz" -C "$smoke"
+        timeout 90s "$smoke/$prefix/lmp-conformance" "$smoke/$prefix/lmp" "$smoke/$prefix/lmp"
+      )
+  artifacts:
+    paths:
+      - target/release/lmp
+      - target/release/lmp-conformance
+      - target/listenmesh-cli-linux/
+    expire_in: 14 days
+
+lmp-core-package:
+  stage: build
+  timeout: 25m
+  script:
+    - cargo package --locked -p lmp-core --target-dir target/lmp-core-package-build
+    - python3.11 -B tools/verify_lmp_core_package.py target/lmp-core-package-build/package target/listenmesh-lmp-core "$CI_COMMIT_SHA"
+  artifacts:
+    name: "listenmesh-lmp-core-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-lmp-core/
+    expire_in: 14 days
+
+windows-build:
+  stage: build
+  timeout: 25m
+  script:
+    - export PATH="${LISTENMESH_WINDOWS_TOOLS:?Configure the Windows toolchain on the runner}/bin:$PATH"
+    - export XWIN_CACHE_DIR="$LISTENMESH_WINDOWS_TOOLS/windows-sdk"
+    - export XWIN_ARCH=x86_64
+    - mkdir -p target/listenmesh-windows
+    - cargo xwin build --workspace --all-targets --locked --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics > target/listenmesh-windows/cargo-artifacts.jsonl
+    - python3.11 -B tools/windows/package_tests.py target/listenmesh-windows/cargo-artifacts.jsonl target/listenmesh-windows/windows-tests.zip "$CI_COMMIT_SHA"
+    - cargo xwin build --release --locked -p lmp-cli --target x86_64-pc-windows-msvc --target-dir target/cli-windows-build
+    - python3.11 -B tools/package_cli.py target/cli-windows-build/x86_64-pc-windows-msvc/release target/listenmesh-cli-windows x86_64-pc-windows-msvc "$CI_COMMIT_SHA"
+  artifacts:
+    name: "listenmesh-windows-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-windows/windows-tests.zip
+      - target/listenmesh-cli-windows/
+    expire_in: 14 days
+
+windows-tests:
+  stage: verify
+  tags: [listenmesh-windows]
+  before_script: []
+  timeout: 15m
+  rules:
+    - if: '$LISTENMESH_WINDOWS_NATIVE == "1"'
+  variables:
+    GIT_STRATEGY: empty
+    FF_ENABLE_JOB_CLEANUP: "true"
+  needs:
+    - job: windows-build
+      artifacts: true
+  script:
+    - Expand-Archive -LiteralPath target/listenmesh-windows/windows-tests.zip -DestinationPath target/listenmesh-windows/unpacked
+    - pwsh -NoProfile -NonInteractive -File target/listenmesh-windows/unpacked/run-tests.ps1 -ExpectedRevision $env:CI_COMMIT_SHA -OutputDirectory target/listenmesh-windows-results -ReleaseDirectory target/listenmesh-cli-windows
+  artifacts:
+    when: always
+    name: "listenmesh-windows-results-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-windows-results/
+    expire_in: 14 days
+
+linux-sdk:
+  stage: build
+  timeout: 25m
+  script:
+    - export JAVA_HOME="${LISTENMESH_SDK_JAVA_HOME:?Configure Java 17 on the SDK runner}"
+    - export PATH="${LISTENMESH_SDK_PATH:?Configure Swift and Kotlin on the SDK runner}:$JAVA_HOME/bin:$PATH"
+    - swift --version
+    - kotlinc -version
+    - python3.11 -B sdk/build.py --ios
+    - swift package --package-path target/listenmesh-sdk/swift/ios --scratch-path target/listenmesh-sdk-swiftpm describe
+    - python3.11 -B sdk/smoke.py swift
+    - python3.11 -B sdk/smoke.py kotlin --jna "${LISTENMESH_JNA_JAR:?Configure JNA on the SDK runner}"
+  artifacts:
+    name: "listenmesh-sdk-linux-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-sdk/
+    expire_in: 14 days
+
+android-sdk:
+  stage: build
+  timeout: 25m
+  script:
+    - export JAVA_HOME="${LISTENMESH_SDK_JAVA_HOME:?Configure Java 17 on the SDK runner}"
+    - export ANDROID_HOME="${LISTENMESH_ANDROID_TOOLS:?Configure the Android SDK on the runner}/sdk"
+    - export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+    - export PATH="$LISTENMESH_ANDROID_TOOLS/bin:$LISTENMESH_ANDROID_TOOLS/gradle-9.6.1/bin:$JAVA_HOME/bin:$PATH"
+    - export GRADLE_USER_HOME="$LISTENMESH_ANDROID_TOOLS/gradle-home"
+    - export GRADLE_OPTS="${LISTENMESH_ANDROID_GRADLE_OPTS:-}"
+    - cargo ndk --version
+    - python3.11 -B sdk/android/test_smoke.py
+    - python3.11 -B sdk/build.py --android --out-dir target/listenmesh-sdk-android
+    - python3.11 -B sdk/android/smoke.py --sdk-dir target/listenmesh-sdk-android
+  artifacts:
+    when: always
+    name: "listenmesh-sdk-android-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-sdk-android/kotlin/
+      - target/listenmesh-sdk-android/LICENSE-APACHE
+      - target/listenmesh-sdk-android/LICENSE-MIT
+      - target/listenmesh-android/
+    expire_in: 14 days
+
+release-candidate:
+  stage: verify
+  timeout: 10m
+  rules:
+    - if: '$LISTENMESH_WINDOWS_NATIVE == "1"'
+  needs:
+    - job: linux-tests
+      artifacts: false
+    - job: linux-msrv
+      artifacts: false
+    - job: linux-build
+      artifacts: true
+    - job: lmp-core-package
+      artifacts: true
+    - job: windows-build
+      artifacts: true
+    - job: windows-tests
+      artifacts: true
+    - job: linux-sdk
+      artifacts: false
+    - job: android-sdk
+      artifacts: false
+  script:
+    - python3.11 -B tools/prepare_release.py target target/listenmesh-release-candidate "$CI_COMMIT_SHA"
+    - (cd target/listenmesh-release-candidate && sha256sum --check SHA256SUMS)
+  artifacts:
+    name: "listenmesh-release-candidate-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - target/listenmesh-release-candidate/
+    expire_in: 14 days

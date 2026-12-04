@@ -7,8 +7,8 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// A point on the **room clock**, in nanoseconds since an arbitrary,
-/// per-epoch origin chosen by the server.
+/// A point on the **room clock**, in nanoseconds since an arbitrary origin chosen
+/// by the server.
 ///
 /// The room clock is the server's monotonic clock. It is only guaranteed to
 /// be continuous within one connection: a server restart or room migration
@@ -76,6 +76,12 @@ impl Rate {
     #[must_use]
     pub const fn is_stopped(self) -> bool {
         self.0 == 0
+    }
+
+    /// Whether the rate is stopped or within the nominal range of 0.25× to 4×.
+    #[must_use]
+    pub const fn is_valid_playback(self) -> bool {
+        self.is_stopped() || (self.0 >= Self::SCALE / 4 && self.0 <= Self::SCALE * 4)
     }
 }
 

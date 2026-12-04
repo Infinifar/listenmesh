@@ -3,15 +3,11 @@
 //! Reference client for the ListenMesh Protocol (LMP): transport, session state
 //! machine and reconnect handling.
 //!
-//! **Status: M0 (scaffolding).** Nothing here is functional yet.
-//!
-//! - [`session`]: session state machine (epoch/rev handling, snapshots).
-//! - [`probe`]: adaptive probe scheduler.
-//! - [`reconnect`]: reconnect with backoff and supersede.
-//! - [`transport`]: transport binding abstraction.
+//! Client-side clock probing and timeline scheduling use caller-supplied
+//! monotonic timestamps.
 #![forbid(unsafe_code)]
 
 pub mod probe;
-pub mod reconnect;
+pub mod quic;
 pub mod session;
-pub mod transport;
+pub mod timeline;

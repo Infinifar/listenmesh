@@ -18,7 +18,7 @@ env:
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
   # Keep in sync with rust-toolchain.toml.
-  PINNED_TOOLCHAIN: "1.99.1"
+  PINNED_TOOLCHAIN: "1.100.1"
   # Keep in sync with workspace.package.rust-version in Cargo.toml.
   MSRV: "1.88"
 
@@ -44,7 +44,8 @@ jobs:
           toolchain: ${{ env.PINNED_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libdbus-1-dev libclang-dev
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -59,8 +60,88 @@ jobs:
         with:
           toolchain: ${{ env.PINNED_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      - name: QUIC interoperability scenarios
+        if: runner.os == 'Linux'
+        run: target/debug/lmp-conformance target/debug/lmp target/debug/lmp
+      - name: Chromium room interoperability
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: bash tools/test_web_browser.sh
+
+  wire:
+    name: Wire conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 -B crates/lmp-conformance/validate.py
+      - run: python3 -B crates/lmp-conformance/test_capacity_report.py
+      - run: python3 -B crates/lmp-conformance/test_capacity_local.py
+      - run: python3 -B tools/test_m3_chaos.py
+      - run: python3 -B tools/test_m2_check.py
+      - run: node --test tools/test_web_protocol.mjs tools/test_web_audio.mjs
+      - name: Check wire changes against the protocol specification
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]]; then
+            python3 -B crates/lmp-conformance/check_wire_change.py "$BASE_SHA"
+          fi
+
+  sdk:
+    name: Swift and Kotlin SDK
+    runs-on: ubuntu-latest
+    container: swift:6.3.2-noble
+    steps:
+      - run: apt-get update -qq && apt-get install -y --no-install-recommends build-essential curl git python3 unzip
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.PINNED_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Kotlin and JNA for SDK tests
+        shell: bash
+        run: |
+          curl --fail --location --silent --show-error --retry 2 \
+            -o "$RUNNER_TEMP/kotlin.zip" https://github.com/JetBrains/kotlin/releases/download/v2.4.21/kotlin-compiler-2.4.21.zip
+          printf '%s  %s\n' 7cc140e76daf416a0424a5557f99afd7ca89ebd463ea1101261e3e01c33e75cd "$RUNNER_TEMP/kotlin.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
+          curl --fail --location --silent --show-error --retry 2 \
+            -o "$RUNNER_TEMP/jna.jar" https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar
+          printf '%s  %s\n' 260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557 "$RUNNER_TEMP/jna.jar" | sha256sum --check
+      - name: Build host SDKs and the iOS Swift package
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          python3 -B sdk/build.py --ios
+          swift package --package-path target/listenmesh-sdk/swift/ios --scratch-path "$RUNNER_TEMP/listenmesh-ios-swiftpm" describe
+      - run: python3 -B sdk/smoke.py swift
+      - run: python3 -B sdk/smoke.py kotlin --jna "$RUNNER_TEMP/jna.jar"
+
+  sdk_ios:
+    name: iOS SDK application
+    # The XCFramework contains an ARM64 simulator slice.
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.PINNED_TOOLCHAIN }}
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 -B sdk/build.py --ios
+      - run: python3 -B sdk/smoke.py ios
 
   doc:
     name: rustdoc
@@ -73,6 +154,7 @@ jobs:
         with:
           toolchain: ${{ env.PINNED_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo doc --workspace --no-deps --locked
 
   msrv:
@@ -84,6 +166,7 @@ jobs:
         with:
           toolchain: ${{ env.MSRV }}
       - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libdbus-1-dev libclang-dev
       # `+toolchain` overrides rust-toolchain.toml.
-      - run: cargo +${{ env.MSRV }} check --workspace --all-targets --locked
-      - run: cargo +${{ env.MSRV }} test --workspace --locked
+      - run: cargo +${{ env.MSRV }} check --workspace --all-targets --all-features --locked
+      - run: cargo +${{ env.MSRV }} test --workspace --all-features --locked

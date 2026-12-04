@@ -26,19 +26,69 @@ cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
-CI runs exactly these, plus an MSRV check, on Linux, macOS and Windows.
+CI runs the workspace checks and includes an MSRV job, a wire conformance job
+and Linux interoperability scenarios.
+
+GitLab's `lmp-core-package` job uses `cargo package --locked` to build an archive
+that records the source commit. It tests the crate outside the workspace on the
+pinned Rust version and the MSRV. A fresh Cargo consumer runs the packaged
+README example against the exact archive through a temporary registry. The
+artifact includes the archive, SHA-256 checksum, source commit, and test logs.
+Use the GitLab artifact from the same commit as the GitHub release tag.
+
+The `linux-build` and `windows-build` jobs also produce x86-64 CLI release
+candidates. The Linux tarball contains `lmp` and `lmp-conformance`. The Windows
+ZIP contains `lmp.exe`. Each includes both licenses and a `manifest.json` with
+the build target, full source commit and file checksums. Verify the archive's
+companion `.sha256` and match the manifest commit to the GitHub release tag
+before uploading the archive and checksum together. The Linux job also runs
+the QUIC interoperability scenarios with the programs extracted from its
+release archive.
+
+GitLab's `windows-build` job cross-compiles the x64 MSVC workspace on Rocky
+and packages the test executables with a commit-bound SHA-256 manifest.
+Set `LISTENMESH_WINDOWS_NATIVE=1` on a pipeline with a `listenmesh-windows`
+PowerShell runner available to run that bundle on native Windows and archive
+the suite results. The job verifies the release ZIP and runs CLI integration
+tests against its `lmp.exe`. The results identify the ZIP, binary hash and
+completed crash recovery and shard migration scenarios.
+
+With the native job enabled, GitLab collects the two CLI archives and the
+`lmp-core` crate in the `release-candidate` job after the pipeline checks pass.
+It verifies the full source revision inside each archive and matches the
+Windows test receipt to the exact ZIP and executable.
+
+### Prepare GitHub release assets
+
+Download the artifact ZIP from the successful `release-candidate` job. From
+the ListenMesh checkout, fetch the release tag from GitHub and stage the ZIP
+with Python 3.11 or later.
+
+```sh
+tag=v0.1.0
+git fetch origin tag "$tag"
+python3 -B tools/stage_github_release.py gitlab-release-candidate.zip \
+  target/listenmesh-github-release "$tag"
+```
+
+The command checks the tag's commit and crate version, all archive checksums,
+the embedded source revisions and the native Windows test receipt. It creates
+the output directory once all checks pass. Attach its files to the GitHub
+release for the same tag.
 
 ### Golden vectors
 
-`crates/lmp-core/tests/golden/` holds byte-exact wire fixtures. If you change
-the wire format intentionally, regenerate them with:
+The [conformance vectors](crates/lmp-conformance/vectors/) hold the canonical
+envelopes and their language-neutral descriptions. Regenerate the fixtures for
+an intentional wire or decoder validation change.
 
 ```sh
-LMP_BLESS=1 cargo test -p lmp-core --test golden
+LMP_BLESS=1 cargo test --locked -p lmp-conformance --test wire
+python3 -B crates/lmp-conformance/validate.py
 ```
 
-and update `docs/protocol.md` in the **same** pull request. A wire change
-without a spec change (or vice versa) will be rejected.
+Update `docs/protocol.md` in the same pull request. The wire gate checks the
+layout, reference validation digest and existing QUIC and envelope vectors.
 
 ## Code rules
 

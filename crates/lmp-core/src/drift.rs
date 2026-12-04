@@ -1,87 +1,136 @@
-//! Drift control ladder (`docs/protocol.md` §7.1, `docs/media-clock.md` §4).
-//!
-//! **Status: skeleton.** Implementation is tracked in
-//! [#3](https://github.com/Infinifar/listenmesh/issues/3).
+//! Correct playback drift against a position derived from the room timeline.
 
-/// Thresholds of the drift ladder. Audio is tighter than video.
+use crate::message::PlaybackState;
+use crate::time::PosMs;
+
+const MAX_RATE_DELTA_MICROS: u16 = 5_000;
+const SEEK_STRIKES: u8 = 3;
+
+/// Position error thresholds that separate proportional slew, full slew, and seek.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriftThresholds {
-    /// Below this absolute error (ms), correct by slewing the rate.
-    pub slew_ms: u32,
-    /// At or above this absolute error (ms), hard seek immediately.
-    pub seek_ms: u32,
-    /// Consecutive out-of-band measurements required before seeking in the
-    /// band between `slew_ms` and `seek_ms`.
-    pub strikes: u8,
-    /// Maximum rate deviation, in millionths (5 000 = 0.5 %).
-    pub max_rate_delta_micros: u32,
+    slew_ms: u32,
+    seek_ms: u32,
 }
 
 impl DriftThresholds {
-    /// Defaults for audio: 12 ms / 220 ms, 3 strikes, ±0.5 %.
+    /// Audio defaults: full slew from 12 ms and immediate seek from 220 ms.
     pub const AUDIO: Self = Self {
         slew_ms: 12,
         seek_ms: 220,
-        strikes: 3,
-        max_rate_delta_micros: 5_000,
     };
-    /// Defaults for video: 40 ms / 300 ms, 3 strikes, ±0.5 %.
+
+    /// Video defaults: full slew from 40 ms and immediate seek from 300 ms.
     pub const VIDEO: Self = Self {
         slew_ms: 40,
         seek_ms: 300,
-        strikes: 3,
-        max_rate_delta_micros: 5_000,
     };
+
+    /// Sets the inclusive lower bounds for the full-slew and immediate-seek bands.
+    ///
+    /// Returns `None` unless `0 < slew_ms < seek_ms`.
+    #[must_use]
+    pub const fn new(slew_ms: u32, seek_ms: u32) -> Option<Self> {
+        if slew_ms == 0 || seek_ms <= slew_ms {
+            None
+        } else {
+            Some(Self { slew_ms, seek_ms })
+        }
+    }
 }
 
-/// What the media pipeline should do after a drift measurement.
+/// A local corrective action for the media backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
 pub enum Correction {
-    /// Within tolerance; play at nominal rate.
+    /// No adjustment to the nominal playback rate or position.
     None,
-    /// Adjust the playback rate by this many millionths (bounded by
-    /// [`DriftThresholds::max_rate_delta_micros`]).
+    /// Adjust the nominal playback rate to reduce drift.
     Slew {
-        /// Signed rate delta in millionths.
+        /// Signed adjustment in millionths of normal speed, within ±5,000.
         rate_delta_micros: i32,
     },
-    /// Jump to the expected position.
-    Seek,
+    /// Seek toward the expected position.
+    Seek {
+        /// Expected position at measurement time, before seek latency.
+        expected_pos: PosMs,
+    },
 }
 
-/// Drift controller state machine.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
+enum State {
+    Tracking { strikes: u8 },
+    Settling,
+}
+
+/// Applies the drift correction ladder to successive playback measurements.
+///
+/// Use one controller for the current playback context. The caller supplies
+/// simultaneous rendered and expected positions and manages media operations.
+#[derive(Debug)]
 pub struct DriftController {
     thresholds: DriftThresholds,
-    strikes: u8,
+    state: State,
 }
 
 impl DriftController {
-    /// Creates a controller with the given thresholds.
+    /// Starts tracking with no prior strikes.
     #[must_use]
     pub const fn new(thresholds: DriftThresholds) -> Self {
         Self {
             thresholds,
-            strikes: 0,
+            state: State::Tracking { strikes: 0 },
         }
     }
 
-    /// The thresholds in use.
-    #[must_use]
-    pub const fn thresholds(&self) -> &DriftThresholds {
-        &self.thresholds
+    /// Computes the correction for one measurement.
+    ///
+    /// Paused or suspended playback clears strikes without applying a correction.
+    /// After a seek is requested, corrections are suspended until
+    /// [`finish_seek`](Self::finish_seek) is called.
+    pub fn update(
+        &mut self,
+        playback: PlaybackState,
+        rendered_pos: PosMs,
+        expected_pos: PosMs,
+    ) -> Correction {
+        let State::Tracking { strikes } = &mut self.state else {
+            return Correction::None;
+        };
+        if playback != PlaybackState::Playing {
+            *strikes = 0;
+            return Correction::None;
+        }
+
+        let error_ms = rendered_pos.0.abs_diff(expected_pos.0);
+        let slew_ms = u64::from(self.thresholds.slew_ms);
+        if error_ms < slew_ms {
+            *strikes = 0;
+        } else {
+            *strikes += 1;
+        }
+        if error_ms >= u64::from(self.thresholds.seek_ms) || *strikes == SEEK_STRIKES {
+            self.state = State::Settling;
+            return Correction::Seek { expected_pos };
+        }
+        let delta = error_ms.min(slew_ms) * u64::from(MAX_RATE_DELTA_MICROS) / slew_ms;
+        if delta == 0 {
+            return Correction::None;
+        }
+        let delta = i32::from(u16::try_from(delta).unwrap_or(MAX_RATE_DELTA_MICROS));
+        Correction::Slew {
+            rate_delta_micros: if rendered_pos > expected_pos {
+                -delta
+            } else {
+                delta
+            },
+        }
     }
 
-    /// Consecutive strikes recorded so far.
-    #[must_use]
-    pub const fn strikes(&self) -> u8 {
-        self.strikes
-    }
-
-    /// Feeds one measurement (`local − expected`, ms) and returns the correction.
-    pub fn update(&mut self, _error_ms: i64) -> Correction {
-        // TODO(M1, #3): slew band, strike counting, seek band; never seek while
-        // the room is Suspending.
-        todo!("drift controller (M1, #3)")
+    /// Resumes tracking after a requested seek has settled or been cancelled.
+    pub fn finish_seek(&mut self) {
+        if matches!(self.state, State::Settling) {
+            self.state = State::Tracking { strikes: 0 };
+        }
     }
 }

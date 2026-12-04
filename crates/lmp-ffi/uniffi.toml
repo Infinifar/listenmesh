@@ -1,0 +1,11 @@
+[bindings.swift]
+module_name = "ListenMesh"
+ffi_module_name = "ListenMeshFFI"
+ffi_module_filename = "ListenMeshFFI"
+generate_immutable_records = true
+
+[bindings.kotlin]
+package_name = "io.github.infinifar.listenmesh"
+cdylib_name = "lmp_ffi"
+disable_java_cleaner = true
+generate_immutable_records = true

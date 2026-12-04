@@ -11,6 +11,54 @@ use super::*;
 use crate::message::ProbeReply;
 use crate::time::HostTime;
 
+#[test]
+fn keeps_applied_clock_skew_within_the_sanity_limit() -> Result<(), SampleError> {
+    for sign in [-1_i64, 1] {
+        let mut estimator = ClockEstimator::new(EstimatorConfig::default());
+        for second in 0..=12_u32 {
+            estimator.add_sample(ClockSample {
+                local_mid: u64::from(second) * 1_000_000_000,
+                offset_ns: sign * i64::from(second) * 2_000_000,
+                rtt_ns: 1_000_000,
+            })?;
+        }
+        assert!(estimator.skew_limited());
+        let Some(result) = estimator.estimate() else {
+            panic!("synthetic clock was not estimated");
+        };
+        assert_abs_diff_eq!(result.skew_ppm.abs(), 500.0, epsilon = 1e-9);
+        assert!(result.skew_ppm * (sign as f64) > 0.0);
+        estimator.clear();
+        assert!(!estimator.skew_limited());
+    }
+    Ok(())
+}
+
+#[test]
+fn head_of_line_samples_have_less_influence_than_datagrams() -> Result<(), SampleError> {
+    use crate::message::ProbeTransport;
+
+    let mut clock = ClockEstimator::new(EstimatorConfig {
+        keep_denominator: 1,
+        ..EstimatorConfig::default()
+    });
+    let clean = ClockSample {
+        local_mid: 1_000_000,
+        offset_ns: 1_000_000,
+        rtt_ns: 2_000_000,
+    };
+    clock.add_sample(clean)?;
+    let biased = ClockSample {
+        offset_ns: 21_000_000,
+        ..clean
+    };
+    let estimate = clock.add_sample_from(biased, ProbeTransport::Stream)?;
+    assert!((1_000_000.0..5_000_000.0).contains(&estimate.offset_ns));
+    assert_eq!(estimate.samples_used, 2);
+    assert!(!estimate.skew_estimated);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Simulation harness
 // ---------------------------------------------------------------------------
@@ -310,17 +358,47 @@ fn window_is_bounded_and_clear_resets() {
     };
     let mut est = ClockEstimator::new(cfg);
     for i in 0..100u64 {
+        // Earlier samples would outrank the final window if they survived eviction.
+        let (offset_ns, rtt_ns) = if i < 84 {
+            (0, 1)
+        } else {
+            (1_250_000, 1_000_000)
+        };
         est.add_sample(ClockSample {
             local_mid: i,
-            offset_ns: 0,
-            rtt_ns: 1,
+            offset_ns,
+            rtt_ns,
         })
         .unwrap();
     }
     assert_eq!(est.len(), 16);
+    let estimate = est.estimate().unwrap();
+    assert_eq!(estimate.min_rtt_ns, 1_000_000);
+    assert_abs_diff_eq!(estimate.offset_ns, 1_250_000.0);
     est.clear();
     assert!(est.is_empty());
     assert!(est.estimate().is_none());
+}
+
+#[test]
+fn equal_rank_keeps_earliest_window_entries_at_cutoff() {
+    let config = EstimatorConfig {
+        capacity: 64,
+        ..EstimatorConfig::default()
+    };
+    let mut estimator = ClockEstimator::new(config);
+    for index in 0..64u64 {
+        estimator
+            .add_sample(ClockSample {
+                local_mid: 42,
+                offset_ns: i64::try_from(index * 22_000).unwrap(),
+                rtt_ns: index * 17 % 5 + 1,
+            })
+            .unwrap();
+    }
+    let estimate = estimator.estimate().unwrap();
+    assert_eq!(estimate.samples_used, 22);
+    assert_abs_diff_eq!(estimate.offset_ns, 597_000.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -507,11 +585,21 @@ fn mapping_saturates_instead_of_panicking() {
     };
     assert_eq!(e.local_to_room(0), HostTime(0));
     let e = Estimate {
-        offset_ns: 1e30,
+        offset_ns: f64::MAX,
         ..e
     };
     assert_eq!(e.local_to_room(u64::MAX), HostTime(u64::MAX));
     assert_eq!(e.room_to_local(HostTime(0)), 0);
+
+    // A degenerate slope makes the inverse offset infinite.
+    let e = Estimate {
+        reference_local: 1,
+        offset_ns: 0.0,
+        skew_ppm: -1e6,
+        skew_estimated: true,
+        ..e
+    };
+    assert_eq!(e.room_to_local(HostTime(2)), u64::MAX);
 }
 
 #[test]

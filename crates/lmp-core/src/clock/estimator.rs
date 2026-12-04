@@ -3,8 +3,12 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::message::ProbeReply;
+use crate::message::{ProbeReply, ProbeTransport};
 use crate::time::HostTime;
+
+const MAX_CLOCK_SLOPE: f64 = 500.0e-6;
+const STREAM_RTT_PENALTY_NS: u64 = 4_000_000;
+const DEFAULT_WINDOW_CAPACITY: usize = 256;
 
 /// One NTP-style four-timestamp exchange, reduced to the quantities the
 /// estimator needs.
@@ -104,7 +108,7 @@ pub struct EstimatorConfig {
 impl Default for EstimatorConfig {
     fn default() -> Self {
         Self {
-            capacity: 256,
+            capacity: DEFAULT_WINDOW_CAPACITY,
             keep_denominator: 3,
             min_kept: 3,
             min_skew_samples: 4,
@@ -151,7 +155,7 @@ impl Estimate {
     /// Maps a local monotonic time to the room clock (saturating).
     #[must_use]
     pub fn local_to_room(&self, local: u64) -> HostTime {
-        let room = f64_to_i128(self.offset_at(local)) + i128::from(local);
+        let room = i128::from(local).saturating_add(f64_to_i128(self.offset_at(local)));
         HostTime(saturate_u64(room))
     }
 
@@ -162,7 +166,7 @@ impl Estimate {
         // room − ref = u·(1 + s) + offset_ns, where u = local − ref.
         let s = self.skew_ppm * 1e-6;
         let u = (diff_f64(room.0, self.reference_local) - self.offset_ns) / (1.0 + s);
-        saturate_u64(i128::from(self.reference_local) + f64_to_i128(u))
+        saturate_u64(i128::from(self.reference_local).saturating_add(f64_to_i128(u)))
     }
 }
 
@@ -174,13 +178,56 @@ impl Estimate {
 /// continuous within one connection, so the window MUST be
 /// [cleared](Self::clear) on every new connection (`docs/protocol.md` §4.1).
 ///
-/// Allocation happens only in [`ClockEstimator::new`].
-#[derive(Clone, Debug)]
+/// Construction and cloning reserve the buffers up front. Adding samples and
+/// clearing the window reuse the existing storage.
+#[derive(Debug)]
 pub struct ClockEstimator {
     config: EstimatorConfig,
     window: VecDeque<ClockSample>,
-    scratch: Vec<ClockSample>,
+    // Keeping the transport tags separate avoids padding every sample.
+    transports: VecDeque<ProbeTransport>,
+    scratch: Vec<usize>,
     estimate: Option<Estimate>,
+    skew_limited: bool,
+}
+
+impl Clone for ClockEstimator {
+    fn clone(&self) -> Self {
+        let mut cloned = Self::new(self.config);
+        cloned.window.extend(self.window.iter().copied());
+        cloned.transports.extend(self.transports.iter().copied());
+        cloned.estimate = self.estimate;
+        cloned.skew_limited = self.skew_limited;
+        cloned
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Observation {
+    sample: ClockSample,
+    transport: ProbeTransport,
+}
+
+impl Observation {
+    fn rank(self) -> (u64, u64) {
+        let penalty = match self.transport {
+            ProbeTransport::Datagram => 0,
+            ProbeTransport::Stream => STREAM_RTT_PENALTY_NS,
+        };
+        (
+            self.sample.rtt_ns.saturating_add(penalty),
+            self.sample.local_mid,
+        )
+    }
+
+    fn weight(self) -> f64 {
+        match self.transport {
+            ProbeTransport::Datagram => 1.0,
+            ProbeTransport::Stream => {
+                0.25 / (1.0 + self.sample.rtt_ns as f64 / STREAM_RTT_PENALTY_NS as f64)
+            }
+        }
+    }
 }
 
 impl ClockEstimator {
@@ -191,11 +238,19 @@ impl ClockEstimator {
         config.capacity = config.capacity.max(1);
         config.keep_denominator = config.keep_denominator.max(1);
         config.min_skew_samples = config.min_skew_samples.max(2);
+        // Default-sized windows can rank on the stack during the fit.
+        let heap_capacity = if config.capacity > DEFAULT_WINDOW_CAPACITY {
+            config.capacity
+        } else {
+            0
+        };
         Self {
             config,
             window: VecDeque::with_capacity(config.capacity),
-            scratch: Vec::with_capacity(config.capacity),
+            transports: VecDeque::with_capacity(config.capacity),
+            scratch: Vec::with_capacity(heap_capacity),
             estimate: None,
+            skew_limited: false,
         }
     }
 
@@ -213,8 +268,20 @@ impl ClockEstimator {
     /// above [`EstimatorConfig::max_rtt_ns`]. Rejected samples leave the
     /// estimator unchanged.
     pub fn add_reply(&mut self, reply: &ProbeReply, t3: u64) -> Result<Estimate, SampleError> {
+        self.add_reply_from(reply, t3, ProbeTransport::Datagram)
+    }
+
+    /// Adds a reply with its negotiated probe quality.
+    /// # Errors
+    /// Rejects invalid timestamps and delays above the configured limit.
+    pub fn add_reply_from(
+        &mut self,
+        reply: &ProbeReply,
+        t3: u64,
+        transport: ProbeTransport,
+    ) -> Result<Estimate, SampleError> {
         let sample = ClockSample::from_timestamps(reply.t0, reply.t1, reply.t2, t3)?;
-        self.add_sample(sample)
+        self.add_sample_from(sample, transport)
     }
 
     /// Adds a sample, evicting the oldest one if the window is full, and
@@ -224,6 +291,18 @@ impl ClockEstimator {
     ///
     /// Rejects round trips above [`EstimatorConfig::max_rtt_ns`].
     pub fn add_sample(&mut self, sample: ClockSample) -> Result<Estimate, SampleError> {
+        self.add_sample_from(sample, ProbeTransport::Datagram)
+    }
+
+    /// Adds a sample from the indicated channel. Stream samples carry less
+    /// weight in the regression and sort behind similarly timed datagrams.
+    /// # Errors
+    /// Rejects round trips above the configured limit without changing the fit.
+    pub fn add_sample_from(
+        &mut self,
+        sample: ClockSample,
+        transport: ProbeTransport,
+    ) -> Result<Estimate, SampleError> {
         if sample.rtt_ns > self.config.max_rtt_ns {
             return Err(SampleError::RttTooLarge {
                 rtt_ns: sample.rtt_ns,
@@ -232,10 +311,13 @@ impl ClockEstimator {
         }
         if self.window.len() == self.config.capacity {
             self.window.pop_front();
+            self.transports.pop_front();
         }
         self.window.push_back(sample);
-        let estimate = self.recompute();
+        self.transports.push_back(transport);
+        let (estimate, skew_limited) = self.recompute();
         self.estimate = Some(estimate);
+        self.skew_limited = skew_limited;
         Ok(estimate)
     }
 
@@ -243,6 +325,12 @@ impl ClockEstimator {
     #[must_use]
     pub fn estimate(&self) -> Option<Estimate> {
         self.estimate
+    }
+
+    /// Whether the latest fit reached the frequency limit of ±500 ppm.
+    #[must_use]
+    pub const fn skew_limited(&self) -> bool {
+        self.skew_limited
     }
 
     /// Number of samples in the window.
@@ -260,7 +348,9 @@ impl ClockEstimator {
     /// Drops all samples and the estimate (required on every new connection).
     pub fn clear(&mut self) {
         self.window.clear();
+        self.transports.clear();
         self.estimate = None;
+        self.skew_limited = false;
     }
 
     /// Number of samples kept by the min-RTT filter for a window of `n`.
@@ -270,26 +360,49 @@ impl ClockEstimator {
             .min(n)
     }
 
-    fn recompute(&mut self) -> Estimate {
-        self.scratch.clear();
-        self.scratch.extend(self.window.iter().copied());
-        // Deterministic order: by RTT, ties broken by time.
-        self.scratch
-            .sort_unstable_by_key(|s| (s.rtt_ns, s.local_mid));
-        let k = self.kept(self.scratch.len());
-        let kept = &self.scratch[..k];
-        fit(kept, &self.config)
+    fn recompute(&mut self) -> (Estimate, bool) {
+        let len = self.window.len();
+        let count = self.kept(len);
+        let mut local = [0; DEFAULT_WINDOW_CAPACITY];
+        let indices = if let Some(indices) = local.get_mut(..len) {
+            indices
+        } else {
+            self.scratch.resize(len, 0);
+            self.scratch.as_mut_slice()
+        };
+        for (index, slot) in indices.iter_mut().enumerate() {
+            *slot = index;
+        }
+        // Rank comparisons revisit each index. Use contiguous slices for those lookups.
+        let samples = self.window.make_contiguous();
+        let transports = self.transports.make_contiguous();
+        let observation = |index: usize| Observation {
+            sample: samples[index],
+            transport: transports[index],
+        };
+        let rank = |&index: &usize| (observation(index).rank(), index);
+        if count < len {
+            indices.select_nth_unstable_by_key(count, rank);
+        }
+        // Keep the same accumulation order and resolve ties by arrival order.
+        let kept = &mut indices[..count];
+        kept.sort_unstable_by_key(rank);
+        fit(kept.iter().map(|&index| observation(index)), &self.config)
     }
 }
 
 /// Least-squares fit of `offset = a + b·(t − t_ref)` over `kept` (non-empty).
-fn fit(kept: &[ClockSample], config: &EstimatorConfig) -> Estimate {
+fn fit(
+    kept: impl ExactSizeIterator<Item = Observation> + Clone,
+    config: &EstimatorConfig,
+) -> (Estimate, bool) {
     let n = kept.len();
     let mut min_t = u64::MAX;
     let mut max_t = 0u64;
     let mut sum_t: u128 = 0;
     let mut min_rtt = u64::MAX;
-    for s in kept {
+    for observation in kept.clone() {
+        let s = observation.sample;
         min_t = min_t.min(s.local_mid);
         max_t = max_t.max(s.local_mid);
         sum_t += u128::from(s.local_mid);
@@ -298,46 +411,53 @@ fn fit(kept: &[ClockSample], config: &EstimatorConfig) -> Estimate {
     // Centering on the (integer) mean keeps the regression well conditioned
     // even though raw timestamps are ~1e13 ns.
     let reference_local = u64::try_from(sum_t / n.max(1) as u128).unwrap_or(u64::MAX);
-    let nf = n as f64;
-
+    let mut total_weight = 0.0;
     let (mut mean_x, mut mean_y) = (0.0f64, 0.0f64);
-    for s in kept {
-        mean_x += diff_f64(s.local_mid, reference_local);
-        mean_y += s.offset_ns as f64;
+    for observation in kept.clone() {
+        let s = observation.sample;
+        let weight = observation.weight();
+        total_weight += weight;
+        mean_x += weight * diff_f64(s.local_mid, reference_local);
+        mean_y += weight * s.offset_ns as f64;
     }
-    mean_x /= nf;
-    mean_y /= nf;
+    mean_x /= total_weight;
+    mean_y /= total_weight;
 
     let (mut sxx, mut sxy) = (0.0f64, 0.0f64);
-    for s in kept {
+    for observation in kept.clone() {
+        let s = observation.sample;
+        let weight = observation.weight();
         let dx = diff_f64(s.local_mid, reference_local) - mean_x;
         let dy = s.offset_ns as f64 - mean_y;
-        sxx += dx * dx;
-        sxy += dx * dy;
+        sxx += weight * dx * dx;
+        sxy += weight * dx * dy;
     }
 
     let span = max_t.saturating_sub(min_t);
     let skew_estimated =
         n >= config.min_skew_samples && span >= config.min_skew_span_ns && sxx > 0.0;
-    let slope = if skew_estimated { sxy / sxx } else { 0.0 };
+    let observed_slope = if skew_estimated { sxy / sxx } else { 0.0 };
+    let slope = observed_slope.clamp(-MAX_CLOCK_SLOPE, MAX_CLOCK_SLOPE);
     let offset_ns = mean_y - slope * mean_x;
 
     let mut sse = 0.0f64;
-    for s in kept {
+    for observation in kept {
+        let s = observation.sample;
         let pred = offset_ns + slope * diff_f64(s.local_mid, reference_local);
         let r = s.offset_ns as f64 - pred;
-        sse += r * r;
+        sse += observation.weight() * r * r;
     }
 
-    Estimate {
+    let estimate = Estimate {
         reference_local,
         offset_ns,
         skew_ppm: slope * 1e6,
         skew_estimated,
         samples_used: n,
         min_rtt_ns: min_rtt,
-        residual_rms_ns: (sse / nf).sqrt(),
-    }
+        residual_rms_ns: (sse / total_weight).sqrt(),
+    };
+    (estimate, observed_slope.abs() > MAX_CLOCK_SLOPE)
 }
 
 /// `a − b` as `f64` without intermediate overflow.
@@ -354,4 +474,101 @@ fn f64_to_i128(x: f64) -> i128 {
 
 fn saturate_u64(x: i128) -> u64 {
     u64::try_from(x.max(0)).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_window_keeps_no_ranking_allocation() -> Result<(), SampleError> {
+        let mut estimator = ClockEstimator::new(EstimatorConfig::default());
+        for index in 0..300 {
+            estimator.add_sample(ClockSample {
+                local_mid: index * 1_000_000_000,
+                offset_ns: 200,
+                rtt_ns: 3,
+            })?;
+        }
+        assert_eq!(estimator.scratch.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn partially_filled_clone_keeps_reserved_buffers() -> Result<(), SampleError> {
+        let capacity = DEFAULT_WINDOW_CAPACITY + 1;
+        let mut original = ClockEstimator::new(EstimatorConfig {
+            capacity,
+            ..EstimatorConfig::default()
+        });
+        original.add_sample_from(
+            ClockSample {
+                local_mid: 200,
+                offset_ns: 17,
+                rtt_ns: 23,
+            },
+            ProbeTransport::Stream,
+        )?;
+        let copied = original.clone();
+        assert_eq!(copied.estimate(), original.estimate());
+        assert_eq!(copied.window.capacity(), original.window.capacity());
+        assert_eq!(copied.transports.capacity(), original.transports.capacity());
+        assert_eq!(copied.scratch.capacity(), original.scratch.capacity());
+        Ok(())
+    }
+
+    #[test]
+    fn ranking_matches_full_stable_sort_for_small_and_large_windows() -> Result<(), SampleError> {
+        for (capacity, keep_denominator) in [(1, 3), (16, 1), (256, 3), (257, 3), (512, 7)] {
+            let config = EstimatorConfig {
+                capacity,
+                keep_denominator,
+                ..EstimatorConfig::default()
+            };
+            let mut estimator = ClockEstimator::new(config);
+            let reserved = estimator.scratch.capacity();
+            let mut reference = VecDeque::with_capacity(capacity);
+            for index in 0..u64::try_from(capacity).unwrap() + 64 {
+                if index == 32 {
+                    estimator.clear();
+                    reference.clear();
+                }
+                let transport = if index % 5 == 1 {
+                    ProbeTransport::Stream
+                } else {
+                    ProbeTransport::Datagram
+                };
+                let sample = ClockSample {
+                    local_mid: index / 3 * 500_000_000,
+                    offset_ns: i64::try_from(index * 718).unwrap(),
+                    rtt_ns: (index / 3 % 7) * 1_000_000
+                        + if transport == ProbeTransport::Datagram {
+                            STREAM_RTT_PENALTY_NS
+                        } else {
+                            0
+                        },
+                };
+                let estimate = estimator.add_sample_from(sample, transport)?;
+                if reference.len() == capacity {
+                    reference.pop_front();
+                }
+                reference.push_back(Observation { sample, transport });
+                let mut ranked: Vec<_> = reference.iter().copied().collect();
+                ranked.sort_by_key(|observation| observation.rank());
+                let kept = estimator.kept(ranked.len());
+                let expected = fit(ranked[..kept].iter().copied(), &config);
+                assert_eq!(
+                    (estimate, estimator.skew_limited()),
+                    expected,
+                    "capacity {capacity}, sample {index}"
+                );
+            }
+            assert_eq!(
+                estimator.scratch.capacity(),
+                reserved,
+                "capacity {capacity}"
+            );
+        }
+        Ok(())
+    }
 }
