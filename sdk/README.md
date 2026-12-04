@@ -7,7 +7,16 @@ Applications supply the network connection, media decoder and audio output.
 
 ## Generate bindings
 
-From the workspace root with Rust and Python 3 available
+Build the Swift and Kotlin SDK from a ListenMesh source checkout. For the
+v0.1.0 release, use the matching source tag.
+
+```sh
+git clone --branch v0.1.0 https://github.com/Infinifar/listenmesh.git
+cd listenmesh
+```
+
+Run the generator from the workspace root with Python 3 and the Rust toolchain
+pinned in [`rust-toolchain.toml`](../rust-toolchain.toml).
 
 ```sh
 python3 -B sdk/build.py
@@ -55,8 +64,10 @@ python3 -B sdk/build.py --ios
 In Xcode, add `target/listenmesh-sdk/swift/ios` as a local package and add the
 `ListenMesh` product to the app target. The package compiles the generated Swift
 bindings and links the target slice of `ListenMeshFFI.xcframework` and `libiconv`.
-The Swift example above uses the same `ListenMesh` module.
-[Apple's binary Swift package guide](https://developer.apple.com/documentation/xcode/distributing-binary-frameworks-as-swift-packages)
+The Swift example above uses the same `ListenMesh` module. For simulator builds,
+select an ARM64 simulator destination on an Apple Silicon Mac. If Xcode also
+compiles the app for x86_64, set `EXCLUDED_ARCHS[sdk=iphonesimulator*]` to
+`x86_64` for the app target. [Apple's binary Swift package guide](https://developer.apple.com/documentation/xcode/distributing-binary-frameworks-as-swift-packages)
 
 ### Kotlin
 
@@ -79,15 +90,18 @@ LocalClock().use { clock ->
 ```
 
 For Android, install the NDK and `cargo-ndk`, then build the API 23 native
-libraries for `arm64-v8a` and `x86_64`.
+libraries for `arm64-v8a` and `x86_64`. CI uses NDK `28.2.13676358` and checks
+16 KB alignment in the APK.
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
 python3 -B sdk/build.py --android
 ```
 
-Include the generated `kotlin/jniLibs/` tree in your app's native libraries.
-Use the JNA AAR and limit the packaged ABIs to those built by the SDK.
+Copy the generated `kotlin/io/` tree into the app's Kotlin source set and the
+contents of `kotlin/jniLibs/` into `app/src/main/jniLibs/`. Use the JNA AAR,
+set `minSdk` to 23 or higher, and limit the packaged ABIs to those built by the
+SDK.
 Apps supporting API 23 also need [core library desugaring](https://developer.android.com/studio/write/java8-support#library-desugaring)
 because JNA uses Java 8 APIs introduced on Android in API 24. Add these
 settings to the app module's `build.gradle.kts`.
@@ -95,6 +109,7 @@ settings to the app module's `build.gradle.kts`.
 ```kotlin
 android {
     defaultConfig {
+        minSdk = 23
         ndk {
             abiFilters += setOf("arm64-v8a", "x86_64")
         }
@@ -159,7 +174,10 @@ python3 -B sdk/android/smoke.py
 ```
 
 On an Apple Silicon Mac with Xcode and an iPhone simulator runtime, build the
-iOS package and run its application test.
+iOS package and run its application test. When running from the `v0.1.0`
+source tag, apply the simulator architecture setting above to the
+`ListenMeshSmoke` target in the [smoke project template](ios/smoke/ListenMeshSmoke.xcodeproj/project.pbxproj)
+before running the script.
 
 ```sh
 python3 -B sdk/build.py --ios
@@ -169,8 +187,8 @@ python3 -B sdk/smoke.py ios
 The application consumes the local Swift package and runs the same Swift
 checks. The test links an unsigned device build, then builds and launches
 the app on a temporary simulator. It verifies the result written by the app
-and removes that simulator after the run. The iOS SDK CI job uses this entry
-point.
+and removes that simulator after the run. The hosted Apple Silicon job passed
+this check on iOS 18.5 at `fc7b9c5`. [Hosted iOS test](https://github.com/Infinifar/listenmesh/actions/runs/47307716013/job/144954869237)
 
 To run the same test on a physical iPhone, prepare a project in a new directory.
 

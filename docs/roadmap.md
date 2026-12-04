@@ -253,12 +253,11 @@ for `fc7b9c5` built the app for a device and an iOS 18.5 simulator. The app
 passed all 36 accepted wire vectors, 9 rejection cases, and the clock and
 playback checks on the simulator. Physical-device verification is pending.
 
-[`lmp-core` 0.1.0](../crates/lmp-core/README.md) builds as a standalone Cargo
-package. The unpacked archive passes 49 tests outside the workspace on
-Rust 1.88 and 1.100.1. A fresh consumer builds against it with an empty
-Cargo cache. `cargo publish --dry-run --locked -p lmp-core` packaged and
-verified the standalone archive with Rust 1.100.1. Publication to crates.io
-is pending.
+[`lmp-core` 0.1.0](https://crates.io/crates/lmp-core/0.1.0) is available from
+crates.io. The published archive matches the SHA-256 of the verified GitLab
+candidate. The unpacked archive passes 49 tests outside the workspace on
+Rust 1.88 and 1.100.1, and a fresh consumer builds against it with an empty
+Cargo cache. See the [Rust integration guide](../crates/lmp-core/README.md).
 
 The [capacity runner](../crates/lmp-conformance/README.md#measure-capacity-on-one-node)
 drives real QUIC client sessions and checks every member's applied timeline.
