@@ -8,11 +8,12 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
-from zipfile import ZipFile
+from zipfile import ZIP_STORED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +21,60 @@ APP = Path(__file__).with_name("app")
 VECTORS = ROOT / "crates/lmp-conformance/vectors/v0.hex"
 PACKAGE = "io.github.infinifar.listenmesh.verification"
 ABIS = ("x86_64", "arm64-v8a")
+BUILD_TOOLS = "36.0.0"
+PAGE_SIZE = 16 * 1024
+ELF64_PROGRAM_HEADER = struct.Struct("<II6Q")
+PT_LOAD = 1
+PT_GNU_RELRO = 0x6474E552
+PF_W = 2
+
+
+def verify_elf_alignment(name, data):
+    if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01":
+        raise ValueError(f"{name} must be a little-endian ELF64 library")
+    # The ELF64 header gives the program header table's offset, entry size, and count.
+    table = struct.unpack_from("<Q", data, 32)[0]
+    size, count = struct.unpack_from("<HH", data, 54)
+    end = table + size * count
+    if table < 64 or end > len(data) or size != ELF64_PROGRAM_HEADER.size:
+        raise ValueError(f"{name} has an invalid ELF program header table")
+    segments = list(ELF64_PROGRAM_HEADER.iter_unpack(memoryview(data)[table:end]))
+    loads = [segment for segment in segments if segment[0] == PT_LOAD]
+    if not loads:
+        raise ValueError(f"{name} has no ELF LOAD segments")
+    for _, _, offset, address, _, _, _, alignment in loads:
+        if alignment < PAGE_SIZE or alignment & (alignment - 1) or (address - offset) % PAGE_SIZE:
+            raise ValueError(f"{name} has a LOAD segment without 16 KB alignment")
+    for kind, _, _, address, _, _, memory_size, _ in segments:
+        if kind != PT_GNU_RELRO:
+            continue
+        relro_end = address + memory_size
+        if relro_end % PAGE_SIZE and any(
+            flags & PF_W and start < relro_end < start + length
+            for _, flags, _, start, _, _, length, _ in loads
+        ):
+            raise ValueError(f"{name} has writable data on the trailing GNU_RELRO page")
+
+
+def verify_apk(apk, output, env):
+    expected = {f"lib/{abi}/{library}" for abi in ABIS for library in ("liblmp_ffi.so", "libjnidispatch.so")}
+    logfile = output / "apk-alignment.log"
+    with ZipFile(apk) as contents, logfile.open("w", encoding="utf-8") as log:
+        entries = [entry for entry in contents.infolist()
+                   if entry.filename.startswith("lib/") and entry.filename.endswith(".so")]
+        if len(entries) != len(expected) or {entry.filename for entry in entries} != expected:
+            raise ValueError(f"Unexpected native libraries in {apk.name}: {sorted(e.filename for e in entries)}")
+        for entry in entries:
+            if entry.compress_type != ZIP_STORED:
+                raise ValueError(f"{entry.filename} must be stored uncompressed in {apk.name}")
+            verify_elf_alignment(entry.filename, contents.read(entry))
+            print(f"{entry.filename}: ELF alignment verified", file=log)
+        log.flush()
+        zipalign = Path(env["ANDROID_HOME"]) / "build-tools" / BUILD_TOOLS / "zipalign"
+        result = subprocess.run([zipalign, "-c", "-P", "16", "-v", "4", apk], env=env, timeout=30,
+                                stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise ValueError(f"{apk.name} failed 16 KB ZIP alignment. See {logfile}")
 
 
 def build_app(sdk, work, output, env):
@@ -42,11 +97,7 @@ def build_app(sdk, work, output, env):
         env=env, check=True, timeout=480,
     )
     apk = project / "build/outputs/apk/debug/listenmesh-android-smoke-debug.apk"
-    with ZipFile(apk) as contents:
-        built = {name for name in contents.namelist() if name.startswith("lib/") and name.endswith(".so")}
-    expected = {f"lib/{abi}/{library}" for abi in ABIS for library in ("liblmp_ffi.so", "libjnidispatch.so")}
-    if built != expected:
-        raise ValueError(f"Unexpected native libraries in {apk.name}: {sorted(built)}")
+    verify_apk(apk, output, env)
     return Path(shutil.copy2(apk, output / apk.name))
 
 

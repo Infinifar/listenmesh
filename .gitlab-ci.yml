@@ -160,6 +160,7 @@ android-sdk:
     - export GRADLE_USER_HOME="$LISTENMESH_ANDROID_TOOLS/gradle-home"
     - export GRADLE_OPTS="${LISTENMESH_ANDROID_GRADLE_OPTS:-}"
     - cargo ndk --version
+    - python3.11 -B sdk/android/test_smoke.py
     - python3.11 -B sdk/build.py --android --out-dir target/listenmesh-sdk-android
     - python3.11 -B sdk/android/smoke.py --sdk-dir target/listenmesh-sdk-android
   artifacts:

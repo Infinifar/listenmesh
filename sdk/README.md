@@ -146,6 +146,8 @@ The `android-sdk` GitLab job packages the Kotlin consumer with both Android
 libraries and runs it on temporary KVM emulators. It tests x86_64 on Android
 API 23 and 35, and arm64-v8a through translation on API 35. The job uploads
 the Kotlin SDK, the smoke APK, and the emulator and instrumentation logs.
+Before installation, the smoke test verifies 16 KB ELF and APK alignment for
+both the ListenMesh and JNA libraries. See `apk-alignment.log` in the job artifact.
 
 To run the same check on x86-64 Linux, use Java 17, Gradle 9.6.1, and an
 `ANDROID_HOME` with command-line tools 16.0, SDK Platform 36, Build Tools 36.0.0,
