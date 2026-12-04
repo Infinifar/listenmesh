@@ -87,13 +87,17 @@ def verify_windows_results(path, revision, archive, archive_hash, executable_has
     results = json.loads(path.read_text(encoding="utf-8-sig"))
     release = results["release_cli"]
     suites = results["suites"]
+    passed = sum(suite["passed"] for suite in suites)
+    reported = results["passed"]
     if (results["revision"] != revision
-            or results["passed"] != sum(suite["passed"] for suite in suites)
-            or any(suite["exit_code"] or suite["failed"] for suite in suites)):
+            or type(reported) not in (int, float)
+            or reported != passed
+            or any(suite["exit_code"] or suite["failed"] or type(suite["passed"]) is not int
+                   or suite["passed"] < 0 for suite in suites)):
         raise ValueError("Windows native results do not match the release archive and recovery checks")
     receipt = {
         "windows_version": results["windows_version"],
-        "passed": results["passed"],
+        "passed": passed,
         "archive": release["archive"],
         "archive_sha256": release["archive_sha256"],
         "executable_sha256": release["executable_sha256"],

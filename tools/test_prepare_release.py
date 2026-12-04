@@ -167,6 +167,21 @@ class PrepareReleaseTest(unittest.TestCase):
         self.write_receipt()
         self.assert_rejected("Windows native results do not match")
 
+    def test_uses_integer_suite_counts_for_a_powershell_total(self):
+        self.summary["passed"] = 2.0
+        self.write_receipt()
+        self.assemble_candidate()
+        manifest = json.loads((self.output / "release-manifest.json").read_text())
+        count = manifest["windows_native"]["passed"]
+        self.assertIs(type(count), int)
+        self.assertEqual(count, 2)
+
+    def test_rejects_a_fractional_count_even_when_the_windows_totals_agree(self):
+        self.summary["passed"] = 2.5
+        self.summary["suites"][0]["passed"] = 2.5
+        self.write_receipt()
+        self.assert_rejected("Windows native results do not match")
+
     def test_rejects_a_damaged_archive(self):
         archive = self.windows / self.windows_archive
         archive.write_bytes(archive.read_bytes() + b"changed")

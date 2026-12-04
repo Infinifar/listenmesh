@@ -121,6 +121,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Fixed
 
+- Release assembly accepts integral totals from PowerShell's Windows test
+  receipt and records the verified integer count in the release manifest.
 - The local capacity coordinator stops remaining test processes when the node
   or a generator fails during measurement and reports the failing exit code.
 - Rooms without accepted drift reports leave no empty series in `/metrics`.
