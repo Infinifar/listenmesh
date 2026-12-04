@@ -165,6 +165,8 @@ async def run_workers(args, plan, address, certificate, token, node, worker_cpus
     output = args.output
     run_id = secrets.randbits(64)
     reports = []
+    admitting = []
+    parallel_workers = plan["parallel_workers"]
     worker_buffer = (
         ["--udp-recv-buffer", str(args.worker_udp_recv_buffer)]
         if args.worker_udp_recv_buffer is not None else []
@@ -186,12 +188,12 @@ async def run_workers(args, plan, address, certificate, token, node, worker_cpus
         workers.append((process, log))
         reports.append(samples)
         log.with_suffix(".pid").write_text(str(process.pid), encoding="ascii")
-        if args.stagger:
-            await wait_for_worker(log, [node, *workers], rooms, members, run_id)
-
-    if not args.stagger:
-        for allocation, (_, log) in zip(plan["workers"], workers, strict=True):
-            await wait_for_worker(log, [node, *workers], allocation["rooms"], allocation["members"], run_id)
+        admitting.append((log, rooms, members))
+        if len(admitting) == parallel_workers or index == len(plan["workers"]):
+            children = [node, *workers]
+            for ready_log, ready_rooms, ready_members in admitting:
+                await wait_for_worker(ready_log, children, ready_rooms, ready_members, run_id)
+            admitting.clear()
 
     require_live([node, *workers])
     now = time.time_ns()
@@ -317,7 +319,10 @@ def main():
     parser.add_argument("--worker-cpu-counts", type=cpu_counts, metavar="N,N,...",
                         help="assign consecutive eligible CPUs to each worker in plan order")
     parser.add_argument("--timeout", type=positive, default=600, help="run deadline in seconds")
-    parser.add_argument("--stagger", action="store_true", help="wait for each worker before starting the next")
+    admission = parser.add_mutually_exclusive_group()
+    admission.add_argument("--stagger", action="store_true", help="wait for each worker before starting the next")
+    admission.add_argument("--parallel-workers", type=positive,
+                           help="admit up to this many workers at a time before starting the next group")
     parser.add_argument("--dry-run", action="store_true", help="print the plan without starting processes")
     args = parser.parse_args()
     if args.room_group and (args.members is not None or args.workers is not None):
@@ -335,6 +340,8 @@ def main():
     if args.max_connections is not None and plan["connections"] > args.max_connections:
         parser.error(f"{plan['connections']} connections exceeds the connection limit of {args.max_connections}")
     worker_count = len(plan["workers"])
+    parallel_workers = 1 if args.stagger else args.parallel_workers or worker_count
+    plan["parallel_workers"] = min(parallel_workers, worker_count)
     counts = args.worker_cpu_counts
     if counts is not None:
         if args.node_cpus is None:

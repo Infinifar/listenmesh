@@ -112,10 +112,14 @@ processes and reports the failing process's exit code and log. A generator that
 finishes with a local P99 over the limit still contributes its complete CSV to
 the pooled calculation.
 
-Use `--stagger` to fill generators one at a time. With `taskset`, use `--node-cpus`
-to assign the first eligible CPUs to the node. The coordinator divides the
-rest across generators in round-robin order by default. Set
-`--worker-cpu-counts 4,4,4,4` to give four generators successive groups of
+Use `--stagger` to fill generators one at a time, or `--parallel-workers N` to
+admit them in groups of up to N. Each group reports full membership before
+the next starts. All admitted clients stay connected until the common start.
+The plan records `parallel_workers`, which defaults to the total worker count.
+
+With `taskset`, use `--node-cpus` to assign the first eligible CPUs to the node.
+By default the coordinator assigns the remaining CPUs in round-robin order.
+Set `--worker-cpu-counts 4,4,4,4` to give four generators successive groups of
 four eligible CPUs in plan order. The live plan records the assigned CPU IDs
 when explicit counts are used. Use `--udp-recv-sockets` and `--udp-recv-buffer`
 for the node's socket settings. Use `--worker-udp-recv-buffer BYTES` to request a

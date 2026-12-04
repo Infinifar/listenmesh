@@ -46,8 +46,8 @@ class CapacityLocalTest(unittest.TestCase):
             print(f'listening={sys.argv[2]} udp_recv_sockets=1', flush=True)
             """) + after_listening)
 
-    def worker(self, after_start):
-        return self.executable("worker", dedent("""\
+    def worker(self, after_start, before_ready=""):
+        setup = dedent("""\
             import csv
             from pathlib import Path
             import signal
@@ -60,11 +60,14 @@ class CapacityLocalTest(unittest.TestCase):
             samples = Path(options['--samples'])
             first_room = int(options['--first-room'])
             run_id = options['--wait-for-start']
+            """)
+        ready = dedent("""\
             print(f'ready rooms={rooms} members_per_room={members} '
                   f'connected={rooms * members} run_id={run_id}', flush=True)
             start = int(sys.stdin.readline()) * 1_000_000_000
             samples.with_suffix('.started').touch()
-            """) + after_start)
+            """)
+        return self.executable("worker", setup + before_ready + ready + after_start)
 
     def assert_children_reaped(self, names):
         for name in names:
@@ -97,6 +100,14 @@ class CapacityLocalTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(json.loads(run.stdout)["cpu_counts"], {"node": 2, "workers": [4, 1]})
         self.assertFalse(self.output.exists())
+
+    def test_dry_run_records_how_many_workers_admit_together(self):
+        for options, expected in (((), 4), (("--stagger",), 1), (("--parallel-workers", "2"), 2)):
+            with self.subTest(options=options):
+                run = self.run_capacity("--dry-run", "--rooms", "4", "--workers", "4", *options)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout).get("parallel_workers"), expected)
+                self.assertFalse(self.output.exists())
 
     def test_rejects_invalid_worker_cpu_counts(self):
         for options, message in (
@@ -158,6 +169,28 @@ class CapacityLocalTest(unittest.TestCase):
         self.assertFalse((self.output / "release.json").exists())
         self.assertFalse((self.output / "report.txt").exists())
         self.assert_children_reaped(("node", "worker-1"))
+
+    def test_admission_waits_for_each_group_before_starting_the_next(self):
+        before_ready = dedent("""\
+            group_start = first_room // 2 * 2
+            if not all((samples.parent / f'ready-{i}').is_file() for i in range(group_start)):
+                sys.exit(24)
+            (samples.parent / f'launched-{first_room}').touch()
+            if first_room < 4:
+                partner = first_room ^ 1
+                while not (samples.parent / f'launched-{partner}').is_file():
+                    time.sleep(0.01)
+                time.sleep(0.15)
+            (samples.parent / f'ready-{first_room}').touch()
+            """)
+        worker = self.worker("if first_room == 4:\n    sys.exit(29)\nsignal.pause()\n", before_ready)
+        run = self.run_capacity("--node", self.node(), "--worker", worker, "--rooms", "5", "--members", "2",
+                                "--workers", "5", "--parallel-workers", "2", "--timeout", "5")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("generator exited with code 29", run.stderr)
+        release = json.loads((self.output / "release.json").read_text(encoding="ascii"))
+        self.assertEqual(release["connected"], 10)
+        self.assert_children_reaped(("node", *(f"worker-{i}" for i in range(1, 6))))
 
     def test_failed_worker_reaps_other_processes_after_releasing_the_run(self):
         worker = self.worker(dedent("""\

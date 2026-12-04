@@ -74,6 +74,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Changed
 
+- The loopback capacity coordinator can admit generators in groups with a
+  configured maximum number filling at once.
 - Native QUIC now negotiates `lmp/0.1`. Padded probe requests cap reply size.
   Upgrade the client and server together.
 - Queued room checkpoints share immediate redb transactions under load.

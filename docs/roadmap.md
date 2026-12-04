@@ -557,6 +557,16 @@ member receipts completed. Pooled P99 was 8.357 ms and the maximum was
 68.632 ms. Socket sampling recorded 22,914 node UDP drops and zero
 generator drops during measurement. The combined cgroup peaked at 9.917 GiB.
 
+Two Rocky runs used the Linux binaries from `4e855c6`, the same CPU sets,
+and 500 rooms of 200 members. The time from the first sampled generator
+socket to the common start was 84.4 s with serial admission and 52.8 s with
+two generators filling at a time. Both collected all 3,000,000 receipts with
+zero admission retries. P99 was 9.100 ms in the profiled serial run and
+5.672 ms in the grouped run. Over 29 seconds of the serial measurement,
+the node averaged 4.58 CPU cores and the four generators averaged 4.20
+combined. The sampled node's user-space hotspots included Quinn packet
+handling, memory copies and Tokio scheduling.
+
 A dry run planned the 5,000-room full-size load across 40 generators with
 25,000 connections each. The coordinator rejected a live launch of that
 plan with the 100,000-connection limit. The full-size run with 200 members
