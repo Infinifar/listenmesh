@@ -131,7 +131,8 @@ def ios(sdk, work):
         with (app / "Info.plist").open("rb") as info:
             bundle_id = plistlib.load(info)["CFBundleIdentifier"]
         simctl("bootstatus", simulator, "-b", timeout=180)
-        simctl("install", simulator, app, timeout=60)
+        print("Installing the smoke app on the booted simulator", flush=True)
+        simctl("install", simulator, app, timeout=180)
         simctl("launch", simulator, bundle_id, timeout=60)
         result = simctl("get_app_container", simulator, bundle_id, "data",
                         stdout=subprocess.PIPE, text=True, timeout=30)
