@@ -59,8 +59,8 @@ const USAGE: &str = "Usage:
            [--pause-after <seconds>] [--resume-after <seconds>] [--seconds <seconds>]
   lmp join-cluster <routing-file> <room> <tls-name> <certificate-dir> [join options]
 
-The first client becomes host. --track adds a local content reference and starts
-its room timeline. --audio plays a matching local PCM WAV, FLAC or MP3 file.
+The first client becomes host. --track starts a local track in an empty queue.
+--audio plays a matching local PCM WAV, FLAC or MP3 file.
 --wav is an alias for --audio.
 --output-device selects a specific CPAL output device.
 --output-offset-ms adds a measured residual delay to the device prediction.
@@ -150,31 +150,38 @@ fn server_options(
     let mut has_checkpoint_option = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--metrics-addr" => options.metrics_addr = Some(value(&mut args, &arg)?.parse()?),
-            "--join-token-file" => options.join_token_file = Some(value(&mut args, &arg)?.into()),
+            "--metrics-addr" => {
+                options.metrics_addr = Some(option_value(&mut args, &arg)?.parse()?)
+            }
+            "--join-token-file" => {
+                options.join_token_file = Some(option_value(&mut args, &arg)?.into())
+            }
             "--state-dir" if mode == ServerMode::Node => {
                 return Err("serve-node uses its catalog directory for state".into());
             }
-            "--state-dir" => options.state_dir = Some(value(&mut args, &arg)?.into()),
+            "--state-dir" => options.state_dir = Some(option_value(&mut args, &arg)?.into()),
             "--max-rooms" | "--udp-recv-buffer" | "--udp-recv-sockets"
                 if mode != ServerMode::Node =>
             {
                 return Err(format!("{arg} requires serve-node").into());
             }
-            "--max-rooms" => options.max_rooms = Some(value(&mut args, &arg)?.parse()?),
-            "--udp-recv-buffer" => options.udp_recv_buffer = Some(value(&mut args, &arg)?.parse()?),
+            "--max-rooms" => options.max_rooms = Some(option_value(&mut args, &arg)?.parse()?),
+            "--udp-recv-buffer" => {
+                options.udp_recv_buffer = Some(option_value(&mut args, &arg)?.parse()?)
+            }
             "--udp-recv-sockets" => {
-                options.udp_recv_sockets = Some(value(&mut args, &arg)?.parse()?)
+                options.udp_recv_sockets = Some(option_value(&mut args, &arg)?.parse()?)
             }
             "--ws-only" if mode == ServerMode::WebRoom => options.ws_only = true,
             "--ws-only" => return Err("--ws-only requires serve-web".into()),
             "--checkpoint-revs" => {
                 has_checkpoint_option = true;
-                options.policy.max_revisions = value(&mut args, &arg)?.parse()?;
+                options.policy.max_revisions = option_value(&mut args, &arg)?.parse()?;
             }
             "--checkpoint-ms" => {
                 has_checkpoint_option = true;
-                options.policy.max_delay = Duration::from_millis(value(&mut args, &arg)?.parse()?);
+                options.policy.max_delay =
+                    Duration::from_millis(option_value(&mut args, &arg)?.parse()?);
             }
             _ => return Err(format!("unexpected server argument {arg}").into()),
         }
@@ -205,6 +212,20 @@ fn value(args: &mut impl Iterator<Item = String>, name: &str) -> AppResult<Strin
     args.next().ok_or_else(|| format!("missing {name}").into())
 }
 
+fn option_value(args: &mut impl Iterator<Item = String>, name: &str) -> AppResult<String> {
+    let input = value(args, name)?;
+    // Only exact option names are reserved. Negative offsets and paths such as
+    // --demo.wav are valid values. Use ./--audio for a file named --audio.
+    match input.as_str() {
+        "--metrics-addr" | "--join-token-file" | "--state-dir" | "--max-rooms"
+        | "--udp-recv-buffer" | "--udp-recv-sockets" | "--ws-only" | "--checkpoint-revs"
+        | "--checkpoint-ms" | "--audio" | "--wav" | "--reclaim-host" | "--output-device"
+        | "--output-offset-ms" | "--output-buffer-ms" | "--track" | "--seek-after"
+        | "--pause-after" | "--resume-after" | "--seconds" => Err(format!("missing {name}").into()),
+        _ => Ok(input),
+    }
+}
+
 fn connection_args(args: &mut impl Iterator<Item = String>) -> AppResult<ConnectionArgs> {
     Ok(ConnectionArgs {
         addr: value(args, "socket address")?.parse()?,
@@ -215,7 +236,7 @@ fn connection_args(args: &mut impl Iterator<Item = String>) -> AppResult<Connect
 }
 
 fn seconds(args: &mut impl Iterator<Item = String>, flag: &str) -> AppResult<Duration> {
-    let count: u32 = value(args, flag)?.parse()?;
+    let count: u32 = option_value(args, flag)?.parse()?;
     if count == 0 {
         return Err(format!("{flag} must be positive").into());
     }
@@ -226,22 +247,24 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
     let mut options = JoinOptions::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--audio" | "--wav" => options.audio = Some(value(&mut args, &arg)?.into()),
-            "--join-token-file" => options.join_token_file = Some(value(&mut args, &arg)?.into()),
+            "--audio" | "--wav" => options.audio = Some(option_value(&mut args, &arg)?.into()),
+            "--join-token-file" => {
+                options.join_token_file = Some(option_value(&mut args, &arg)?.into())
+            }
             "--reclaim-host" => options.reclaim_host = true,
             "--output-device" => {
-                options.output_device = Some(value(&mut args, &arg)?.parse()?);
+                options.output_device = Some(option_value(&mut args, &arg)?.parse()?);
             }
             "--output-offset-ms" => {
-                options.output_offset_ms = Some(value(&mut args, &arg)?.parse()?);
+                options.output_offset_ms = Some(option_value(&mut args, &arg)?.parse()?);
             }
             "--output-buffer-ms" => {
-                options.output_buffer_ms = Some(value(&mut args, &arg)?.parse()?);
+                options.output_buffer_ms = Some(option_value(&mut args, &arg)?.parse()?);
             }
-            "--track" => options.track = Some(value(&mut args, "--track")?),
+            "--track" => options.track = Some(option_value(&mut args, &arg)?),
             "--seek-after" => {
                 let after = seconds(&mut args, &arg)?;
-                let target = value(&mut args, "seek position in milliseconds")?.parse()?;
+                let target = option_value(&mut args, "seek position in milliseconds")?.parse()?;
                 options.seek = Some((after, PosMs(target)));
             }
             "--pause-after" => options.pause_after = Some(seconds(&mut args, &arg)?),
@@ -559,8 +582,16 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
     .await?;
     let snapshot = client.snapshot().ok_or("missing Welcome")?;
     let is_host = snapshot.host == Some(id);
-    if options.track.is_some() && !is_host {
-        return Err("--track requires joining an empty room as host".into());
+    if options.track.is_some() && (!is_host || !snapshot.queue.is_empty()) {
+        // Deliver the explicit departure before shutting down the runtime.
+        drop(client);
+        active.endpoint.wait_idle().await;
+        return Err(if is_host {
+            "--track requires an empty queue"
+        } else {
+            "--track requires joining an empty room as host"
+        }
+        .into());
     }
     let mut audio = pcm
         .map(|pcm| {
@@ -782,7 +813,14 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
 }
 
 async fn run() -> AppResult {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| "arguments must be valid UTF-8")
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter();
     match args.next().as_deref() {
         None | Some("--help" | "-h") => {
             write!(io::stdout().lock(), "{USAGE}")?;
@@ -846,7 +884,27 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppResult, ServerMode, join_options, server_options};
+    use super::{AppResult, ServerMode, connection_args, join_options, server_options};
+
+    #[test]
+    fn option_values_keep_signed_offsets_and_flag_like_paths() -> AppResult {
+        let mut positional = ["127.0.0.1:0", "--track", "localhost", "--audio"]
+            .map(str::to_owned)
+            .into_iter();
+        let connection = connection_args(&mut positional)?;
+        assert_eq!(connection.room.0, "--track");
+        let options = join_options(
+            ["--audio", "--demo.wav", "--output-offset-ms", "-12"]
+                .map(str::to_owned)
+                .into_iter(),
+        )?;
+        assert_eq!(
+            options.audio.as_deref(),
+            Some(std::path::Path::new("--demo.wav"))
+        );
+        assert_eq!(options.output_offset_ms, Some(-12));
+        Ok(())
+    }
 
     #[test]
     fn checkpoint_options_allow_state_dir_in_either_order() -> AppResult {

@@ -907,6 +907,54 @@ async fn a_killed_server_recovers_within_its_revision_window() -> TestResult {
     Ok(())
 }
 
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn track_rejects_a_retained_queue_and_releases_the_host_slot() -> TestResult {
+    let room = RoomId("retained".into());
+    let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+    let server = server_endpoint(
+        loopback(),
+        tls.cert.der().clone(),
+        PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+    )?;
+    let target = server.local_addr()?;
+    let task = tokio::spawn(serve(server.clone(), room.clone(), RoomConfig::default()));
+    let work = tempfile::tempdir()?;
+    let certificate = work.path().join("cert.der");
+    tokio::fs::write(&certificate, tls.cert.der()).await?;
+    for (track, expected_code) in [("first", 0), ("second", 1)] {
+        let output = timeout(
+            BUDGET,
+            support::lmp()
+                .arg("join")
+                .arg(target.to_string())
+                .args([room.0.as_str(), NAME])
+                .arg(&certificate)
+                .args(["--track", track, "--seconds", "1"])
+                .output(),
+        )
+        .await??;
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "{track}: {output:?}"
+        );
+        if track == "second" {
+            assert!(String::from_utf8(output.stderr)?.contains("--track requires an empty queue"));
+        }
+    }
+    let endpoint = client_endpoint(loopback(), tls.cert.der().clone())?;
+    let id = ClientId([3; 16]);
+    let next = QuicSession::connect(&endpoint, target, NAME, room, id).await?;
+    let snapshot = next.snapshot().ok_or("missing Welcome")?;
+    assert_eq!(snapshot.host, Some(id));
+    assert_eq!(snapshot.queue.len(), 1);
+    assert_eq!(snapshot.queue[0].content.id, "first");
+    server.close(0u32.into(), b"test ended");
+    timeout(BUDGET, task).await???;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_host_leave_transfers_authority_and_the_former_host_can_reclaim() -> TestResult {
     let room = RoomId("reclaim".into());
