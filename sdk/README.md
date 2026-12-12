@@ -8,10 +8,10 @@ Applications supply the network connection, media decoder and audio output.
 ## Generate bindings
 
 Build the Swift and Kotlin SDK from a ListenMesh source checkout. For the
-v0.1.0 release, use the matching source tag.
+v0.1.1 release, use the matching source tag.
 
 ```sh
-git clone --branch v0.1.0 https://github.com/Infinifar/listenmesh.git
+git clone --branch v0.1.1 https://github.com/Infinifar/listenmesh.git
 cd listenmesh
 ```
 
@@ -181,10 +181,7 @@ python3 -B sdk/android/smoke.py
 ```
 
 On an Apple Silicon Mac with Xcode and an iPhone simulator runtime, build the
-iOS package and run its application test. When running from the `v0.1.0`
-source tag, apply the simulator architecture setting above to the
-`ListenMeshSmoke` target in the [smoke project template](ios/smoke/ListenMeshSmoke.xcodeproj/project.pbxproj)
-before running the script.
+iOS package and run its application test.
 
 ```sh
 python3 -B sdk/build.py --ios

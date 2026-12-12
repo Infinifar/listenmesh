@@ -9,18 +9,44 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-13
+
 ### Added
 
-- Progressive OpenSubsonic playback in the browser, with byte-range seeks,
-  prefetching of the next entry and host-driven advancement on natural end.
-- A [Kotlin Android player example](sdk/android/README.md) with streaming
-  MediaDataSource, scheduled playback and next-track preparation.
+- The [browser demo](web/README.md) and [Android player example](sdk/android/README.md)
+  stream from OpenSubsonic servers, including Navidrome. Each device uses its
+  own account and prepares the next track. See the [two-user walkthrough](docs/opensubsonic.md).
+- The browser supports byte-range seeking, playback speed controls, manual
+  skips and automatic advancement by the host when a track ends.
 
-- The browser demo can load a shared OpenSubsonic song ID from Navidrome
-  or another compatible server. Each device uses its own API key. See the
-  [integration examples](docs/opensubsonic.md).
-- Browser controls for skipping and changing playback speed. Native audio
-  follows the room rate through resampling.
+### Changed
+
+- The room schedules skips and speed changes. Native playback follows the room
+  rate through resampling. Pause and restart preserve the selected speed.
+- **Back up persistent room state before upgrading.** Older binaries cannot
+  read records saved with a non-default speed or a pending skip.
+- The release tools now generate short CLI archive names directly and check
+  the tag version against the packaged crate. The wire format stays at v0.
+
+### Fixed
+
+- A delayed skip can no longer advance a different track after a queue change
+  or group seek. Clients wait for a new timeline when the queue head changes.
+- A suspended browser audio context no longer reports readiness. A failed
+  preload can be retried when the next track becomes current.
+- Seeking to the end or changing speed near the end of a song no longer
+  stalls queue advancement. The native player filters out frequencies that
+  would otherwise fold back into the audible range at high speeds.
+- The browser listener retries ephemeral TCP/UDP port collisions.
+- The CLI checks missing values and invalid UTF-8, reports server option errors
+  in argument order and checks the queue before starting a suggested track.
+  Single-room servers share validation, startup and shutdown handling.
+- The iOS smoke app targets ARM64 on Apple Silicon simulators and allows
+  enough time for the initial installation.
+
+## [0.1.0] - 2026-12-04
+
+### Added
 
 - Cargo workspace with `lmp-core`, `lmp-server`, `lmp-client`, `lmp-conformance`
   and `lmp-cli`; pinned toolchain, shared lints, rustfmt and clippy configuration.
@@ -85,8 +111,6 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Changed
 
-- `serve` and `serve-web` share validation for node-only flags and use the same
-  startup and shutdown code for persistent rooms.
 - The loopback capacity coordinator can admit generators in groups with a
   configured maximum number filling at once.
 - Native QUIC now negotiates `lmp/0.1`. Padded probe requests cap reply size.
@@ -134,22 +158,6 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Fixed
 
-- The room ignores stale skip requests after a queue-head change or group
-  seek, including a delayed duplicate of a manual skip.
-
-- The server now handles scheduled skips and rate changes. Pause and restart
-  preserve the nominal speed. Back up room state before upgrading because old
-  binaries cannot read records with a non-default speed or pending skip.
-- Clients wait for a new timeline after the queue head changes. A suspended
-  browser audio context no longer reports readiness.
-- The browser listener retries ephemeral TCP/UDP port collisions.
-- The CLI catches missing option values and invalid UTF-8 arguments and
-  refuses to start `--track` over an existing queue.
-
-- `serve`, `serve-web` and `serve-node` report the first invalid option in command-line
-  order. Required combinations such as checkpoint options with `--state-dir` are
-  checked after all options have been read.
-- Build the iOS smoke app for ARM64 on Apple Silicon simulators.
 - Release assembly accepts integral totals from PowerShell's Windows test
   receipt and records the verified integer count in the release manifest.
 - The local capacity coordinator stops remaining test processes when the node

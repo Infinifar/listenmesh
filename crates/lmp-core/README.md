@@ -1,7 +1,7 @@
 # lmp-core
 
 `lmp-core` implements wire version 0 of the
-[ListenMesh Protocol draft](https://github.com/Infinifar/listenmesh/blob/v0.1.0/docs/protocol.md).
+[ListenMesh Protocol draft](https://github.com/Infinifar/listenmesh/blob/v0.1.1/docs/protocol.md).
 It provides typed messages, a canonical envelope codec, room-clock estimation,
 timeline projection and drift correction. Applications supply transport and
 media output.
@@ -9,10 +9,10 @@ media output.
 ## Add the dependency
 
 Use Rust 1.88 or later. Add the published
-[`lmp-core` 0.1.0](https://crates.io/crates/lmp-core/0.1.0) crate to your project.
+[`lmp-core` 0.1.1](https://crates.io/crates/lmp-core/0.1.1) crate to your project.
 
 ```sh
-cargo add lmp-core@0.1.0
+cargo add lmp-core@0.1.1
 ```
 
 ## Encode and decode an envelope
