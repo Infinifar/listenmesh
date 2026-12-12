@@ -43,10 +43,10 @@ use wt::http::{HeaderMap, HeaderValue, StatusCode, header};
 use super::link::{Link, SocketClose, SocketLink};
 use super::{
     CONTROL_WRITE_TIMEOUT, Event, HANDSHAKE_TIMEOUT, Outbound, PeerHello, QuicServerError,
-    RestartFrames, RoomIngress, admit_peer, durability, serve_room,
+    RestartFrames, RoomIngress, admit_peer, serve_persistent_room,
 };
 use crate::limits::{Budget, CONTROL_TRAFFIC, PROBE_TRAFFIC};
-use crate::room::{Admission, Room, RoomConfig, RoomError};
+use crate::room::{Admission, Room, RoomConfig};
 use crate::storage::{RoomStore, WriteBehindConfig};
 
 const CLOCK_DATAGRAM: &str = "x.lmp.clock.datagram";
@@ -191,26 +191,16 @@ pub async fn serve(
     policy: WriteBehindConfig,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), QuicServerError> {
-    let worker = durability::start(durability::Store::Single(store)).await?;
-    let result = async {
-        let (room, clock, durable) = worker
-            .writer
-            .open_room(listener.config.room.clone(), config, policy, None)
-            .await?
-            .ok_or(RoomError::AdmissionDenied)?;
-        serve_room(
-            RoomIngress::Browser(Box::new(listener)),
-            room,
-            clock,
-            config,
-            Some(durable),
-            shutdown,
-        )
-        .await
-    }
-    .await;
-    let stored = worker.stop().await;
-    result.and(stored)
+    let room_id = listener.config.room.clone();
+    serve_persistent_room(
+        RoomIngress::Browser(Box::new(listener)),
+        room_id,
+        config,
+        store,
+        policy,
+        shutdown,
+    )
+    .await
 }
 
 enum Candidate {

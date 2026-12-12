@@ -74,6 +74,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Changed
 
+- `serve` and `serve-web` share validation for node-only flags and use the same
+  startup and shutdown code for persistent rooms.
 - The loopback capacity coordinator can admit generators in groups with a
   configured maximum number filling at once.
 - Native QUIC now negotiates `lmp/0.1`. Padded probe requests cap reply size.
