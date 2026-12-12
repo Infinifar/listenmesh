@@ -84,8 +84,12 @@ output clock, use a renderer that exposes device timestamps and output delay
 as described in [Media clock](../../docs/media-clock.md).
 `bufferedUntil` stays unknown until the full stream and its duration are
 available. The next decoder can be promoted only when the room advances to
-its queue entry. Natural completion comes from the decoder, even when the
-projected position reaches the nominal duration first.
+its queue entry. If preloading fails, the player retries once when that entry
+becomes the head. Natural completion comes from the decoder, even when the
+projected position reaches the nominal duration first. Delayed completion
+events during a pause or seek and those from replaced decoders are ignored.
+When a stopped player joins or resumes at or beyond a known end time, it
+reports completion once without replaying the track.
 
 ## Run the checks
 
@@ -98,10 +102,10 @@ python3 -B sdk/android/smoke.py
 ```
 
 [PlayerSmoke.kt](app/src/main/kotlin/PlayerSmoke.kt) starts a loopback HTTP
-fixture with two synthetic WAV tracks. It checks the form fields, verifies
+fixture with synthetic WAV tracks. It checks the form fields, verifies
 that playback advances while the server holds back 512 KiB, and tests
 scheduled start, group seek, readiness, 1.25× playback of the prepared second
-track, natural completion and rejection of
-an unrelated library. The second response omits Content-Length. The checks
+track, natural and stale completion events, recovery from a failed preload
+and rejection of an unrelated library. The second stream omits Content-Length. The checks
 observe player position and state. They do not measure speaker-to-speaker
 latency.

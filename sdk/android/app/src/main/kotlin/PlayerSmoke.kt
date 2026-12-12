@@ -47,13 +47,13 @@ internal fun runPlayerSmoke(app: Instrumentation) {
                 }
                 fun ready(rev: ULong) = report?.revision == rev &&
                     (report?.body as? ClientMessage.SetReady)?.v1?.ready == true
-                fun await(label: String, condition: () -> Boolean) {
+                fun await(label: String, expectError: Boolean = false, condition: () -> Boolean) {
                     val deadline = SystemClock.elapsedRealtime() + 8_000
                     while (SystemClock.elapsedRealtime() < deadline) {
                         var done = false
                         app.runOnMainSync { done = condition() }
                         if (done) return
-                        check(error == null) { "$label failed: $error" }
+                        check(expectError || error == null) { "$label failed: $error" }
                         SystemClock.sleep(20)
                     }
                     error("Timeout waiting for $label")
@@ -61,6 +61,12 @@ internal fun runPlayerSmoke(app: Instrumentation) {
                 try {
                     update(2uL, PlaybackState.PAUSED)
                     await("both decoders") { ready(2uL) && player.nextPrepared }
+                    lateinit var delayedCompletion: () -> Unit
+                    app.runOnMainSync {
+                        delayedCompletion = checkNotNull(player.completionCallback)
+                        delayedCompletion() // Paused.
+                    }
+                    check(ended.isEmpty())
                     val start = local.nowNs() + 500_000_000uL
                     update(3uL, PlaybackState.PLAYING, at = start)
                     SystemClock.sleep(100)
@@ -70,18 +76,47 @@ internal fun runPlayerSmoke(app: Instrumentation) {
                     }
                     server.finishStream.countDown()
                     update(4uL, PlaybackState.SUSPENDING, 2_000uL)
+                    app.runOnMainSync { delayedCompletion() }
                     await("group seek") { ready(4uL) && !player.isPlaying && player.positionMs in 1_950..2_050 }
+                    check(ended.isEmpty())
                     update(5uL, PlaybackState.PLAYING, ms = 500uL, entries = listOf(second), speed = 1_250_000u)
+                    app.runOnMainSync { delayedCompletion() } // Previous queue entry.
                     await("next track") {
                         ready(5uL) && player.isPlaying && player.positionMs in 550..1_500 &&
                             player.playbackSpeed in 1.24f..1.26f
                     }
                     await("decoder completion") { ended == listOf(2uL) }
                     check(server.streams.get() == 2)
+
+                    val third = QueueEntry(3uL, account.reference("three"), null)
+                    update(6uL, PlaybackState.PAUSED, entries = listOf(second, third))
+                    await("transient preload error", expectError = true) { error == "Cannot preload the next track" }
+                    app.runOnMainSync { error = null }
+                    update(7uL, PlaybackState.PAUSED, entries = listOf(second, third))
+                    await("unchanged head") { ready(7uL) }
+                    check(server.requests.get() == 5)
+                    update(8uL, PlaybackState.PLAYING, entries = listOf(third))
+                    await("retry on promotion") { ready(8uL) && player.isPlaying && (player.positionMs ?: 0) > 100 }
+                    check(server.streams.get() == 3)
+
+                    update(9uL, PlaybackState.SUSPENDING, 2_000uL, listOf(third))
+                    await("suspended at EOF") { !player.isPlaying && report?.revision == 9uL }
+                    app.runOnMainSync { player.completionCallback?.invoke() }
+                    check(ended == listOf(2uL))
+                    update(10uL, PlaybackState.PLAYING, 2_000uL, listOf(third))
+                    await("resume at EOF") { ended == listOf(2uL, 3uL) }
+                    update(11uL, PlaybackState.PLAYING, 2_100uL, listOf(third))
+                    await("already ended") { report?.revision == 11uL }
+                    check(ended == listOf(2uL, 3uL))
+                    update(12uL, PlaybackState.PLAYING, 2_500uL, listOf(third.copy(entryId = 4uL)))
+                    await("late join past EOF") { ended == listOf(2uL, 3uL, 4uL) }
+
                     val foreign = first.copy(content = first.content.copy(provider = "opensubsonic:other"))
-                    update(6uL, PlaybackState.PAUSED, entries = listOf(foreign))
-                    await("foreign library rejected") { error != null && !player.isPlaying && report?.revision == 6uL }
-                    check(server.requests.get() == 4 && !ready(6uL))
+                    update(13uL, PlaybackState.PAUSED, entries = listOf(foreign))
+                    await("foreign library rejected", expectError = true) {
+                        error != null && !player.isPlaying && report?.revision == 13uL
+                    }
+                    check(server.requests.get() == 9 && !ready(13uL))
                 } finally {
                     app.runOnMainSync { player.close() }
                 }
@@ -127,6 +162,7 @@ private class FixtureServer : Closeable {
     private val executor = Executors.newFixedThreadPool(3)
     val url = "http://127.0.0.1:${socket.localPort}/music"
     val streams = AtomicInteger()
+    private val thirdRequests = AtomicInteger()
     val requests = AtomicInteger()
     val finishStream = CountDownLatch(1)
 
@@ -149,11 +185,15 @@ private class FixtureServer : Closeable {
         check(length in 1..512)
         val body = CharArray(length) { input.read().toChar() }.concatToString().split('&').toSet()
         val id = body.single { it.startsWith("id=") }.substringAfter('=')
-        check(id == "one" || id == "two")
+        check(id in setOf("one", "two", "three"))
         val stream = line == "POST /music/rest/stream.view HTTP/1.1"
         check(stream || line == "POST /music/rest/getSong.view HTTP/1.1")
         val fields = setOf("apiKey=test-key", "c=ListenMesh", "v=1.16.1", "f=json", "id=$id")
         check(body == if (stream) fields + "format=raw" else fields)
+        if (id == "three" && thirdRequests.incrementAndGet() == 1) {
+            peer.getOutputStream().write("HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+            return
+        }
         val type = if (stream) "audio/wav" else "application/json"
         val bytes = if (stream) {
             streams.incrementAndGet()

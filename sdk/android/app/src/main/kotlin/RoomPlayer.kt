@@ -57,12 +57,7 @@ class RoomPlayer(
             try {
                 media.setOnPreparedListener { prepared = true }
                 media.setOnErrorListener { _, _, _ -> fail(); true }
-                media.setOnCompletionListener {
-                    if (!released && this === head && !ended) {
-                        ended = true
-                        onEnded(entry.entryId)
-                    }
-                }
+                media.setOnCompletionListener { completed() }
                 media.setOnInfoListener { _, what, _ ->
                     if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) buffering = true
                     if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) buffering = false
@@ -81,6 +76,15 @@ class RoomPlayer(
             } catch (_: Exception) {
                 fail()
             }
+        }
+
+        fun completed() {
+            // A callback may already be queued when playback is replaced or suspended.
+            val timeline = active ?: return
+            if (released || this !== head || !prepared || seeking || ended || pending != timeline ||
+                timeline.rate == 0u || media.isPlaying) return
+            ended = true
+            onEnded(entry.entryId)
         }
 
         fun matches(other: QueueEntry) = entry.entryId == other.entryId &&
@@ -109,18 +113,24 @@ class RoomPlayer(
         if (epoch < this.epoch || (epoch == this.epoch && revision < this.revision)) return
         require(snapshot.timeline.rev <= revision && snapshot.queueRev <= revision)
         require(snapshot.timeline.rate == 0u || snapshot.timeline.rate in 250_000u..4_000_000u)
-        val previous = listOfNotNull(head, next)
-        val slots = snapshot.queue.take(2).map { entry ->
-            previous.firstOrNull { it.matches(entry) } ?: Slot(entry)
+        val newHead = snapshot.queue.firstOrNull()?.let { entry ->
+            // Retry a failed preload once on promotion, never on every room update.
+            head?.takeIf { it.matches(entry) }
+                ?: next?.takeIf { !it.released && it.matches(entry) }
+                ?: Slot(entry)
         }
-        previous.filterNot { it in slots }.forEach { it.close() }
-        if (head !== slots.firstOrNull()) {
+        val newNext = snapshot.queue.getOrNull(1)?.let { entry ->
+            next?.takeIf { it !== newHead && it.matches(entry) } ?: Slot(entry)
+        }
+        if (head !== newHead) {
+            head?.close()
             active = null
             drift.finishSeek()
             lastReport = null
         }
-        head = slots.firstOrNull()
-        next = slots.getOrNull(1)
+        if (next !== newHead && next !== newNext) next?.close()
+        head = newHead
+        next = newNext
         if (this.epoch != epoch || pending != snapshot.timeline) lastReport = null
         this.epoch = epoch
         this.revision = revision
@@ -171,10 +181,15 @@ class RoomPlayer(
         val target = positionAt(timeline, now)
         val playing = timeline.rate != 0u
         if (!playing && media.isPlaying) media.pause()
+        val duration = media.duration
+        if (duration > 0 && target >= duration.toULong()) {
+            // A stopped decoder joining beyond EOF cannot emit onCompletion.
+            // A running one still owns its tail and will notify us when it drains.
+            if (playing) slot.completed()
+            return false
+        }
         if (changed) slot.ended = false
-        // The local decoder owns end-of-stream. Let it drain and deliver onCompletion.
-        if (slot.ended || target > Int.MAX_VALUE.toULong() ||
-            (media.duration > 0 && target >= media.duration.toULong())) return false
+        if (slot.ended || target > Int.MAX_VALUE.toULong()) return false
         val measured = media.currentPosition.coerceAtLeast(0).toULong()
         val state = if (playing && media.isPlaying) PlaybackState.PLAYING else PlaybackState.PAUSED
         val correction = drift.update(state, measured, target)
@@ -204,6 +219,7 @@ class RoomPlayer(
     internal val playbackSpeed get() = head?.takeIf { it.prepared }?.media?.playbackParams?.speed ?: 0f
     internal val nextPrepared get() = next?.prepared == true
     internal val fullyDownloaded get() = head?.source?.complete == true
+    internal val completionCallback get() = head?.let { it::completed }
 
     override fun close() {
         check(Looper.myLooper() == handler.looper)
