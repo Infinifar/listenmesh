@@ -78,15 +78,20 @@ export class RemotePlayer {
         this.#head = this.#next = null;
     }
 
-    #prepare(track) {
+    #prepare(track, prefetch = false) {
         const media = new Audio();
         const slot = { track, media, request: new AbortController(), strikes: 0, measured: 0, soughtAt: -Infinity };
         const { signal } = slot.request;
         const failed = error => {
             if (signal.aborted || slot.failed) return;
             slot.failed = true;
-            this.#events.error(error);
             release(slot);
+            if (slot === this.#head) {
+                // An in-flight preload can fail just after promotion. Retry it
+                // as a regular head load, whose failures require user action.
+                if (prefetch && !slot.loaded) this.#head = null;
+                else this.#events.error(error);
+            }
             this.#sync();
         };
         media.addEventListener("error", () => failed(new Error("Cannot decode this song in this browser.")), { signal });
@@ -113,7 +118,7 @@ export class RemotePlayer {
         if (!sameEntry(this.#head, head)) {
             release(this.#head);
             this.#head = null;
-            if (sameEntry(this.#next, head)) {
+            if (sameEntry(this.#next, head) && !this.#next.failed) {
                 this.#head = this.#next;
                 this.#next = null;
             } else if (this.#music.accepts(head)) {
@@ -122,7 +127,7 @@ export class RemotePlayer {
         }
         if (!sameEntry(this.#next, next)) {
             release(this.#next);
-            this.#next = this.#music.accepts(next) ? this.#prepare(next) : null;
+            this.#next = this.#music.accepts(next) ? this.#prepare(next, true) : null;
         }
     }
 
@@ -173,7 +178,10 @@ export class RemotePlayer {
         const media = slot.media;
         const playing = state === 1 && rate > 0;
         if (!playing) media.pause();
-        if (playing && media.ended && slot.revision === timeline.rev) {
+        const atEnd = media.duration > 0 && target >= media.duration;
+        // A rate change may become effective after the decoder has ended.
+        // A seek back into the track must instead clear that old end state.
+        if (playing && media.ended && (slot.revision === timeline.rev || atEnd)) {
             this.#ready(false);
             if (client.canControl && !slot.advanced) {
                 slot.advanced = true;
@@ -182,9 +190,17 @@ export class RemotePlayer {
             return;
         }
 
-        // Decoder output can trail the projected clock at the end. Leave
-        // the final samples playing so the real ended event can advance us.
-        if (playing && target >= media.duration && slot.revision === timeline.rev && !media.paused) return;
+        if (atEnd) {
+            // Let active playback drain. A paused seek to EOF falls outside
+            // the half-open buffered ranges, so ask the decoder explicitly.
+            if (!media.paused) return;
+            if (!media.ended && !media.seeking && slot.endSeekRev !== timeline.rev) {
+                slot.endSeekRev = timeline.rev;
+                media.currentTime = media.duration;
+            }
+            this.#ready(media.ended && !media.seeking && target === media.duration, media.ended ? media.duration : null);
+            return;
+        }
         const end = bufferedEnd(media.buffered, target);
         const available = end != null && (end - target >= 0.35 || end >= media.duration - 0.05);
         const changed = slot.revision !== timeline.rev;

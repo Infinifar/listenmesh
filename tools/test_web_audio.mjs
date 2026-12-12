@@ -81,7 +81,7 @@ test("a seek inside a hole cannot use a later range as proof of readiness", () =
     assert.equal(bufferedEnd(buffered, 5), 9);
 });
 
-test("a stale prefetch is cancelled and only the new queue head can report or advance", async t => {
+function remoteFixture(t, error = assert.fail) {
     const players = [];
     const previous = globalThis.Audio;
     t.after(() => { if (previous) globalThis.Audio = previous; else delete globalThis.Audio; });
@@ -92,6 +92,7 @@ test("a stale prefetch is cancelled and only the new queue head can report or ad
         buffered = ranges([0, 6]);
         seekable = ranges([0, 30]);
         paused = true;
+        ended = false;
         constructor() { super(); players.push(this); }
         pause() { this.paused = true; }
         async play() { this.paused = false; }
@@ -106,7 +107,6 @@ test("a stale prefetch is cancelled and only the new queue head can report or ad
     });
     const track = (entry, id) => ({ entry, ...music.reference(id) });
     const first = track(1n, "song");
-    const again = track(3n, "song");
     const ready = [];
     const client = Object.assign(new EventTarget(), {
         transport: "WebSocket", version: { epoch: 1n }, canControl: true,
@@ -114,13 +114,19 @@ test("a stale prefetch is cancelled and only the new queue head can report or ad
         snapshot: { queue: [first, track(2n, "old")], state: 0, timeline: { rev: 1n, position: 0n, rate: 0 } },
         async ready(end, value) { ready.push([end, value]); },
     });
-    let ended = 0;
+    const ended = t.mock.fn();
     const player = new RemotePlayer(client, music, first, {
-        changed() {}, error: assert.fail, ended() { ended++; },
+        changed() {}, error, ended,
     });
     t.after(() => player.close());
     const update = () => client.dispatchEvent(new Event("update"));
     players[0].dispatchEvent(new Event("canplay"));
+    return { players, requests, client, player, update, ready, ended, first, track };
+}
+
+test("a stale prefetch is cancelled and only the new queue head can report or advance", async t => {
+    const { players, requests, client, player, update, ready, ended, first, track } = remoteFixture(t);
+    const again = track(3n, "song");
     assert.deepEqual(ready.at(-1), [6000n, true]);
     client.snapshot.queue = [first, again];
     update();
@@ -146,14 +152,113 @@ test("a stale prefetch is cancelled and only the new queue head can report or ad
     client.canControl = false;
     players[2].ended = true;
     players[2].dispatchEvent(new Event("ended"));
-    assert.equal(ended, 0);
+    assert.equal(ended.mock.callCount(), 0);
     client.canControl = true;
     update();
     update();
-    assert.equal(ended, 1);
+    assert.equal(ended.mock.callCount(), 1);
     await new Promise(resolve => setImmediate(resolve));
     player.close();
     assert.equal(requests[2].signal.aborted, true);
+});
+
+test("an end during a scheduled speed change advances once when the anchor arrives", t => {
+    const { players: [media], client, update, ended } = remoteFixture(t);
+    client.snapshot.state = 1;
+    client.snapshot.timeline = { rev: 2n, position: 0n, rate: 1_000_000 };
+    update();
+    client.clock.localAt = () => performance.now() + 450;
+    client.snapshot.timeline = { rev: 3n, position: 30_100n, rate: 1_500_000 };
+    Object.assign(media, { ended: true, paused: true, currentTime: 30 });
+    media.dispatchEvent(new Event("ended"));
+    assert.equal(ended.mock.callCount(), 0);
+    client.clock.localAt = () => performance.now() - 1;
+    update();
+    update();
+    assert.equal(ended.mock.callCount(), 1);
+});
+
+test("a speed change past the projected end lets the decoder finish the tail", t => {
+    const { players: [media], client, update, ended } = remoteFixture(t);
+    client.snapshot.state = 1;
+    client.snapshot.timeline = { rev: 2n, position: 0n, rate: 1_000_000 };
+    update();
+    media.currentTime = 29.98;
+    client.snapshot.timeline = { rev: 3n, position: 30_000n, rate: 1_500_000 };
+    update();
+    assert.equal(media.paused, false);
+    assert.equal(media.currentTime, 29.98);
+    assert.equal(ended.mock.callCount(), 0);
+    Object.assign(media, { ended: true, paused: true, currentTime: 30 });
+    media.dispatchEvent(new Event("ended"));
+    assert.equal(ended.mock.callCount(), 1);
+});
+
+test("a group seek to the exact end acknowledges the decoder and advances only on resume", t => {
+    const { players: [media], client, update, ended, ready } = remoteFixture(t);
+    client.snapshot.state = 2;
+    client.snapshot.timeline = { rev: 2n, position: 30_000n, rate: 0 };
+    update();
+    assert.equal(media.currentTime, 30);
+    assert.equal(ready.at(-1)[1], false);
+    media.ended = true;
+    media.dispatchEvent(new Event("seeked"));
+    assert.deepEqual(ready.at(-1), [30_000n, true]);
+    client.snapshot.state = 0;
+    client.snapshot.timeline = { rev: 3n, position: 30_000n, rate: 0 };
+    update();
+    assert.equal(ended.mock.callCount(), 0);
+    client.snapshot.state = 1;
+    client.snapshot.timeline = { rev: 4n, position: 30_000n, rate: 1_000_000 };
+    update();
+    update();
+    assert.equal(ended.mock.callCount(), 1);
+});
+
+test("a late join can reach EOF while still buffering an earlier seek on the same timeline", t => {
+    const { players: [media], client, update, ended } = remoteFixture(t);
+    client.snapshot.state = 1;
+    client.snapshot.timeline = { rev: 2n, position: 29_000n, rate: 1_000_000 };
+    update();
+    assert.ok(media.currentTime >= 29 && media.currentTime < 30);
+    client.clock.localAt = () => performance.now() - 1_500;
+    update();
+    assert.equal(media.currentTime, 30);
+    assert.equal(ended.mock.callCount(), 0);
+    media.ended = true;
+    media.dispatchEvent(new Event("seeked"));
+    assert.equal(ended.mock.callCount(), 1);
+});
+
+test("a failed prefetch retries only when promoted, once per entry", t => {
+    const error = t.mock.fn();
+    const { players, requests, client, player, update } = remoteFixture(t, error);
+    players[1].dispatchEvent(new Event("error"));
+    update();
+    assert.equal(requests.length, 2);
+    assert.match(player.status, /Unavailable next/);
+    client.snapshot.queue.shift();
+    update();
+    update();
+    assert.deepEqual(requests.map(r => r.track.entry), [1n, 2n, 2n]);
+    assert.equal(requests[1].signal.aborted, true);
+    players[2].dispatchEvent(new Event("error"));
+    update();
+    assert.equal(requests.length, 3);
+    assert.equal(error.mock.callCount(), 1);
+    assert.match(player.status, /retry/);
+});
+
+test("an in-flight prefetch failing just after promotion can recover", t => {
+    const { players, requests, client, player, update } = remoteFixture(t);
+    client.snapshot.queue.shift();
+    update();
+    assert.equal(requests.length, 2);
+    players[1].dispatchEvent(new Event("error"));
+    assert.equal(requests.length, 3);
+    players[2].dispatchEvent(new Event("canplay"));
+    assert.equal(player.matching, true);
+    assert.equal(requests[2].signal.aborted, false);
 });
 
 test("music requests use only local settings and the exact song ID", async t => {
