@@ -594,6 +594,11 @@ last entry leaves an empty, paused room at zero. A later skip request for
 the same head replaces the timer. Pending transitions for the outgoing
 track are discarded when it leaves the queue.
 
+The reference server ignores a `SkipNext` whose envelope revision predates
+the current queue head or the latest group seek, or exceeds the current room
+revision. This prevents a delayed end-of-track event from skipping another
+song. Appending another queue entry leaves the current head valid.
+
 The reference server accepts `SetRate` from 0.25× to 4× while playing.
 Pause and resume preserve the nominal rate. Use `Pause` to stop playback.
 

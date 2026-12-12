@@ -429,6 +429,34 @@ fn bounded_inbox_returns_the_input_when_it_is_full() {
 }
 
 #[test]
+fn skip_next_survives_tail_appends_but_not_a_new_head_or_seek() {
+    let (inbox, mut room, rev) = established_pair(8);
+    submit(&inbox, &mut room, suggest(HOST, rev, "first".into(), 0));
+    let first = room.snapshot().queue_rev;
+    submit(&inbox, &mut room, suggest(HOST, first, "second".into(), 1));
+    let skip = host_action(PlayAction::SkipNext, first, 2_000, 3_000);
+    submit(&inbox, &mut room, skip);
+
+    // Processing the duplicate also fires the first request's timer.
+    let duplicate = host_action(PlayAction::SkipNext, first, 3_000, 3_000);
+    submit(&inbox, &mut room, duplicate);
+    let second = room.snapshot();
+    assert_eq!(second.queue.len(), 1);
+    assert_eq!(second.queue[0].content.id, "second");
+
+    let seek = PlayAction::Seek { pos_ms: PosMs(500) };
+    let request = host_action(seek, second.queue_rev, 4_000, 4_000);
+    submit(&inbox, &mut room, request);
+    let seeking = room.snapshot();
+    let stale = host_action(PlayAction::SkipNext, second.queue_rev, 5_000, 5_000);
+    submit(&inbox, &mut room, stale);
+    assert_eq!(room.snapshot(), seeking);
+    let current = host_action(PlayAction::SkipNext, seeking.timeline.rev, 6_000, 6_000);
+    submit(&inbox, &mut room, current);
+    assert!(room.snapshot().queue.is_empty());
+}
+
+#[test]
 fn skip_next_switches_at_the_anchor_and_invalidates_old_readiness() {
     let (inbox, mut room, rev) = established_pair(8);
     for (seq, id) in [(0, "first"), (1, "second")] {

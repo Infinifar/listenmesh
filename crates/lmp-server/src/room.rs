@@ -596,7 +596,12 @@ impl Room {
             ClientMessage::Probe(probe) => self.probe(from, probe, envelope.rev, now),
             ClientMessage::SetReady(ready) => self.set_ready(from, ready, envelope.rev, now),
             ClientMessage::Suggest(suggestion) => self.suggest(from, suggestion.track),
-            ClientMessage::Intent(intent) => self.intent(from, intent, now),
+            ClientMessage::Intent(intent)
+                if intent.action != PlayAction::SkipNext
+                    || self.accepts_media_revision(envelope.rev) =>
+            {
+                self.intent(from, intent, now)
+            }
             ClientMessage::Extension(extension)
                 if extension.name == HOST_RECLAIM_EXTENSION && extension.payload.is_empty() =>
             {
@@ -968,6 +973,12 @@ impl Room {
         }
     }
 
+    fn accepts_media_revision(&self, observed_rev: Rev) -> bool {
+        // A new head or group seek invalidates old readiness and end-of-stream
+        // events. Appending to the queue changes queue_rev but not this floor.
+        (self.readiness_rev..=self.rev).contains(&observed_rev)
+    }
+
     fn set_ready(
         &mut self,
         from: ClientId,
@@ -975,7 +986,7 @@ impl Room {
         observed_rev: Rev,
         now: HostTime,
     ) -> Result<(), RoomError> {
-        if !(self.readiness_rev..=self.rev).contains(&observed_rev) {
+        if !self.accepts_media_revision(observed_rev) {
             return Ok(());
         }
         if matches!(self.seek, Some(SeekPhase::Buffering { .. }))
