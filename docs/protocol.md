@@ -585,6 +585,23 @@ Per [ADR-0004](adr/0004-epoch-and-revision.md):
 | `SkipNext` | queue head removed (`QueueChanged`), then `base_pos = 0`; follows the current play/pause state |
 | `SetRate{rate}` | `base_pos = pos(t_eff)`, nominal rate = `rate` (if playing) |
 
+The reference server applies a scheduled skip at its deadline and sends one
+`Resync` carrying the updated queue, timeline and cleared member readiness.
+This is the full-snapshot equivalent of `QueueChanged` and `Timeline` at the
+same revision. A client can prefetch the next queue entry. If it receives the
+snapshot late, it projects playback from the scheduled time. Skipping the
+last entry leaves an empty, paused room at zero. A later skip request for
+the same head replaces the timer. Pending transitions for the outgoing
+track are discarded when it leaves the queue.
+
+The reference server ignores a `SkipNext` whose envelope revision predates
+the current queue head or the latest group seek, or exceeds the current room
+revision. This prevents a delayed end-of-track event from skipping another
+song. Appending another queue entry leaves the current head valid.
+
+The reference server accepts `SetRate` from 0.25× to 4× while playing.
+Pause and resume preserve the nominal rate. Use `Pause` to stop playback.
+
 Implementation: [#4](https://github.com/Infinifar/listenmesh/issues/4).
 
 ### 6.4 Timeline derivation

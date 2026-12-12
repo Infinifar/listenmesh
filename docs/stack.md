@@ -68,8 +68,10 @@ placement and `fs4` for shared node leases and exclusive catalog updates.
 | [tokio-rustls](https://docs.rs/tokio-rustls/0.26.6/tokio_rustls/) | 0.26 | TLS on the TCP listener with the same certificate and ring provider as WebTransport. |
 | [futures-util](https://docs.rs/futures-util/) | 0.3 | Separate WebSocket read and write halves. |
 
-The browser example uses standard transport and Web Audio APIs. The transport
-decision is recorded in [ADR-0013](adr/0013-browser-transport.md).
+The browser example uses Web Audio for local files and the browser's media
+decoder, Fetch and a service worker for [remote tracks](opensubsonic.md).
+The Android sample uses platform MediaPlayer and MediaDataSource.
+The transport decision is recorded in [ADR-0013](adr/0013-browser-transport.md).
 
 ## Conformance tooling (M4)
 

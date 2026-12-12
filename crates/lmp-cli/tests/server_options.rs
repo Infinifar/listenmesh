@@ -1,4 +1,4 @@
-//! Check the order of diagnostics from the server CLI entry points.
+//! Check the order of diagnostics from the CLI entry points.
 
 use std::error::Error;
 use std::time::Duration;
@@ -8,6 +8,7 @@ use tokio::time::timeout;
 mod support;
 
 const NATIVE: &[&str] = &["serve", "127.0.0.1:0", "room", "localhost", "cert.der"];
+const JOIN: &[&str] = &["join", "127.0.0.1:0", "room", "localhost", "cert.der"];
 const WEB: &[&str] = &[
     "serve-web",
     "127.0.0.1:0",
@@ -26,7 +27,7 @@ const NODE: &[&str] = &[
 ];
 
 #[tokio::test]
-async fn server_commands_report_the_first_invalid_option() -> Result<(), Box<dyn Error>> {
+async fn commands_report_the_first_invalid_option() -> Result<(), Box<dyn Error>> {
     let cases = [
         (
             NATIVE,
@@ -71,6 +72,17 @@ async fn server_commands_report_the_first_invalid_option() -> Result<(), Box<dyn
         ),
         (NODE, "--max-rooms", "missing --max-rooms"),
         (
+            NODE,
+            "--max-rooms --checkpoint-revs 3",
+            "missing --max-rooms",
+        ),
+        (WEB, "--state-dir --ws-only", "missing --state-dir"),
+        (
+            NATIVE,
+            "--join-token-file --state-dir state",
+            "missing --join-token-file",
+        ),
+        (
             NATIVE,
             "--checkpoint-ms 1000",
             "checkpoint options require --state-dir",
@@ -81,6 +93,12 @@ async fn server_commands_report_the_first_invalid_option() -> Result<(), Box<dyn
             "--ws-only requires serve-web",
         ),
         (WEB, "--ws-only", "serve-web requires --state-dir"),
+        (JOIN, "--audio --track demo", "missing --audio"),
+        (
+            JOIN,
+            "--seek-after 1 --seconds 3",
+            "missing seek position in milliseconds",
+        ),
     ];
     let work = tempfile::tempdir()?;
     for (command, flags, message) in cases {
@@ -102,5 +120,24 @@ async fn server_commands_report_the_first_invalid_option() -> Result<(), Box<dyn
             "{invocation}"
         );
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_unicode_is_a_cli_error() -> Result<(), Box<dyn Error>> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let output = support::lmp()
+        .args(["join", "127.0.0.1:1", "room", "localhost"])
+        .arg(OsStr::from_bytes(b"\xff.der"))
+        .output()
+        .await?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stderr)?,
+        "lmp: arguments must be valid UTF-8\n"
+    );
     Ok(())
 }

@@ -8,7 +8,9 @@
     body { max-width: 42rem; margin: 3rem auto; padding: 0 1.25rem; }
     form, section { display: grid; gap: 0.8rem; margin-block: 1.5rem; }
     label { display: grid; gap: 0.25rem; }
-    button, input { font: inherit; padding: 0.45rem; }
+    button, input, select { font: inherit; padding: 0.45rem; }
+    summary { cursor: pointer; font-weight: 600; }
+    details label { margin-bottom: 0.6rem; }
     .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: end; }
     #position { max-width: 8rem; }
     #error { color: light-dark(#a12323, #ff9f9f); }
@@ -27,10 +29,29 @@
     <section id="playback" hidden>
         <p id="track"></p>
         <label>Local audio file <input id="file" type="file" accept="audio/*"></label>
+        <details id="music">
+            <summary>OpenSubsonic / Navidrome</summary>
+            <p>Use a trusted server with API keys and form POST. Everyone uses the same library alias and their own key.</p>
+            <label>Music server URL <input id="server" type="url" placeholder="https://music.example.org"></label>
+            <label>Shared library alias <input id="library" placeholder="friends" maxlength="64"></label>
+            <label>Your music API key <input id="api-key" type="password" autocomplete="off"></label>
+            <label>Song ID <input id="song-id" placeholder="Leave blank to load the room track"></label>
+            <button id="load-song">Load song</button>
+            <button id="queue-song" disabled>Queue another song</button>
+            <p>Load the room track once to follow this library. To start a room, enter a song ID, load it and add it to the queue. Queue another ID while listening to prepare the next song.</p>
+        </details>
+        <output id="loaded"></output>
         <div class="actions">
             <button id="add">Add to queue</button>
             <button id="play">Play</button>
             <button id="pause">Pause</button>
+            <button id="skip">Next</button>
+            <label>Speed
+                <select id="rate">
+                    <option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option>
+                </select>
+            </label>
+            <button id="set-rate">Set speed</button>
             <label>Position (s) <input id="position" type="number" min="0" step="0.1" value="0"></label>
             <button id="seek">Seek</button>
             <button id="leave">Leave room</button>

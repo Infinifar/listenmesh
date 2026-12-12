@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 import tomllib
 from zipfile import BadZipFile, ZipFile
 
-from package_cli import LICENSES, LINUX, PROGRAMS, ROOT, WINDOWS
+from package_cli import LICENSES, LINUX, PROGRAMS, ROOT, WINDOWS, cli_prefix
 from verify_lmp_core_package import unpack
 
 
@@ -126,7 +126,7 @@ def prepare(target_dir, output, revision):
         staged.mkdir()
         checksums = {}
         for target, folder, extension in CLI_ARCHIVES:
-            prefix = f"listenmesh-cli-{revision[:12]}-{target}"
+            prefix = cli_prefix(revision, target)
             source = target_dir / folder / (prefix + extension)
             archive, checksum = verified_copy(source, source.with_name(source.name + ".sha256"), staged)
             files = verify_cli(archive, prefix, target, revision)

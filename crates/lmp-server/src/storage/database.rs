@@ -11,9 +11,15 @@ use redb::{
 };
 
 use super::{MAX_STATE_BYTES, StorageError, decode, invalid, io_at, sync_directory};
+use crate::room::PlaybackOptions;
 use crate::room::checkpoint::{Checkpoint, ElectionCheckpoint};
 
 const ROOMS: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("rooms-v1");
+
+#[derive(serde::Deserialize, serde::Serialize)]
+enum RecordSuffix {
+    Playback(PlaybackOptions),
+}
 
 pub(crate) struct SavedRoom {
     pub(crate) checkpoint: Checkpoint,
@@ -92,8 +98,13 @@ impl CheckpointDb {
         if data.len() > MAX_STATE_BYTES {
             return Err(invalid(&self.path, "room record exceeds its size limit"));
         }
-        let (mut checkpoint, election, through): (Checkpoint, ElectionCheckpoint, Rev) =
-            decode(data, &self.path)?;
+        let ((mut checkpoint, election, through), suffix) =
+            postcard::take_from_bytes::<(Checkpoint, ElectionCheckpoint, Rev)>(data)
+                .map_err(|_| invalid(&self.path, "invalid encoding"))?;
+        if !suffix.is_empty() {
+            let RecordSuffix::Playback(playback) = decode(suffix, &self.path)?;
+            checkpoint.playback = playback;
+        }
         if checkpoint.room_id().0 != key || checkpoint.version().1 > through {
             return Err(invalid(
                 &self.path,
@@ -122,8 +133,13 @@ impl CheckpointDb {
                 .open_table(ROOMS)
                 .map_err(|e| self.error(e))?;
             for (checkpoint, through) in records {
-                let data = postcard::to_allocvec(&(checkpoint, &checkpoint.election, through))
-                    .map_err(|_| invalid(&self.path, "could not encode room record"))?;
+                let record = (checkpoint, &checkpoint.election, through);
+                let data = if checkpoint.playback == PlaybackOptions::default() {
+                    postcard::to_allocvec(&record)
+                } else {
+                    postcard::to_allocvec(&(record, RecordSuffix::Playback(checkpoint.playback)))
+                }
+                .map_err(|_| invalid(&self.path, "could not encode room record"))?;
                 if data.len() > MAX_STATE_BYTES {
                     return Err(invalid(&self.path, "room record exceeds its size limit"));
                 }
@@ -189,6 +205,37 @@ mod tests {
 
     use super::*;
     use crate::room::{Room, RoomConfig};
+
+    #[test]
+    fn default_room_retains_the_legacy_layout_and_rejects_invalid_suffixes()
+    -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = CheckpointDb::open(directory.path().join("rooms.redb"))?;
+        let id = RoomId("legacy".into());
+        let (_, room) = Room::new(id.clone(), RoomConfig::default());
+        let checkpoint = room.checkpoint(HostTime(1), None);
+        let through = Rev(8);
+        let legacy = postcard::to_allocvec(&(&checkpoint, &checkpoint.election, through))?;
+        let saved = database.decode_record(&id.0, &legacy)?;
+        assert_eq!(saved.checkpoint.playback, PlaybackOptions::default());
+        database.save(&saved.checkpoint, saved.through)?;
+        let mut visited = false;
+        database.visit_rooms(|room_id, bytes| {
+            assert_eq!(room_id, &id);
+            assert_eq!(bytes, legacy);
+            visited = true;
+            Ok(())
+        })?;
+        assert!(visited);
+
+        let mut record = legacy;
+        record.push(0); // Truncated playback payload.
+        assert!(database.decode_record(&id.0, &record).is_err());
+        record.pop();
+        record.push(1); // Unknown suffix variant.
+        assert!(database.decode_record(&id.0, &record).is_err());
+        Ok(())
+    }
 
     #[test]
     fn checkpoint_batch_commits_all_rooms_or_preserves_their_previous_records()

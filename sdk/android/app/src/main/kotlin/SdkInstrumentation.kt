@@ -18,6 +18,8 @@ class SdkInstrumentation : Instrumentation() {
         try {
             val summary = targetContext.assets.open("v0.hex").bufferedReader().useLines(::runSdkSmoke)
             report.putString("summary", summary)
+            runPlayerSmoke(this)
+            report.putString("player", "streaming, scheduled playback, seek and preload passed")
             finish(Activity.RESULT_OK, report)
         } catch (error: Throwable) {
             report.putString("error", Log.getStackTraceString(error))

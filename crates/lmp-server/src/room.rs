@@ -247,6 +247,12 @@ enum SeekPhase {
     Resuming,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct PlaybackOptions {
+    nominal_rate: Rate,
+    skip_at: Option<HostTime>,
+}
+
 /// Owns one room's version, queue, timeline and member connections.
 ///
 /// The caller drives this actor, polls its outboxes, and supplies nondecreasing
@@ -271,6 +277,7 @@ pub struct Room {
     queue_frame_budget: Option<usize>,
     active: Timeline,
     pending: Option<Timeline>,
+    playback: PlaybackOptions,
     seek: Option<SeekPhase>,
     drift: DriftCanary,
 }
@@ -308,6 +315,7 @@ impl Room {
                 rev: Rev(0),
             },
             pending: None,
+            playback: PlaybackOptions::default(),
             seek: None,
         };
         (sender, room)
@@ -429,6 +437,7 @@ impl Room {
         self.pending
             .map(|timeline| timeline.base_host_time)
             .into_iter()
+            .chain(self.playback.skip_at)
             .chain(self.next_seek_check())
             .chain(self.drift.next_at())
             .chain(self.next_election_at())
@@ -484,14 +493,19 @@ impl Room {
     }
 
     fn advance_playback(&mut self, now: HostTime) -> Result<(), RoomError> {
+        // A late tick must not apply an old track's transition after the skip.
+        let skip = self.playback.skip_at.filter(|at| *at <= now);
         if let Some(timeline) = self
             .pending
-            .take_if(|timeline| timeline.base_host_time <= now)
+            .take_if(|timeline| timeline.base_host_time <= skip.unwrap_or(now))
         {
-            self.active = timeline;
+            self.activate(timeline);
             if matches!(self.seek, Some(SeekPhase::Resuming)) {
                 self.seek = None;
             }
+        }
+        if let Some(at) = skip {
+            return self.skip_next(at);
         }
         let Some(SeekPhase::Buffering { resume_rate, .. }) = self.seek else {
             return Ok(());
@@ -582,7 +596,12 @@ impl Room {
             ClientMessage::Probe(probe) => self.probe(from, probe, envelope.rev, now),
             ClientMessage::SetReady(ready) => self.set_ready(from, ready, envelope.rev, now),
             ClientMessage::Suggest(suggestion) => self.suggest(from, suggestion.track),
-            ClientMessage::Intent(intent) => self.intent(from, intent, now),
+            ClientMessage::Intent(intent)
+                if intent.action != PlayAction::SkipNext
+                    || self.accepts_media_revision(envelope.rev) =>
+            {
+                self.intent(from, intent, now)
+            }
             ClientMessage::Extension(extension)
                 if extension.name == HOST_RECLAIM_EXTENSION && extension.payload.is_empty() =>
             {
@@ -954,6 +973,12 @@ impl Room {
         }
     }
 
+    fn accepts_media_revision(&self, observed_rev: Rev) -> bool {
+        // A new head or group seek invalidates old readiness and end-of-stream
+        // events. Appending to the queue changes queue_rev but not this floor.
+        (self.readiness_rev..=self.rev).contains(&observed_rev)
+    }
+
     fn set_ready(
         &mut self,
         from: ClientId,
@@ -961,7 +986,7 @@ impl Room {
         observed_rev: Rev,
         now: HostTime,
     ) -> Result<(), RoomError> {
-        if !(self.readiness_rev..=self.rev).contains(&observed_rev) {
+        if !self.accepts_media_revision(observed_rev) {
             return Ok(());
         }
         if matches!(self.seek, Some(SeekPhase::Buffering { .. }))
@@ -1033,8 +1058,26 @@ impl Room {
             .unwrap_or(HostTime(now.0.saturating_add(BEST_EFFORT_LEAD_NS)));
         let rate = match intent.action {
             PlayAction::Seek { pos_ms } => return self.begin_seek(pos_ms, effective_at, now),
-            PlayAction::Play if self.seek.is_none() => Rate::NORMAL,
+            PlayAction::SkipNext => {
+                if effective_at <= now {
+                    return self.skip_next(effective_at);
+                }
+                // Queue changes take effect on receipt. Retain the current head
+                // until the deadline, but checkpoint the timer at its own revision.
+                self.rev = self.next_rev()?;
+                self.playback.skip_at = Some(effective_at);
+                return self.publish(None);
+            }
+            PlayAction::Play if self.seek.is_none() => self.playback.nominal_rate,
             PlayAction::Pause if self.seek.is_none() => Rate::ZERO,
+            PlayAction::SetRate { rate }
+                if self.seek.is_none()
+                    && !self.active.rate.is_stopped()
+                    && !rate.is_stopped()
+                    && rate.is_valid_playback() =>
+            {
+                rate
+            }
             _ => return Ok(()),
         };
         let rev = self.next_rev()?;
@@ -1051,17 +1094,46 @@ impl Room {
         self.publish(Some(frame))
     }
 
+    fn resume_rate(&self) -> Rate {
+        match self.seek {
+            Some(SeekPhase::Buffering { resume_rate, .. }) => resume_rate,
+            Some(SeekPhase::Resuming) => self.latest_timeline().rate,
+            None => self.active.rate,
+        }
+    }
+
+    fn skip_next(&mut self, effective_at: HostTime) -> Result<(), RoomError> {
+        let rev = self.next_rev()?;
+        let rate = if self.queue.len() > 1 {
+            self.resume_rate()
+        } else {
+            Rate::ZERO
+        };
+        self.queue.remove(0);
+        self.queue_rev = rev;
+        self.playback.skip_at = None;
+        self.seek = None;
+        self.schedule(
+            Timeline {
+                base_host_time: effective_at,
+                base_pos_ms: PosMs(0),
+                rate,
+                rev,
+            },
+            effective_at,
+        );
+        self.reset_readiness(rev);
+        // Deliver queue, playhead and cleared buffers as one atomic change.
+        self.publish(None)
+    }
+
     fn begin_seek(
         &mut self,
         target: PosMs,
         effective_at: HostTime,
         now: HostTime,
     ) -> Result<(), RoomError> {
-        let resume_rate = match self.seek {
-            Some(SeekPhase::Buffering { resume_rate, .. }) => resume_rate,
-            Some(SeekPhase::Resuming) => self.latest_timeline().rate,
-            None => self.active.rate,
-        };
+        let resume_rate = self.resume_rate();
         let timeout_ns = u64::try_from(self.config.seek_timeout.as_nanos()).unwrap_or(u64::MAX);
         let rev = self.next_rev()?;
         self.schedule(
@@ -1092,9 +1164,16 @@ impl Room {
         changed
     }
 
+    fn activate(&mut self, timeline: Timeline) {
+        if !timeline.rate.is_stopped() {
+            self.playback.nominal_rate = timeline.rate;
+        }
+        self.active = timeline;
+    }
+
     fn schedule(&mut self, timeline: Timeline, now: HostTime) {
         if timeline.base_host_time <= now {
-            self.active = timeline;
+            self.activate(timeline);
             self.pending = None;
         } else {
             self.pending = Some(timeline);
@@ -1402,6 +1481,106 @@ mod tests {
             room.rev,
             room.now,
         )
+    }
+
+    #[test]
+    fn skipping_the_last_song_cancels_a_pending_seek_before_a_refill() -> Result<(), RoomError> {
+        let (_, mut room) = Room::new(RoomId("refill".into()), RoomConfig::default());
+        let now = HostTime(0);
+        admit(&mut room, HOST, None, now)?;
+        let song = Content {
+            provider: "local".into(),
+            id: "song".into(),
+            duration_hint: None,
+            fingerprint: None,
+        };
+        room.suggest(HOST, song.clone())?;
+        room.begin_seek(PosMs(15_000), HostTime(NANOS_PER_SECOND), now)?;
+        room.intent(
+            HOST,
+            Intent {
+                action: PlayAction::SkipNext,
+                at_host_time: Some(now),
+            },
+            now,
+        )?;
+        assert!(room.queue.is_empty());
+        room.suggest(HOST, song)?;
+        room.advance_time(HostTime(8 * NANOS_PER_SECOND))?;
+        assert_eq!(room.snapshot().state, PlaybackState::Paused);
+        assert_eq!(room.active.base_pos_ms, PosMs(0));
+        assert!(room.pending.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_rate_and_overdue_skip_survive_a_checkpoint()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::storage::RoomStore;
+
+        let id = RoomId("paused-skip".into());
+        let (_, mut room) = Room::new(id.clone(), RoomConfig::default());
+        let now = HostTime(0);
+        admit(&mut room, HOST, None, now)?;
+        for track in ["first", "second"] {
+            room.suggest(
+                HOST,
+                Content {
+                    provider: "local".into(),
+                    id: track.into(),
+                    duration_hint: None,
+                    fingerprint: None,
+                },
+            )?;
+        }
+        let rate = Rate(2_000_000);
+        for action in [
+            PlayAction::Play,
+            PlayAction::SetRate { rate },
+            PlayAction::Pause,
+            PlayAction::SkipNext,
+        ] {
+            let at_host_time = (action != PlayAction::SkipNext).then_some(now);
+            room.intent(
+                HOST,
+                Intent {
+                    action,
+                    at_host_time,
+                },
+                now,
+            )?;
+        }
+        assert_eq!(room.next_tick_at(), Some(HostTime(BEST_EFFORT_LEAD_NS)));
+
+        let directory = tempfile::tempdir()?;
+        let store = RoomStore::open(directory.path())?;
+        let database = store.checkpoint_db()?;
+        let through = Rev(room.rev.0 + 16);
+        database.save(&room.checkpoint(now, None), through)?;
+        let saved = database.load(&id)?.ok_or("missing checkpoint")?;
+        let (_, mut restored) = Room::new(id, RoomConfig::default());
+        let later = HostTime(NANOS_PER_SECOND);
+        restored.restore_checkpoint(saved.checkpoint, saved.through, later, true)?;
+        assert_eq!(restored.queue, room.queue[1..]);
+        assert_eq!(restored.active.rate, Rate::ZERO);
+        assert_eq!(
+            restored.active.base_host_time,
+            HostTime(BEST_EFFORT_LEAD_NS)
+        );
+        assert!(restored.active.rev > through);
+        assert!(restored.playback.skip_at.is_none());
+        admit(&mut restored, HOST, Some(HOST_SECRET), later)?;
+        restored.intent(
+            HOST,
+            Intent {
+                action: PlayAction::Play,
+                at_host_time: Some(later),
+            },
+            later,
+        )?;
+        assert_eq!(restored.active.rate, rate);
+        assert_eq!(restored.active.base_pos_ms, PosMs(0));
+        Ok(())
     }
 
     #[test]

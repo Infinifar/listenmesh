@@ -59,8 +59,8 @@ const USAGE: &str = "Usage:
            [--pause-after <seconds>] [--resume-after <seconds>] [--seconds <seconds>]
   lmp join-cluster <routing-file> <room> <tls-name> <certificate-dir> [join options]
 
-The first client becomes host. --track adds a local content reference and starts
-its room timeline. --audio plays a matching local PCM WAV, FLAC or MP3 file.
+The first client becomes host. --track starts a local track in an empty queue.
+--audio plays a matching local PCM WAV, FLAC or MP3 file.
 --wav is an alias for --audio.
 --output-device selects a specific CPAL output device.
 --output-offset-ms adds a measured residual delay to the device prediction.
@@ -150,31 +150,38 @@ fn server_options(
     let mut has_checkpoint_option = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--metrics-addr" => options.metrics_addr = Some(value(&mut args, &arg)?.parse()?),
-            "--join-token-file" => options.join_token_file = Some(value(&mut args, &arg)?.into()),
+            "--metrics-addr" => {
+                options.metrics_addr = Some(option_value(&mut args, &arg)?.parse()?)
+            }
+            "--join-token-file" => {
+                options.join_token_file = Some(option_value(&mut args, &arg)?.into())
+            }
             "--state-dir" if mode == ServerMode::Node => {
                 return Err("serve-node uses its catalog directory for state".into());
             }
-            "--state-dir" => options.state_dir = Some(value(&mut args, &arg)?.into()),
+            "--state-dir" => options.state_dir = Some(option_value(&mut args, &arg)?.into()),
             "--max-rooms" | "--udp-recv-buffer" | "--udp-recv-sockets"
                 if mode != ServerMode::Node =>
             {
                 return Err(format!("{arg} requires serve-node").into());
             }
-            "--max-rooms" => options.max_rooms = Some(value(&mut args, &arg)?.parse()?),
-            "--udp-recv-buffer" => options.udp_recv_buffer = Some(value(&mut args, &arg)?.parse()?),
+            "--max-rooms" => options.max_rooms = Some(option_value(&mut args, &arg)?.parse()?),
+            "--udp-recv-buffer" => {
+                options.udp_recv_buffer = Some(option_value(&mut args, &arg)?.parse()?)
+            }
             "--udp-recv-sockets" => {
-                options.udp_recv_sockets = Some(value(&mut args, &arg)?.parse()?)
+                options.udp_recv_sockets = Some(option_value(&mut args, &arg)?.parse()?)
             }
             "--ws-only" if mode == ServerMode::WebRoom => options.ws_only = true,
             "--ws-only" => return Err("--ws-only requires serve-web".into()),
             "--checkpoint-revs" => {
                 has_checkpoint_option = true;
-                options.policy.max_revisions = value(&mut args, &arg)?.parse()?;
+                options.policy.max_revisions = option_value(&mut args, &arg)?.parse()?;
             }
             "--checkpoint-ms" => {
                 has_checkpoint_option = true;
-                options.policy.max_delay = Duration::from_millis(value(&mut args, &arg)?.parse()?);
+                options.policy.max_delay =
+                    Duration::from_millis(option_value(&mut args, &arg)?.parse()?);
             }
             _ => return Err(format!("unexpected server argument {arg}").into()),
         }
@@ -205,6 +212,20 @@ fn value(args: &mut impl Iterator<Item = String>, name: &str) -> AppResult<Strin
     args.next().ok_or_else(|| format!("missing {name}").into())
 }
 
+fn option_value(args: &mut impl Iterator<Item = String>, name: &str) -> AppResult<String> {
+    let input = value(args, name)?;
+    // Only exact option names are reserved. Negative offsets and paths such as
+    // --demo.wav are valid values. Use ./--audio for a file named --audio.
+    match input.as_str() {
+        "--metrics-addr" | "--join-token-file" | "--state-dir" | "--max-rooms"
+        | "--udp-recv-buffer" | "--udp-recv-sockets" | "--ws-only" | "--checkpoint-revs"
+        | "--checkpoint-ms" | "--audio" | "--wav" | "--reclaim-host" | "--output-device"
+        | "--output-offset-ms" | "--output-buffer-ms" | "--track" | "--seek-after"
+        | "--pause-after" | "--resume-after" | "--seconds" => Err(format!("missing {name}").into()),
+        _ => Ok(input),
+    }
+}
+
 fn connection_args(args: &mut impl Iterator<Item = String>) -> AppResult<ConnectionArgs> {
     Ok(ConnectionArgs {
         addr: value(args, "socket address")?.parse()?,
@@ -215,7 +236,7 @@ fn connection_args(args: &mut impl Iterator<Item = String>) -> AppResult<Connect
 }
 
 fn seconds(args: &mut impl Iterator<Item = String>, flag: &str) -> AppResult<Duration> {
-    let count: u32 = value(args, flag)?.parse()?;
+    let count: u32 = option_value(args, flag)?.parse()?;
     if count == 0 {
         return Err(format!("{flag} must be positive").into());
     }
@@ -226,22 +247,24 @@ fn join_options(mut args: impl Iterator<Item = String>) -> AppResult<JoinOptions
     let mut options = JoinOptions::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--audio" | "--wav" => options.audio = Some(value(&mut args, &arg)?.into()),
-            "--join-token-file" => options.join_token_file = Some(value(&mut args, &arg)?.into()),
+            "--audio" | "--wav" => options.audio = Some(option_value(&mut args, &arg)?.into()),
+            "--join-token-file" => {
+                options.join_token_file = Some(option_value(&mut args, &arg)?.into())
+            }
             "--reclaim-host" => options.reclaim_host = true,
             "--output-device" => {
-                options.output_device = Some(value(&mut args, &arg)?.parse()?);
+                options.output_device = Some(option_value(&mut args, &arg)?.parse()?);
             }
             "--output-offset-ms" => {
-                options.output_offset_ms = Some(value(&mut args, &arg)?.parse()?);
+                options.output_offset_ms = Some(option_value(&mut args, &arg)?.parse()?);
             }
             "--output-buffer-ms" => {
-                options.output_buffer_ms = Some(value(&mut args, &arg)?.parse()?);
+                options.output_buffer_ms = Some(option_value(&mut args, &arg)?.parse()?);
             }
-            "--track" => options.track = Some(value(&mut args, "--track")?),
+            "--track" => options.track = Some(option_value(&mut args, &arg)?),
             "--seek-after" => {
                 let after = seconds(&mut args, &arg)?;
-                let target = value(&mut args, "seek position in milliseconds")?.parse()?;
+                let target = option_value(&mut args, "seek position in milliseconds")?.parse()?;
                 options.seek = Some((after, PosMs(target)));
             }
             "--pause-after" => options.pause_after = Some(seconds(&mut args, &arg)?),
@@ -532,6 +555,54 @@ fn print_position(client: &mut QuicSession, id: ClientId, audio: AudioReport) ->
     Ok(())
 }
 
+// Suggest has no acceptance reply. Only a queue update or a full snapshot
+// can confirm that our proposal, rather than a concurrent one, is first.
+async fn start_track(
+    client: &mut QuicSession,
+    id: ClientId,
+    track: &Content,
+    reclaiming: bool,
+) -> AppResult {
+    let mut suggested = false;
+    loop {
+        let snapshot = client.snapshot().ok_or("missing room state")?;
+        if snapshot.host != Some(id) {
+            if !reclaiming || suggested {
+                return Err("--track requires host authority to start playback".into());
+            }
+        } else if let Some(head) = snapshot.queue.first() {
+            if head.added_by != Some(id)
+                || head.content.provider != track.provider
+                || head.content.id != track.id
+                || head.content.fingerprint != track.fingerprint
+            {
+                return Err(
+                    "--track could not confirm the requested track at the head of the queue".into(),
+                );
+            }
+            // A reconnect can restore the suggestion or even a playing track.
+            if snapshot.state == PlaybackState::Paused {
+                client
+                    .send(ClientMessage::Intent(Intent {
+                        action: PlayAction::Play,
+                        at_host_time: None,
+                    }))
+                    .await?;
+            }
+            return Ok(());
+        } else if !suggested {
+            client
+                .send(ClientMessage::Suggest(Suggest {
+                    track: track.clone(),
+                    client_seq: 0,
+                }))
+                .await?;
+            suggested = true;
+        }
+        client.drive().await?;
+    }
+}
+
 async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
     let join_token = read_join_token(options.join_token_file.as_deref()).await?;
     let pcm = options
@@ -559,8 +630,16 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
     .await?;
     let snapshot = client.snapshot().ok_or("missing Welcome")?;
     let is_host = snapshot.host == Some(id);
-    if options.track.is_some() && !is_host {
-        return Err("--track requires joining an empty room as host".into());
+    if options.track.is_some() && (!is_host || !snapshot.queue.is_empty()) {
+        // Deliver the explicit departure before shutting down the runtime.
+        drop(client);
+        active.endpoint.wait_idle().await;
+        return Err(if is_host {
+            "--track requires an empty queue"
+        } else {
+            "--track requires joining an empty room as host"
+        }
+        .into());
     }
     let mut audio = pcm
         .map(|pcm| {
@@ -580,8 +659,8 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
         snapshot.members.len(),
     )?;
 
-    if let Some(track) = options.track {
-        let track = if let Some(audio) = &audio {
+    let mut pending_track = options.track.map(|track| {
+        if let Some(audio) = &audio {
             audio.track(track)
         } else {
             Content {
@@ -590,23 +669,16 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
                 duration_hint: None,
                 fingerprint: None,
             }
-        };
-        client
-            .send(ClientMessage::Suggest(Suggest {
-                track,
-                client_seq: 0,
-            }))
-            .await?;
-        client
-            .send(ClientMessage::Intent(Intent {
-                action: PlayAction::Play,
-                at_host_time: None,
-            }))
-            .await?;
-    }
+        }
+    });
 
     let start = Instant::now();
     let stop = options.seconds.map(|duration| start + duration);
+    // A rejected proposal can be silent in v0. Bound this wait even if the
+    // server keeps answering probes or the transport has to reconnect.
+    let track_timeout = Duration::from_secs(5);
+    let track_deadline = start + options.seconds.unwrap_or(track_timeout).min(track_timeout);
+    let track_timeout_error = "--track timed out waiting for queue confirmation";
     let mut pause = options.pause_after.map(|duration| start + duration);
     let mut resume = options.resume_after.map(|duration| start + duration);
     let mut seek = options
@@ -630,9 +702,20 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
             writeln!(io::stderr().lock(), "Room playback rate was rejected. Expected a stopped timeline or 0.25× to 4×.")?;
         }
         reported_diagnostics = diagnostics;
-        if reclaim_after_rejoin {
+        let reclaiming = std::mem::take(&mut reclaim_after_rejoin);
+        if reclaiming {
             client.request_host_reclaim().await?;
-            reclaim_after_rejoin = false;
+        }
+        if let Some(track) = &pending_track {
+            tokio::select! {
+                result = start_track(&mut client, id, track, reclaiming) => result?,
+                _ = sleep_until(track_deadline) => return Err(track_timeout_error.into()),
+                signal = shutdown.as_mut() => {
+                    signal?;
+                    return Ok(false);
+                }
+            }
+            pending_track = None;
         }
         if let Some(audio) = &mut audio
             && !audio.update(&client)?
@@ -733,6 +816,8 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
                         .downcast_ref::<QuicClientError>()
                         .is_some_and(transport_lost)
                 {
+                    drop(client);
+                    active.endpoint.wait_idle().await;
                     return Err(error);
                 }
                 client.prepare_reconnect().await;
@@ -743,9 +828,19 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
                     io::stderr().lock(),
                     "room transport lost ({error}). Rejoining."
                 )?;
-                if !rejoin_until_exit(&mut client, &mut active, &args, stop, shutdown.as_mut())
-                    .await?
+                let rejoin_deadline = pending_track.as_ref().map(|_| track_deadline).or(stop);
+                if !rejoin_until_exit(
+                    &mut client,
+                    &mut active,
+                    &args,
+                    rejoin_deadline,
+                    shutdown.as_mut(),
+                )
+                .await?
                 {
+                    if pending_track.is_some() && Instant::now() >= track_deadline {
+                        return Err(track_timeout_error.into());
+                    }
                     break;
                 }
                 reported_seek = None;
@@ -782,7 +877,14 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
 }
 
 async fn run() -> AppResult {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| "arguments must be valid UTF-8")
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter();
     match args.next().as_deref() {
         None | Some("--help" | "-h") => {
             write!(io::stdout().lock(), "{USAGE}")?;
@@ -846,7 +948,27 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppResult, ServerMode, join_options, server_options};
+    use super::{AppResult, ServerMode, connection_args, join_options, server_options};
+
+    #[test]
+    fn option_values_keep_signed_offsets_and_flag_like_paths() -> AppResult {
+        let mut positional = ["127.0.0.1:0", "--track", "localhost", "--audio"]
+            .map(str::to_owned)
+            .into_iter();
+        let connection = connection_args(&mut positional)?;
+        assert_eq!(connection.room.0, "--track");
+        let options = join_options(
+            ["--audio", "--demo.wav", "--output-offset-ms", "-12"]
+                .map(str::to_owned)
+                .into_iter(),
+        )?;
+        assert_eq!(
+            options.audio.as_deref(),
+            Some(std::path::Path::new("--demo.wav"))
+        );
+        assert_eq!(options.output_offset_ms, Some(-12));
+        Ok(())
+    }
 
     #[test]
     fn checkpoint_options_allow_state_dir_in_either_order() -> AppResult {

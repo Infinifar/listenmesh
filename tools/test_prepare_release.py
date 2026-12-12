@@ -36,8 +36,8 @@ class PrepareReleaseTest(unittest.TestCase):
         self.git("commit", "-qm", "Release source")
         self.revision = self.git("rev-parse", "HEAD")
         self.git("tag", "-a", TAG, "-m", "Release")
-        self.linux_archive = f"listenmesh-cli-{self.revision[:12]}-{LINUX}.tar.gz"
-        self.windows_archive = f"listenmesh-cli-{self.revision[:12]}-{WINDOWS}.zip"
+        self.linux_archive = f"listenmesh-cli-{self.revision[:12]}-x86_64-linux-gnu.tar.gz"
+        self.windows_archive = f"listenmesh-cli-{self.revision[:12]}-x86_64-windows-msvc.zip"
         self.target = self.root / "target"
         self.output = self.root / "candidate"
         self.binaries = self.root / "binaries"
@@ -195,6 +195,12 @@ class PrepareReleaseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({path.name: path.read_bytes() for path in self.staged.iterdir()},
                          {path.name: path.read_bytes() for path in self.output.iterdir()})
+
+    def test_rejects_an_incorrect_version_tag_on_the_right_commit(self):
+        self.assemble_candidate()
+        self.bundle_candidate()
+        self.git("tag", "v99.0.0")
+        self.assert_stage_rejected("tag does not match the packaged version", "v99.0.0")
 
     def test_rejects_a_release_tag_with_the_same_version_on_another_commit(self):
         self.assemble_candidate()

@@ -52,7 +52,7 @@ class PackageCliTest(unittest.TestCase):
             result = self.package(LINUX, output)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-        prefix = f"listenmesh-cli-{REVISION[:12]}-{LINUX}"
+        prefix = f"listenmesh-cli-{REVISION[:12]}-x86_64-linux-gnu"
         archive = self.output / f"{prefix}.tar.gz"
         self.assertEqual(archive.read_bytes(), (second / archive.name).read_bytes())
         with tarfile.open(archive, "r:gz") as bundle:
@@ -72,7 +72,7 @@ class PackageCliTest(unittest.TestCase):
         result = self.package(WINDOWS)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-        prefix = f"listenmesh-cli-{REVISION[:12]}-{WINDOWS}"
+        prefix = f"listenmesh-cli-{REVISION[:12]}-x86_64-windows-msvc"
         archive = self.output / f"{prefix}.zip"
         with ZipFile(archive) as bundle:
             files = {name: bundle.read(f"{prefix}/{name}") for name in ("lmp.exe", "LICENSE-APACHE", "LICENSE-MIT")}
