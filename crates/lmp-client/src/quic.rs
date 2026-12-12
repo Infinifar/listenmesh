@@ -26,6 +26,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::session::{
     DriftCanary, DriftMeasurement, GroupSeek, Session, SessionDiagnostics, SessionError,
+    head_identity,
 };
 use crate::timeline::PlaybackSchedule;
 
@@ -317,14 +318,16 @@ impl QuicSession {
         })
         .await
         .map_err(|_| QuicClientError::HandshakeTimeout)??;
-        let head = self.snapshot().and_then(|snapshot| snapshot.queue.first());
-        if let Some(snapshot) = next.snapshot()
-            && head == snapshot.queue.first()
-            && let Some(head) = head
+        let head = self
+            .snapshot()
+            .and_then(|state| head_identity(&state.queue));
+        if let Some((entry_id, ..)) = head
+            && let Some(snapshot) = next.snapshot()
+            && head == head_identity(&snapshot.queue)
             && let Some(schedule) = self.playback_schedule()
         {
             let held = schedule.retain_announced(snapshot.timeline, self.clock.now_ns());
-            next.held_playback = Some((head.entry_id, held));
+            next.held_playback = Some((entry_id, held));
         }
         *self = next;
         Ok(())
@@ -429,7 +432,8 @@ impl QuicSession {
 
     fn held_schedule(&self) -> Option<PlaybackSchedule> {
         let (entry_id, schedule) = self.held_playback?;
-        (self.snapshot()?.queue.first()?.entry_id == entry_id).then_some(schedule)
+        let head = self.session.playable_snapshot()?.queue.first()?;
+        (head.entry_id == entry_id).then_some(schedule)
     }
 
     fn release_held_schedule(&mut self) {
@@ -437,7 +441,7 @@ impl QuicSession {
             return;
         };
         let now = self.clock.now_ns();
-        if let Some(snapshot) = self.snapshot()
+        if let Some(snapshot) = self.session.playable_snapshot()
             && snapshot
                 .queue
                 .first()

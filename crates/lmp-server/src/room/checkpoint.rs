@@ -79,6 +79,9 @@ pub(crate) struct Checkpoint {
     // Format 2 stores this alongside the version 1 payload.
     #[serde(skip)]
     pub(crate) election: ElectionCheckpoint,
+    // Optional redb suffix. Older rooms use normal speed and have no skip timer.
+    #[serde(skip)]
+    pub(crate) playback: PlaybackOptions,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -151,6 +154,7 @@ impl Room {
             active: self.active,
             pending: self.pending,
             seek: self.seek,
+            playback: self.playback,
             election: ElectionCheckpoint {
                 waiting_for_deputy: self.waiting_for_deputy,
                 joined_at: self
@@ -204,6 +208,12 @@ impl Room {
             return Err(RoomError::InvalidCheckpoint(
                 "hosted room has a deferred election",
             ));
+        }
+        if saved.playback.nominal_rate.is_stopped()
+            || !saved.playback.nominal_rate.is_valid_playback()
+            || (saved.playback.skip_at.is_some() && saved.queue.is_empty())
+        {
+            return Err(RoomError::InvalidCheckpoint("invalid playback options"));
         }
         let epoch = saved
             .epoch
@@ -287,6 +297,7 @@ impl Room {
         self.readiness_rev = saved.readiness_rev;
         self.active = saved.active;
         self.pending = saved.pending;
+        self.playback = saved.playback;
         self.seek = saved.seek;
         self.advance_time(now)?;
         self.snapshot_frame(true)?;

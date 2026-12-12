@@ -1,7 +1,27 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { applyPlaybackUpdate } from "../web/client.mjs";
 import { clientFrame, probeDatagram, serverFrame } from "../web/protocol.mjs";
+
+test("a new head waits for its timeline even after the queue is emptied and refilled", () => {
+    const first = { entry: 1n, provider: "opensubsonic:friends", id: "one" };
+    const second = { ...first, entry: 2n, id: "two" };
+    const initial = { queue: [first], queueRev: 1n, timeline: { rev: 1n, rate: 1_000_000 } };
+    const queue = (rev, ...tracks) => ({ tag: 4, rev, body: { rev, queue: tracks } });
+    const next = queue(3n, second);
+    const timeline = { tag: 3, rev: 3n, body: { rev: 3n, rate: 0 } };
+    const appended = applyPlaybackUpdate(initial, queue(2n, { ...first, duration: 5000n }, second));
+    assert.ok(!appended.awaitingTimeline);
+    const removed = applyPlaybackUpdate(initial, queue(2n));
+    for (const previous of [appended, removed]) {
+        const pending = applyPlaybackUpdate(previous, next);
+        assert.equal(pending.awaitingTimeline, true);
+        const updated = applyPlaybackUpdate(pending, timeline);
+        assert.equal(updated.awaitingTimeline, false);
+        assert.deepEqual(updated, applyPlaybackUpdate(applyPlaybackUpdate(previous, timeline), next));
+    }
+});
 
 const vectors = new URL("../crates/lmp-conformance/vectors/", import.meta.url);
 const { accepted, rejected } = JSON.parse(readFileSync(new URL("v0.json", vectors), "utf8"));

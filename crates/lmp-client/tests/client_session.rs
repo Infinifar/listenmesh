@@ -6,8 +6,8 @@ use lmp_client::session::{Session, SessionError};
 use lmp_core::codec::encode;
 use lmp_core::message::{
     ClientId, ClientMessage, Content, Envelope, Extension, HostChangeReason, HostChanged, HostMode,
-    Member, PlaybackState, ProbeReply, Profile, QueueEntry, Resync, RoomId, ServerMessage,
-    ServerRestarting, Snapshot, Timeline, Welcome,
+    Member, PlaybackState, ProbeReply, Profile, QueueChanged, QueueEntry, Resync, RoomId,
+    ServerMessage, ServerRestarting, Snapshot, Timeline, Welcome,
 };
 use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 
@@ -391,6 +391,72 @@ fn a_contiguous_host_change_updates_authority_and_rejects_the_previous_epoch() -
         session.snapshot().map(|snapshot| snapshot.timeline),
         Some(paused)
     );
+    Ok(())
+}
+
+#[test]
+fn a_replaced_queue_head_waits_for_its_own_timeline() -> TestResult {
+    let mut state = snapshot();
+    let mut session = Session::new(state.room.clone(), CLIENT);
+    welcome(&mut session, EPOCH, Rev(3), state.clone(), 3_450)?;
+    clock_reply(&mut session, EPOCH)?;
+    let mut next = state.queue[0].clone();
+    next.entry_id = 2;
+    next.content.id = "second".into();
+    // Updating advisory metadata while appending a track leaves the head active.
+    state.queue[0].content.duration_hint = Some(120_000);
+    state.queue.push(next);
+    let queue = |rev, tracks| {
+        encode(&Envelope::new(
+            EPOCH,
+            rev,
+            ServerMessage::QueueChanged(QueueChanged { rev, tracks }),
+        ))
+    };
+    session.receive(&queue(Rev(4), state.queue.clone())?, 3_550 * MS)?;
+    assert_eq!(session.position(3_600 * MS), Some(PosMs(800)));
+
+    state.queue.remove(0);
+    session.receive(&queue(Rev(5), state.queue)?, 3_610 * MS)?;
+    assert!(session.playback_schedule().is_none());
+    assert_eq!(session.position(3_620 * MS), None);
+    assert_eq!(session.playback_state(3_630 * MS), None);
+
+    let start = Timeline {
+        base_host_time: HostTime(2_000 * MS),
+        base_pos_ms: PosMs(0),
+        rate: Rate::NORMAL,
+        rev: Rev(5),
+    };
+    let frame = Envelope::new(EPOCH, start.rev, ServerMessage::Timeline(start));
+    session.receive(&encode(&frame)?, 3_650 * MS)?;
+    let schedule = session.playback_schedule().ok_or("missing track start")?;
+    assert!(schedule.at(3_999 * MS).is_none());
+    assert_eq!(session.position(3_999 * MS), None);
+    assert_eq!(session.position(4_000 * MS), Some(PosMs(0)));
+    Ok(())
+}
+
+#[test]
+fn refilling_a_cleared_queue_does_not_revive_the_old_playhead() -> TestResult {
+    let mut state = snapshot();
+    let mut session = Session::new(state.room.clone(), CLIENT);
+    welcome(&mut session, EPOCH, Rev(3), state.clone(), 3_450)?;
+    clock_reply(&mut session, EPOCH)?;
+    state.queue[0].entry_id = 2;
+    for (rev, tracks) in [(Rev(4), Vec::new()), (Rev(5), state.queue.clone())] {
+        let body = ServerMessage::QueueChanged(QueueChanged { rev, tracks });
+        session.receive(&encode(&Envelope::new(EPOCH, rev, body))?, 3_600 * MS)?;
+        assert!(session.playback_schedule().is_none());
+    }
+    state.queue_rev = Rev(5);
+    state.timeline.rev = Rev(6);
+    state.timeline.base_host_time = HostTime(2_000 * MS);
+    state.timeline.base_pos_ms = PosMs(0);
+    let body = ServerMessage::Resync(Resync { snapshot: state });
+    session.receive(&encode(&Envelope::new(EPOCH, Rev(6), body))?, 3_700 * MS)?;
+    assert_eq!(session.position(3_999 * MS), None);
+    assert_eq!(session.position(4_100 * MS), Some(PosMs(100)));
     Ok(())
 }
 

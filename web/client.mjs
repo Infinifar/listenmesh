@@ -25,6 +25,20 @@ async function closeInfo(transport) {
     return Promise.race([transport.closed, delay(500, new AbortController().signal).then(() => ({ code: null }))]);
 }
 
+// QueueChanged and Timeline can share a revision and arrive in either order.
+export function applyPlaybackUpdate(snapshot, { tag, rev, body }) {
+    if (body.rev !== rev) throw new Error("state revision differs from envelope");
+    if (tag === 3 && rev > snapshot.timeline.rev) {
+        return { ...snapshot, timeline: body, state: Number(body.rate !== 0), awaitingTimeline: false };
+    }
+    if (tag !== 4 || rev <= snapshot.queueRev) return snapshot;
+    const old = snapshot.queue[0];
+    const head = body.queue[0];
+    const removed = old && (!head || old.entry !== head.entry || old.provider !== head.provider || old.id !== head.id);
+    const awaitingTimeline = removed ? snapshot.timeline.rev < rev : snapshot.awaitingTimeline;
+    return { ...snapshot, queue: body.queue, queueRev: rev, awaitingTimeline };
+}
+
 export class RoomClient extends EventTarget {
     #stop = new AbortController();
     #identity = crypto.getRandomValues(new Uint8Array(16));
@@ -73,10 +87,11 @@ export class RoomClient extends EventTarget {
     suggest(content) { return this.#send(4, { ...content, seq: 0 }); }
     ready(buffered) { return this.#send(3, { ready: buffered !== null, buffered }); }
 
-    intent(action, position) {
+    intent(action, value) {
         if (!this.canControl || !this.#clock.estimate) throw new Error("room clock or host authority unavailable");
         const at = this.#clock.roomAt(performance.now() + 450);
-        return this.#send(5, { action, at, position });
+        const argument = action === 4 ? { rate: value } : { position: value };
+        return this.#send(5, { action, at, ...argument });
     }
 
     async #send(tag, body) {
@@ -271,11 +286,8 @@ export class RoomClient extends EventTarget {
             this.#adopt(frame, body.snapshot);
         } else if (tag >= 3 && tag <= 5) {
             if (epoch > this.#epoch || rev > this.#rev + 1n) await this.#requestSnapshot(epoch);
-            if (!this.#resync && rev > this.#rev && (tag === 3 || tag === 4)) {
-                if (body.rev !== rev) throw new Error("state revision differs from envelope");
-                this.#snapshot = tag === 3
-                    ? { ...this.#snapshot, timeline: body, state: Number(body.rate !== 0) }
-                    : { ...this.#snapshot, queue: body.queue, queueRev: rev };
+            if (!this.#resync && (tag === 3 || tag === 4)) {
+                this.#snapshot = applyPlaybackUpdate(this.#snapshot, frame);
                 this.#rev = rev;
             }
         } else if (tag === 1 || tag === 2) {

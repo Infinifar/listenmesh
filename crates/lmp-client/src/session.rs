@@ -9,7 +9,7 @@ use lmp_core::codec::{CodecError, decode};
 use lmp_core::message::{
     Caps, ClientEnvelope, ClientId, ClientMessage, ClockRequest, DRIFT_CANARY_EXTENSION, Envelope,
     Extension, Hello, HostChangeReason, HostMode, MEMBER_JOINED_EXTENSION, MEMBER_LEFT_EXTENSION,
-    Member, PROTOCOL_VERSION, PlaybackState, ProbeReply, ProbeTransport, Profile,
+    Member, PROTOCOL_VERSION, PlaybackState, ProbeReply, ProbeTransport, Profile, QueueEntry,
     RESYNC_REQUEST_EXTENSION, ReportDrift, RoomId, ServerEnvelope, ServerMessage, SetReady,
     Snapshot, Timeline, VersionRange,
 };
@@ -67,6 +67,13 @@ enum ResyncState {
     Requested,
 }
 
+// Repeated plays of the same song have different entry IDs. Metadata such
+// as a revised duration hint does not start a new play.
+pub(crate) fn head_identity(queue: &[QueueEntry]) -> Option<(u64, &str, &str)> {
+    let head = queue.first()?;
+    Some((head.entry_id, &head.content.provider, &head.content.id))
+}
+
 /// A group seek that the local media pipeline can now prepare.
 ///
 /// Keep this value with the buffering operation. Use it to report readiness so
@@ -111,6 +118,7 @@ pub struct Session {
     highest_epoch: Epoch,
     last_applied: Option<(Epoch, Rev)>,
     snapshot: Option<Snapshot>,
+    awaiting_head_timeline: bool,
     playback: Option<PlaybackTimeline>,
     probes: ProbeScheduler,
     resync: ResyncState,
@@ -131,6 +139,7 @@ impl Session {
             highest_epoch: Epoch(0),
             last_applied: None,
             snapshot: None,
+            awaiting_head_timeline: false,
             playback: None,
             probes: ProbeScheduler::new(),
             resync: ResyncState::Current,
@@ -181,6 +190,7 @@ impl Session {
     /// Prepares for a new connection while keeping the epoch and revision floor.
     pub fn rejoin(&mut self) {
         self.snapshot = None;
+        self.awaiting_head_timeline = false;
         self.playback = None;
         self.probes.reset();
         self.resync = ResyncState::Current;
@@ -208,9 +218,17 @@ impl Session {
     }
 
     /// Returns the last accepted room state, including any announced timeline.
+    /// A queue update can precede its matching timeline. Use
+    /// [`Self::playback_schedule`] to decide when to render the head.
     #[must_use]
     pub fn snapshot(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref()
+    }
+
+    pub(crate) fn playable_snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot
+            .as_ref()
+            .filter(|state| !self.awaiting_head_timeline && !state.queue.is_empty())
     }
 
     /// Returns the envelope epoch and revision of the current state, if joined.
@@ -310,8 +328,13 @@ impl Session {
                     && let Some(snapshot) = &mut self.snapshot
                     && snapshot.queue_rev < rev
                 {
-                    if snapshot.queue.first() != queue.tracks.first() {
+                    if head_identity(&snapshot.queue) != head_identity(&queue.tracks) {
                         self.playback = None;
+                        // A removed head's timeline is stale even across an empty
+                        // queue. A Timeline at this same revision may already exist.
+                        if !snapshot.queue.is_empty() {
+                            self.awaiting_head_timeline = snapshot.timeline.rev < rev;
+                        }
                     }
                     snapshot.queue = queue.tracks;
                     snapshot.queue_rev = rev;
@@ -543,16 +566,19 @@ impl Session {
     }
 
     /// Captures the known playback schedule for device presentation times.
-    /// Returns `None` until both the room clock and a track are known.
+    /// Returns `None` until the room clock and the current track's timeline are known.
     #[must_use]
     pub fn playback_schedule(&self) -> Option<PlaybackSchedule> {
         let estimate = self.probes.estimate()?;
         if let Some(playback) = &self.playback {
             return Some(playback.schedule_for_media(estimate));
         }
-        let snapshot = self.snapshot.as_ref()?;
-        (!snapshot.queue.is_empty())
-            .then(|| PlaybackSchedule::starting(snapshot.timeline, snapshot.state, estimate))
+        let snapshot = self.playable_snapshot()?;
+        Some(PlaybackSchedule::starting(
+            snapshot.timeline,
+            snapshot.state,
+            estimate,
+        ))
     }
 
     /// Returns playback state at the current local clock reading.
@@ -686,7 +712,7 @@ impl Session {
             self.advance_playback(local_now_ns, &estimate);
         }
         if let Some(previous) = &self.snapshot {
-            if previous.queue.first() != snapshot.queue.first() {
+            if head_identity(&previous.queue) != head_identity(&snapshot.queue) {
                 self.playback = None;
             } else if (previous.timeline != snapshot.timeline || previous.state != snapshot.state)
                 && let Some(playback) = &mut self.playback
@@ -695,6 +721,7 @@ impl Session {
             }
         }
         self.snapshot = Some(snapshot);
+        self.awaiting_head_timeline = false;
         self.highest_epoch = epoch;
         self.last_applied = Some((epoch, rev));
         self.resync = ResyncState::Current;
@@ -723,6 +750,7 @@ impl Session {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.timeline = timeline;
             snapshot.state = state_from_rate(timeline);
+            self.awaiting_head_timeline = false;
         }
         if let Some(playback) = &mut self.playback {
             playback.schedule(timeline);
@@ -734,9 +762,8 @@ impl Session {
         if let Some(playback) = &self.playback {
             return playback.next_transition_at(&estimate);
         }
-        let snapshot = self.snapshot.as_ref()?;
-        (!snapshot.queue.is_empty())
-            .then(|| estimate.room_to_local(snapshot.timeline.base_host_time))
+        let snapshot = self.playable_snapshot()?;
+        Some(estimate.room_to_local(snapshot.timeline.base_host_time))
     }
 
     pub(crate) fn activate_playback(&mut self, local_now_ns: u64) -> bool {
@@ -749,8 +776,7 @@ impl Session {
         if let Some(playback) = &mut self.playback {
             return playback.activate_due(local_now_ns, estimate);
         }
-        if let Some(snapshot) = &self.snapshot
-            && !snapshot.queue.is_empty()
+        if let Some(snapshot) = self.playable_snapshot()
             && estimate.room_to_local(snapshot.timeline.base_host_time) <= local_now_ns
         {
             self.playback = Some(PlaybackTimeline::with_state(

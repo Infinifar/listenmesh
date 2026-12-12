@@ -9,7 +9,7 @@ use lmp_core::message::{
     HostMode, Intent, PROTOCOL_VERSION, PlayAction, Probe, ProbeTransport, Profile, RoomId,
     ServerEnvelope, ServerMessage, SetReady, Suggest, VersionRange,
 };
-use lmp_core::time::{Epoch, HostTime, PosMs, Rev};
+use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 use lmp_server::room::{Room, RoomConfig, RoomInput};
 
 const HOST: ClientId = ClientId([1; 16]);
@@ -74,6 +74,14 @@ fn suggest(from: ClientId, rev: Rev, track_id: String, sequence: u32) -> RoomInp
         }),
         1_000 + u64::from(sequence),
     )
+}
+
+fn host_action(action: PlayAction, rev: Rev, now: u64, at: u64) -> RoomInput {
+    let intent = Intent {
+        action,
+        at_host_time: Some(HostTime(at)),
+    };
+    message(HOST, Epoch(0), rev, ClientMessage::Intent(intent), now)
 }
 
 fn submit(inbox: &SyncSender<RoomInput>, room: &mut Room, input: RoomInput) {
@@ -418,6 +426,122 @@ fn bounded_inbox_returns_the_input_when_it_is_full() {
         panic!("retried guest must receive a Welcome: {guest_welcome:?}");
     };
     assert_eq!(welcome.snapshot.members.len(), 2);
+}
+
+#[test]
+fn skip_next_switches_at_the_anchor_and_invalidates_old_readiness() {
+    let (inbox, mut room, rev) = established_pair(8);
+    for (seq, id) in [(0, "first"), (1, "second")] {
+        submit(&inbox, &mut room, suggest(HOST, rev, id.into(), seq));
+    }
+    let rev = room.snapshot().queue_rev;
+    submit(
+        &inbox,
+        &mut room,
+        host_action(PlayAction::Play, rev, 2_000, 2_000),
+    );
+    let ready = ClientMessage::SetReady(SetReady {
+        ready: true,
+        buffered_until: Some(PosMs(8_000)),
+    });
+    let report = message(GUEST, Epoch(0), rev, ready.clone(), 3_000);
+    submit(&inbox, &mut room, report);
+    let before = room.snapshot();
+    let skip = host_action(
+        PlayAction::SkipNext,
+        before.timeline.rev,
+        4_000,
+        1_000_000_000,
+    );
+    submit(&inbox, &mut room, skip);
+    submit(
+        &inbox,
+        &mut room,
+        RoomInput::Tick {
+            now: HostTime(999_999_999),
+        },
+    );
+    assert_eq!(room.snapshot(), before);
+    while room.pop_for(GUEST).is_some() {}
+
+    submit(
+        &inbox,
+        &mut room,
+        RoomInput::Tick {
+            now: HostTime(1_200_000_000),
+        },
+    );
+    let next = room.snapshot();
+    assert_eq!(next.queue, before.queue[1..]);
+    assert_eq!(next.timeline.base_pos_ms, PosMs(0));
+    assert_eq!(next.timeline.base_host_time, HostTime(1_000_000_000));
+    assert_eq!(next.timeline.rate, Rate::NORMAL);
+    assert_eq!(next.timeline.rev, next.queue_rev);
+    assert!(
+        next.members
+            .iter()
+            .all(|m| !m.ready && m.buffered_until.is_none())
+    );
+    let frame = read(&take(&mut room, GUEST));
+    assert_eq!(frame.rev, next.queue_rev);
+    assert!(matches!(frame.body, ServerMessage::Resync(update) if update.snapshot == next));
+    let late_report = message(GUEST, Epoch(0), before.timeline.rev, ready, 1_200_000_001);
+    submit(&inbox, &mut room, late_report);
+    assert_eq!(room.snapshot(), next);
+
+    let last = host_action(
+        PlayAction::SkipNext,
+        next.queue_rev,
+        1_300_000_000,
+        1_300_000_000,
+    );
+    submit(&inbox, &mut room, last);
+    let empty = room.snapshot();
+    assert!(empty.queue.is_empty());
+    assert_eq!(empty.timeline.rate, Rate::ZERO);
+    assert_eq!(empty.timeline.base_pos_ms, PosMs(0));
+}
+
+#[test]
+fn set_rate_anchors_progress_and_survives_pause_and_play() {
+    let (inbox, mut room, rev) = established_pair(8);
+    submit(&inbox, &mut room, suggest(HOST, rev, "song".into(), 0));
+    let rev = room.snapshot().queue_rev;
+    let play = host_action(PlayAction::Play, rev, 1_000_000, 1_000_000);
+    submit(&inbox, &mut room, play);
+    let playing = room.snapshot();
+    for rate in [Rate::ZERO, Rate(249_999), Rate(4_000_001)] {
+        let invalid = host_action(
+            PlayAction::SetRate { rate },
+            playing.timeline.rev,
+            2_000_000,
+            2_000_000,
+        );
+        submit(&inbox, &mut room, invalid);
+        assert_eq!(room.snapshot(), playing);
+    }
+    let rate = Rate(1_500_000);
+    let change = host_action(
+        PlayAction::SetRate { rate },
+        playing.timeline.rev,
+        2_000_000,
+        101_000_000,
+    );
+    submit(&inbox, &mut room, change);
+    let fast = room.snapshot().timeline;
+    assert_eq!(fast.rate, rate);
+    assert_eq!(fast.base_host_time, HostTime(101_000_000));
+    assert_eq!(fast.base_pos_ms, PosMs(100));
+    let pause = host_action(PlayAction::Pause, fast.rev, 201_000_000, 201_000_000);
+    submit(&inbox, &mut room, pause);
+    let paused = room.snapshot().timeline;
+    assert_eq!(paused.rate, Rate::ZERO);
+    assert_eq!(paused.base_pos_ms, PosMs(250));
+    let resume = host_action(PlayAction::Play, paused.rev, 501_000_000, 501_000_000);
+    submit(&inbox, &mut room, resume);
+    let resumed = room.snapshot().timeline;
+    assert_eq!(resumed.rate, rate);
+    assert_eq!(resumed.base_pos_ms, paused.base_pos_ms);
 }
 
 #[test]
