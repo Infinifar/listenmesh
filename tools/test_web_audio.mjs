@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import test from "node:test";
 import { RoomAudio } from "../web/audio.mjs";
+import { OpenSubsonic } from "../web/opensubsonic.mjs";
 
 globalThis.crypto ??= webcrypto;
 
@@ -29,6 +30,81 @@ class OutputContext extends EventTarget {
         return source;
     }
 }
+
+const options = { server: "https://example.org/music", library: "friends", apiKey: "private+key" };
+const id = "曲目+1/&id=other";
+const song = () => Response.json({ "subsonic-response": { status: "ok", song: { id } } });
+const stream = () => new Response("fixture", { headers: { "Content-Type": "audio/wav" } });
+
+test("music requests use only local settings and the exact song ID", async t => {
+    const requests = [];
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+        requests.push(url.toString());
+        assert.equal(init.method, "POST");
+        assert.equal(init.redirect, "error");
+        assert.equal(init.credentials, "omit");
+        assert.deepEqual(init.body.getAll("id"), [id]);
+        assert.equal(init.body.get("apiKey"), options.apiKey);
+        assert.equal(init.body.has("u"), false);
+        if (requests.length === 1) return song();
+        assert.equal(init.body.get("format"), "raw");
+        return stream();
+    });
+    const music = new OpenSubsonic(options);
+    const reference = music.reference(id);
+    assert.deepEqual(reference, { provider: "opensubsonic:friends", id, duration: null, fingerprint: null });
+    await assert.rejects(music.open({ ...reference, provider: "opensubsonic:elsewhere" }), /library/i);
+    assert.equal(requests.length, 0);
+    const response = await music.open({ ...reference, server: "https://untrusted.invalid" });
+    assert.equal(await response.text(), "fixture");
+    assert.deepEqual(requests, ["https://example.org/music/rest/getSong.view", "https://example.org/music/rest/stream.view"]);
+});
+
+test("invalid settings, access failures and wrong tracks do not reach the decoder", async t => {
+    for (const server of ["http://example.org", "https://u:p@music.test", "https://music.test/?apiKey=a"]) {
+        assert.throws(() => new OpenSubsonic({ ...options, server }));
+    }
+    const music = new OpenSubsonic(options);
+    const reference = music.reference(id);
+    const responses = [
+        Response.json({ "subsonic-response": { status: "failed", error: { code: 44, message: options.apiKey } } }),
+        Response.json({ "subsonic-response": { status: "ok", song: { id: "wrong" } } }),
+        song(), Response.json({ "subsonic-response": { status: "failed" } }),
+        song(), new Response("<error/>", { headers: { "Content-Type": "application/xml" } }),
+        song(), new Response(null, { status: 403 }),
+    ];
+    t.mock.method(globalThis, "fetch", async () => responses.shift());
+    for (const pattern of [/44/, /song ID/i, /audio/i, /audio/i, /403/]) {
+        await assert.rejects(music.open(reference), error => pattern.test(error.message) && !error.message.includes(options.apiKey));
+    }
+    assert.equal(responses.length, 0);
+});
+
+test("remote audio is ready only for the configured song and a running audio context", async t => {
+    const responses = [song(), stream()];
+    t.mock.method(globalThis, "fetch", async () => responses.shift());
+    const music = new OpenSubsonic(options);
+    const ready = [];
+    const track = { ...music.reference(id), entry: 1n };
+    const client = Object.assign(new EventTarget(), {
+        transport: "WebSocket", version: { epoch: 1n }, clock: {},
+        snapshot: { queue: [track], queueRev: 1n, state: 0 },
+        async ready(duration) { ready.push(duration); },
+    });
+    const context = new OutputContext();
+    const player = new RoomAudio(client, context);
+    await player.loadSong(music, track);
+    assert.deepEqual(player.content, { ...music.reference(id), duration: 60_000n });
+    assert.equal(player.matching, true);
+    context.state = "suspended";
+    context.dispatchEvent(new Event("statechange"));
+    context.state = "running";
+    context.dispatchEvent(new Event("statechange"));
+    client.snapshot.queue = [{ ...track, provider: "opensubsonic:elsewhere" }];
+    client.dispatchEvent(new Event("update"));
+    assert.equal(player.matching, false);
+    assert.deepEqual(ready, [60_000n, null, 60_000n, null]);
+});
 
 async function playing(rate = 1_000_000) {
     const context = new OutputContext();

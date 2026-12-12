@@ -14,6 +14,11 @@ The v0.1.0 [native CLI](crates/lmp-cli/README.md) and [browser demo](web/README.
 use matching local files on each device. The CLI plays WAV, FLAC and MP3 files,
 and the browser demo connects over WebTransport or WebSocket.
 
+The browser demo in this checkout also supports
+[OpenSubsonic and Navidrome](docs/opensubsonic.md). Share a library alias and
+song ID in the room. Each listener uses their own API key to fetch and decode
+the song before playback. Audio and credentials stay out of the room.
+
 ## Run the CLI
 
 Download the Linux or Windows x86-64 archive from the
@@ -29,6 +34,9 @@ for checking the downloads. To start or join a room, follow the
 - **Rust** — Install [`lmp-core` 0.1.0](https://crates.io/crates/lmp-core/0.1.0)
   with `cargo add lmp-core@0.1.0`. The [Rust guide](crates/lmp-core/README.md)
   covers the wire codec, clocks, timeline projection and drift correction.
+- **Music apps** — See the [OpenSubsonic adapter](web/opensubsonic.mjs),
+  [Rust track mapping](docs/opensubsonic.md#rust-room-integration) and
+  [two-user Navidrome walkthrough](docs/opensubsonic.md#try-it-with-navidrome).
 - **Swift and Kotlin** — Build the UniFFI bindings from source and follow the
   [SDK guide](sdk/README.md) for desktop, iOS and Android integration.
 

@@ -7,7 +7,8 @@ audio device. Use `--audio` with a 16-bit PCM WAV, FLAC or MP3 file with one or
 two channels between 8 and 192 kHz. `--wav` is an alias. The source file may use
 up to 256 MiB and the decoded PCM may use up to 512 MiB. The host publishes a
 SHA-256 fingerprint in the track reference. Each audio client checks its copy
-and keeps the audio local.
+and keeps the audio local. For song IDs, use the
+[OpenSubsonic browser example](../../docs/opensubsonic.md).
 
 The current native binding uses the `lmp/0.1` ALPN for padded clock probes.
 Build both the server and joining clients from a compatible revision.
@@ -89,6 +90,15 @@ request real-time playback scheduling via RTKit. If the request is denied,
 playback continues and the exit summary shows `realtime_denied=true`.
 
 ## Restart a room
+
+`--track` starts playback only when joining as host with an empty queue.
+When a saved room already contains a song, omit `--track` and supply its matching
+local file. The native player follows room speeds from 0.25× to 4× through
+resampling, which changes pitch. Slew statistics measure only drift correction.
+
+Back up the private state directory before upgrading. The current server reads
+older checkpoints. Older binaries cannot read records saved with a non-default
+nominal speed or a scheduled skip.
 
 Use a fixed listening address and a private state directory when starting the
 server. Keep any configured join token and use the same command on restart.

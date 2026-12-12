@@ -14,6 +14,7 @@ export class RoomAudio {
     #current = null;
     #pending = null;
     #ready = null;
+    #loading = null;
     #update = () => this.#synchronize();
 
     constructor(client, context = new AudioContext({ latencyHint: "interactive" })) {
@@ -27,29 +28,48 @@ export class RoomAudio {
 
     get matching() {
         const track = this.#client.snapshot?.queue[0];
-        return this.#file !== null && track?.provider === "local" && track.fingerprint?.algorithm === "sha256" &&
-            hex(track.fingerprint.value) === this.#file.digest;
+        if (!track || track.provider !== this.content?.provider) return false;
+        if (track.provider !== "local") return track.id === this.content.id && track.fingerprint == null;
+        return track.fingerprint?.algorithm === "sha256" && hex(track.fingerprint.value) === this.#file.digest;
     }
 
-    async load(file) {
-        await this.#context.resume();
-        const input = await file.arrayBuffer();
-        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
-        const buffer = await this.#context.decodeAudioData(input);
-        this.#stop();
-        this.#ready = null;
-        this.#file = {
-            buffer, digest: hex(digest),
-            content: {
-                provider: "local", id: file.name,
-                duration: BigInt(Math.floor(buffer.duration * 1_000)),
-                fingerprint: { algorithm: "sha256", value: digest },
-            },
-        };
-        this.#synchronize();
+    load(file) {
+        return this.#load(async () => {
+            const input = await file.arrayBuffer();
+            const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
+            const content = { provider: "local", id: file.name, fingerprint: { algorithm: "sha256", value: digest } };
+            return { input, digest: hex(digest), content };
+        });
+    }
+
+    loadSong(music, track) {
+        return this.#load(async signal => {
+            const response = await music.open(track, { signal });
+            return { input: await response.arrayBuffer(), content: music.reference(track.id) };
+        });
+    }
+
+    async #load(read) {
+        this.#loading?.abort();
+        const request = this.#loading = new AbortController();
+        try {
+            await this.#context.resume();
+            const { input, digest, content } = await read(request.signal);
+            request.signal.throwIfAborted();
+            const buffer = await this.#context.decodeAudioData(input);
+            request.signal.throwIfAborted();
+            this.#stop();
+            this.#ready = null;
+            content.duration = BigInt(Math.floor(buffer.duration * 1_000));
+            this.#file = { buffer, digest, content };
+            this.#synchronize();
+        } finally {
+            if (this.#loading === request) this.#loading = null;
+        }
     }
 
     async close() {
+        this.#loading?.abort();
         this.#client.removeEventListener("update", this.#update);
         this.#context.removeEventListener("statechange", this.#stateChanged);
         this.#stop();
@@ -71,19 +91,19 @@ export class RoomAudio {
         const snapshot = client.snapshot;
         if (!snapshot) return;
         const track = snapshot.queue[0];
-        const matching = this.matching;
+        const ready = this.matching && this.#context.state === "running";
         if (client.transport && track) {
-            const readied = `${client.version.epoch}/${snapshot.queueRev}/${snapshot.state === 2 ? snapshot.timeline.rev : "ready"}/${matching}`;
+            const readied = `${client.version.epoch}/${snapshot.queueRev}/${snapshot.state === 2 ? snapshot.timeline.rev : "ready"}/${ready}`;
             if (readied !== this.#ready) {
                 this.#ready = readied;
-                client.ready(matching ? this.#file.content.duration : null).catch(() => {
+                client.ready(ready ? this.#file.content.duration : null).catch(() => {
                     if (this.#ready === readied) this.#ready = null;
                 });
             }
         } else {
             this.#ready = null;
         }
-        if (!matching || this.#context.state !== "running") {
+        if (!ready || snapshot.awaitingTimeline) {
             this.#stop();
             return;
         }

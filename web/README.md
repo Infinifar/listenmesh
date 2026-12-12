@@ -21,10 +21,19 @@ trailing slash.
 Allow UDP and TCP on the published port for both transports. Use `--ws-only`
 to serve the TCP listener alone. The page shows the transport the browser
 selected. Open the page on each client. Enter the server's HTTPS origin and
-the room name. Load the same audio file in both browsers, queue it once, and
-use the host's playback controls. Audio bytes stay on each device. A client
-matches the current track by SHA-256 before it plays. If the room server uses
-`--join-token-file`, select a private copy of that 32-byte file before joining.
+the room name. If the room server uses `--join-token-file`, select a private
+copy of that 32-byte file before joining.
+
+- For local files, load the same audio file in both browsers and queue it once.
+  Each player checks the SHA-256 fingerprint before playback.
+- For [OpenSubsonic or Navidrome](../docs/opensubsonic.md), use the same library
+  alias and separate API keys. The host enters a song ID, loads the song and
+  adds it to the queue. Listeners leave the ID blank and click **Load song**.
+  The demo fetches and decodes one complete song per device.
+
+Check the ready count, then use the host's controls. **Next** removes the
+current entry. **Set speed** works during playback and changes pitch as well
+as speed. The room carries only control data and track references.
 
 The audio player slews by up to ±0.005× from the room rate. It seeks after
 three consecutive errors from 12 ms to below 220 ms, or one error of at least
@@ -46,6 +55,10 @@ WebSocket recovery from a dropped and a silent TCP link. A separate case
 drops only a playing guest's UDP path and checks that it recovers the same
 membership and timeline over WebSocket within 10 seconds while the host
 stays connected.
+
+The default test also runs two browsers against a local OpenSubsonic fixture
+and verifies separate authenticated requests, playback, speed changes and
+skipping the track. It uses Python 3 to generate a WAV fixture.
 
 `--audio` uses the demo page in two Chromium processes and records their
 outputs in one stereo PipeWire capture. It checks late join, pause and resume,

@@ -11,6 +11,12 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Added
 
+- The browser demo can load a shared OpenSubsonic song ID from Navidrome
+  or another compatible server. Each device uses its own API key. See the
+  [integration examples](docs/opensubsonic.md).
+- Browser controls for skipping and changing playback speed. Native audio
+  follows the room rate through resampling.
+
 - Cargo workspace with `lmp-core`, `lmp-server`, `lmp-client`, `lmp-conformance`
   and `lmp-cli`; pinned toolchain, shared lints, rustfmt and clippy configuration.
 - CI: `fmt --check`, `clippy -D warnings`, tests on Linux/macOS/Windows,
@@ -122,6 +128,15 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   advertise support. Other clients receive a complete room snapshot.
 
 ### Fixed
+
+- The server now handles scheduled skips and rate changes. Pause and restart
+  preserve the nominal speed. Back up room state before upgrading because old
+  binaries cannot read records with a non-default speed or pending skip.
+- Clients wait for a new timeline after the queue head changes. A suspended
+  browser audio context no longer reports readiness.
+- The browser listener retries ephemeral TCP/UDP port collisions.
+- The CLI catches missing option values and invalid UTF-8 arguments and
+  refuses to start `--track` over an existing queue.
 
 - `serve`, `serve-web` and `serve-node` report the first invalid option in command-line
   order. Required combinations such as checkpoint options with `--state-dir` are

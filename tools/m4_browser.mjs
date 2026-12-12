@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { connect, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { text } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -348,7 +349,87 @@ async function joinDemo(page, transport = "WebSocket") {
     await status.waitFor();
     const actual = await status.textContent();
     assert.ok(actual.startsWith(`${transport} ·`), `expected ${transport}, saw ${actual}`);
-    await page.getByLabel("Local audio file").setInputFiles(fixture);
+}
+
+async function openSubsonicPlayback(origin, pin, hash) {
+    const song = { id: "demo-song", title: "Marker tones", duration: 40, suffix: "wav" };
+    const wav = await readFile(fixture);
+    const calls = [];
+    const music = createServer(async (request, response) => {
+        response.setHeader("Access-Control-Allow-Origin", origin);
+        const params = new URLSearchParams(await text(request));
+        const apiKey = params.get("apiKey");
+        if (request.method !== "POST" || !["host-key", "guest-key"].includes(apiKey) || params.get("id") !== song.id) {
+            return response.writeHead(400).end();
+        }
+        calls.push([apiKey, request.url]);
+        if (request.url === "/music/rest/getSong.view") {
+            response.writeHead(200, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ "subsonic-response": { status: "ok", version: "1.16.1", song } }));
+        } else if (request.url === "/music/rest/stream.view" && params.get("format") === "raw") {
+            response.writeHead(200, { "Content-Type": "audio/wav" }).end(wav);
+        } else {
+            response.writeHead(404).end();
+        }
+    });
+    listeners.push(music);
+    music.listen(0, "127.0.0.1");
+    await once(music, "listening");
+    const server = await serve(origin, "opensubsonic");
+    const hostBrowser = await launch(pin);
+    const guestBrowser = await launch(pin);
+    const host = await demoPage(hostBrowser, origin, server.url, hash);
+    const guest = await demoPage(guestBrowser, origin, server.url, hash);
+    for (const [page, apiKey] of [[host.page, "host-key"], [guest.page, "guest-key"]]) {
+        await joinDemo(page, "WebTransport");
+        // Observe the real Web Audio start time without a sound card or loopback recorder.
+        await page.evaluate(() => {
+            const start = AudioBufferSourceNode.prototype.start;
+            AudioBufferSourceNode.prototype.start = function (when, ...args) {
+                start.call(this, when, ...args);
+                window.testPlaybackStart = { context: this.context, when, rate: this.playbackRate.value };
+            };
+        });
+        await page.locator("#music summary").click();
+        await page.locator("#server").fill(`http://127.0.0.1:${music.address().port}/music`);
+        await page.locator("#library").fill("friends");
+        await page.locator("#api-key").fill(apiKey);
+    }
+    await host.page.locator("#song-id").fill(song.id);
+    await host.page.locator("#load-song").click();
+    await host.page.locator("#add").click();
+    await guest.page.locator("#track").filter({ hasText: song.id }).filter({ hasText: "Load" }).waitFor();
+    assert.equal(await guest.page.locator("#song-id").inputValue(), "");
+    await guest.page.locator("#load-song").click();
+    for (const { page } of [host, guest]) {
+        await page.waitForFunction(id => document.querySelector("#track").textContent === id, song.id);
+    }
+    assert.deepEqual(calls, ["host-key", "guest-key"].flatMap(apiKey => [
+        [apiKey, "/music/rest/getSong.view"], [apiKey, "/music/rest/stream.view"],
+    ]));
+    await host.page.locator("#status").filter({ hasText: "2 ready" }).waitFor();
+    await host.page.locator("#play").click();
+    for (const rate of [1, 1.5]) {
+        if (rate !== 1) {
+            await host.page.locator("#rate").selectOption(String(rate));
+            await host.page.locator("#set-rate").click();
+        }
+        for (const { page } of [host, guest]) {
+            await page.waitForFunction(rate => window.testPlaybackStart?.rate === rate &&
+                window.testPlaybackStart.context.currentTime >= window.testPlaybackStart.when, rate);
+        }
+    }
+    await host.page.locator("#skip").click();
+    for (const { page } of [host, guest]) {
+        await page.locator("#track").filter({ hasText: "add it to the queue" }).waitFor();
+        assert.equal(await page.locator("#error").isVisible(), false);
+        await page.locator("#leave").click();
+        assert.equal(await page.locator("#api-key").inputValue(), "");
+    }
+    assert.deepEqual([...host.errors, ...guest.errors], []);
+    console.log("Two browsers used separate OpenSubsonic keys, played the same song at 1× and 1.5× and skipped it.");
+    await Promise.all([hostBrowser.close(), guestBrowser.close()]);
+    assert.equal(await stop(server.process), 0);
 }
 
 function checkAudioContinuity(recording, first, last) {
@@ -398,6 +479,7 @@ async function playback(origin, pin, hash) {
     const host = hostPeer.page;
     const guest = guestPeer.page;
     await joinDemo(host);
+    await host.getByLabel("Local audio file").setInputFiles(fixture);
     await host.getByRole("button", { name: "Add to queue" }).click();
     const play = host.getByRole("button", { name: "Play", exact: true });
     await play.click();
@@ -406,6 +488,7 @@ async function playback(origin, pin, hash) {
     let cutAt;
     const lateJoin = delay(1500).then(async () => {
         await joinDemo(guest, audioFallback ? "WebTransport" : "WebSocket");
+        await guest.getByLabel("Local audio file").setInputFiles(fixture);
         await guest.getByText("marker.wav", { exact: true }).waitFor();
         if (cutUdp) {
             await delay(2_500);
@@ -453,7 +536,7 @@ const pages = createServer(async (request, response) => {
     try {
         const html = request.url === "/";
         const path = html ? join(root, "web/index.html") :
-            /^\/(?:app|protocol|transport|clock|client|audio)\.mjs$/.test(request.url) ? join(root, "web", request.url) : null;
+            /^\/(?:app|protocol|transport|clock|client|audio|opensubsonic)\.mjs$/.test(request.url) ? join(root, "web", request.url) : null;
         if (!path) return response.writeHead(404).end();
         response.setHeader("Content-Type", html ? "text/html; charset=utf-8" : "text/javascript");
         response.end(await readFile(path));
@@ -475,12 +558,11 @@ try {
     const origin = `http://127.0.0.1:${pages.address().port}`;
     await negotiation(origin, pin, hash);
     await liveFallback(origin, pin, hash);
-    if (audio) {
-        const args = [helper, "make-fixture", fixture, "--seconds", "40"];
-        if (audioFallback) args.push("--continuous");
-        execFileSync("python3", args);
-        await playback(origin, pin, hash);
-    }
+    const args = [helper, "make-fixture", fixture, "--seconds", "40"];
+    if (audioFallback) args.push("--continuous");
+    execFileSync("python3", args);
+    await openSubsonicPlayback(origin, pin, hash);
+    if (audio) await playback(origin, pin, hash);
 } finally {
     await Promise.allSettled(browsers.map(browser => browser.close()));
     await Promise.allSettled([...children].map(stop));
