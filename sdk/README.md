@@ -143,6 +143,13 @@ and extension payloads, use `contentEquals` to compare the byte arrays.
 Epochs, revisions, and nanosecond timestamps retain their full unsigned width
 in both SDKs.
 
+### Android playback with OpenSubsonic or Navidrome
+
+The [Android player example](android/README.md) turns an accepted room snapshot
+into scheduled local playback. Each device signs in to its own music account,
+buffers the current and next songs, and reports readiness using the Kotlin SDK.
+The example runs in the Android instrumentation test.
+
 ## Run the language tests
 
 With Swift on the path, or Kotlin and Java on the path plus the JNA JAR

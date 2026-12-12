@@ -183,6 +183,7 @@ def test_app(adb, apk, api, abi, output, env):
             log.write(report)
             summary = expected_summary()
             expected = {"INSTRUMENTATION_CODE: -1", f"INSTRUMENTATION_RESULT: sdk={api}",
+                        "INSTRUMENTATION_RESULT: player=streaming, scheduled playback, seek and preload passed",
                         f"INSTRUMENTATION_RESULT: summary={summary}"}
             if not expected.issubset(report.splitlines()):
                 raise ValueError(f"Android API {api}, {abi} failed instrumentation:\n{report}")

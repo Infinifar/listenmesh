@@ -1,0 +1,189 @@
+package io.github.infinifar.listenmesh.verification
+
+import android.app.Instrumentation
+import android.os.SystemClock
+import io.github.infinifar.listenmesh.*
+import io.github.infinifar.listenmesh.example.OpenSubsonicAccount
+import io.github.infinifar.listenmesh.example.RoomPlayer
+import io.github.infinifar.listenmesh.example.StreamingSource
+import java.io.Closeable
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.sin
+
+internal fun runPlayerSmoke(app: Instrumentation) {
+    checkStreamingSource(app)
+    FixtureServer().use { server ->
+        LocalClock().use { local ->
+            RoomClockEstimator().use { clock ->
+                val t = local.nowNs()
+                clock.addProbeReply(ProbeReply(1u, t, t + 1_000uL, t + 1_000uL), t + 2_000uL, ProbeTransport.DATAGRAM)
+                val account = OpenSubsonicAccount(server.url, "test", "test-key")
+                val first = QueueEntry(1uL, account.reference("one"), null)
+                val second = QueueEntry(2uL, account.reference("two"), null)
+                val queue = listOf(first, second)
+                var report: ClientEnvelope? = null
+                var error: String? = null
+                val ended = mutableListOf<ULong>()
+                lateinit var player: RoomPlayer
+                app.runOnMainSync {
+                    player = RoomPlayer(app.targetContext.cacheDir, account, local, clock,
+                        { report = decodeClientEnvelope(encodeClientEnvelope(it)) }, { error = it }, { ended.add(it) })
+                }
+                fun update(rev: ULong, state: PlaybackState, ms: ULong = 0uL, entries: List<QueueEntry> = queue,
+                           at: ULong = local.nowNs(), speed: UInt = 1_000_000u) {
+                    val rate = if (state == PlaybackState.PLAYING) speed else 0u
+                    val snapshot = Snapshot("room", Profile.CONTROL_ONLY, HostMode.SINGLE_HOST, null, state,
+                        Timeline(at, ms, rate, rev), entries, rev, emptyList())
+                    app.runOnMainSync { player.update(1uL, rev, snapshot) }
+                }
+                fun ready(rev: ULong) = report?.revision == rev &&
+                    (report?.body as? ClientMessage.SetReady)?.v1?.ready == true
+                fun await(label: String, condition: () -> Boolean) {
+                    val deadline = SystemClock.elapsedRealtime() + 8_000
+                    while (SystemClock.elapsedRealtime() < deadline) {
+                        var done = false
+                        app.runOnMainSync { done = condition() }
+                        if (done) return
+                        check(error == null) { "$label failed: $error" }
+                        SystemClock.sleep(20)
+                    }
+                    error("Timeout waiting for $label")
+                }
+                try {
+                    update(2uL, PlaybackState.PAUSED)
+                    await("both decoders") { ready(2uL) && player.nextPrepared }
+                    val start = local.nowNs() + 500_000_000uL
+                    update(3uL, PlaybackState.PLAYING, at = start)
+                    SystemClock.sleep(100)
+                    await("future start") { !player.isPlaying && local.nowNs() < start }
+                    await("playing before EOF") {
+                        player.isPlaying && (player.positionMs ?: 0) > 120 && !player.fullyDownloaded
+                    }
+                    server.finishStream.countDown()
+                    update(4uL, PlaybackState.SUSPENDING, 2_000uL)
+                    await("group seek") { ready(4uL) && !player.isPlaying && player.positionMs in 1_950..2_050 }
+                    update(5uL, PlaybackState.PLAYING, ms = 500uL, entries = listOf(second), speed = 1_250_000u)
+                    await("next track") {
+                        ready(5uL) && player.isPlaying && player.positionMs in 550..1_500 &&
+                            player.playbackSpeed in 1.24f..1.26f
+                    }
+                    await("decoder completion") { ended == listOf(2uL) }
+                    check(server.streams.get() == 2)
+                    val foreign = first.copy(content = first.content.copy(provider = "opensubsonic:other"))
+                    update(6uL, PlaybackState.PAUSED, entries = listOf(foreign))
+                    await("foreign library rejected") { error != null && !player.isPlaying && report?.revision == 6uL }
+                    check(server.requests.get() == 4 && !ready(6uL))
+                } finally {
+                    app.runOnMainSync { player.close() }
+                }
+            }
+        }
+    }
+}
+
+private fun checkStreamingSource(app: Instrumentation) {
+    val cache = app.targetContext.cacheDir
+    StreamingSource(cache).use { source ->
+        val bytes = byteArrayOf(1, 2, 3)
+        source.receive(bytes.inputStream(), -1) { check(source.size == -1L) }
+        val result = ByteArray(3)
+        check(source.size == 3L && source.readAt(1, result, 0, 3) == 2)
+        check(result.contentEquals(byteArrayOf(2, 3, 0)) && source.readAt(3, result, 0, 3) == -1)
+    }
+    val executor = Executors.newSingleThreadExecutor()
+    try {
+        StreamingSource(cache).use { source ->
+            val entered = CountDownLatch(1)
+            val stopped = executor.submit<Boolean> {
+                entered.countDown()
+                try {
+                    source.readAt(0, ByteArray(1), 0, 1)
+                    false
+                } catch (_: IOException) {
+                    true
+                }
+            }
+            check(entered.await(2, TimeUnit.SECONDS))
+            source.close()
+            check(stopped.get(2, TimeUnit.SECONDS))
+        }
+    } finally {
+        executor.shutdownNow()
+    }
+}
+
+/** A synthetic HTTP music server. Hold back the first song's tail until playback advances. */
+private class FixtureServer : Closeable {
+    private val socket = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+    private val executor = Executors.newFixedThreadPool(3)
+    val url = "http://127.0.0.1:${socket.localPort}/music"
+    val streams = AtomicInteger()
+    val requests = AtomicInteger()
+    val finishStream = CountDownLatch(1)
+
+    init {
+        executor.submit {
+            while (!socket.isClosed) {
+                val peer = socket.accept()
+                executor.submit { peer.use { serve(it) } }
+            }
+        }
+    }
+
+    private fun serve(peer: Socket) {
+        requests.incrementAndGet()
+        peer.soTimeout = 5_000
+        val input = peer.getInputStream().bufferedReader(Charsets.US_ASCII)
+        val line = input.readLine()
+        val headers = generateSequence { input.readLine() }.takeWhile { it.isNotEmpty() }.toList()
+        val length = headers.first { it.startsWith("Content-Length:", true) }.substringAfter(':').trim().toInt()
+        check(length in 1..512)
+        val body = CharArray(length) { input.read().toChar() }.concatToString().split('&').toSet()
+        val id = body.single { it.startsWith("id=") }.substringAfter('=')
+        check(id == "one" || id == "two")
+        val stream = line == "POST /music/rest/stream.view HTTP/1.1"
+        check(stream || line == "POST /music/rest/getSong.view HTTP/1.1")
+        val fields = setOf("apiKey=test-key", "c=ListenMesh", "v=1.16.1", "f=json", "id=$id")
+        check(body == if (stream) fields + "format=raw" else fields)
+        val type = if (stream) "audio/wav" else "application/json"
+        val bytes = if (stream) {
+            streams.incrementAndGet()
+            wave(if (id == "one") 440 else 660)
+        } else """{"subsonic-response":{"status":"ok","song":{"id":"$id"}}}""".toByteArray()
+        val out = peer.getOutputStream()
+        val size = if (stream && id == "two") "" else "Content-Length: ${bytes.size}\r\n"
+        out.write(("HTTP/1.1 200 OK\r\nContent-Type: $type\r\n${size}Connection: close\r\n\r\n").toByteArray())
+        if (stream && id == "one") {
+            val tail = 512 * 1024
+            out.write(bytes, 0, bytes.size - tail)
+            check(finishStream.await(12, TimeUnit.SECONDS))
+            out.write(bytes, bytes.size - tail, tail)
+        } else out.write(bytes)
+    }
+
+    private fun wave(hz: Int): ByteArray {
+        val rate = 44_100
+        val samples = rate * if (hz == 440) 48 else 2
+        val out = ByteBuffer.allocate(44 + 2 * samples).order(ByteOrder.LITTLE_ENDIAN)
+        out.put("RIFF".toByteArray()).putInt(36 + samples * 2).put("WAVEfmt ".toByteArray())
+        out.putInt(16).putShort(1).putShort(1).putInt(rate).putInt(2 * rate).putShort(2).putShort(16)
+        out.put("data".toByteArray()).putInt(samples * 2)
+        repeat(samples) { out.putShort((100 * sin(it * 2.0 * Math.PI * hz / rate)).toInt().toShort()) }
+        return out.array()
+    }
+
+    override fun close() {
+        finishStream.countDown()
+        socket.close()
+        executor.shutdownNow()
+    }
+}
