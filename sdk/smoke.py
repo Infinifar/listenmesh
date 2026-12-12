@@ -20,6 +20,10 @@ CONSUMERS = ROOT / "sdk/smoke"
 IOS_SMOKE = ROOT / "sdk/ios/smoke"
 IOS_SCHEME = "ListenMeshSmoke"
 IOS_REPORT = "listenmesh-sdk-smoke.txt"
+# A cold hosted simulator can take minutes to boot, install or launch.
+# Keep a separate deadline for the app's own conformance report.
+IOS_COLD_START_SECONDS = 300
+IOS_REPORT_SECONDS = 90
 
 
 def run(*command, check=True, **kwargs):
@@ -68,19 +72,21 @@ def prepare_ios(sdk, output):
         raise
 
 
-def simctl(*arguments, **options):
-    return run("xcrun", "simctl", *arguments, **options)
+def simctl(*arguments, timeout=IOS_COLD_START_SECONDS, **options):
+    start = monotonic()
+    print(f"Starting simctl {arguments[0]} (timeout {timeout}s)", flush=True)
+    result = run("xcrun", "simctl", *arguments, timeout=timeout, **options)
+    print(f"Finished simctl {arguments[0]} in {monotonic() - start:.1f}s", flush=True)
+    return result
 
 
 def create_simulator(name):
     sdk_version = run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version",
                       stdout=subprocess.PIPE, text=True, timeout=30).stdout.strip()
     sdk_major_minor = tuple(map(int, sdk_version.split(".")[:2]))
-    # The first simctl call can start CoreSimulator and mount runtime images.
-    # Give discovery the same cold-start budget as booting the simulator.
     print(f"Looking for iPhone simulator runtimes for iOS SDK {sdk_version}", flush=True)
     runtimes = json.loads(simctl("list", "runtimes", "available", "--json",
-                                 stdout=subprocess.PIPE, text=True, timeout=180).stdout)["runtimes"]
+                                 stdout=subprocess.PIPE, text=True).stdout)["runtimes"]
     candidates = []
     for runtime in runtimes:
         identifier = runtime["identifier"]
@@ -94,7 +100,7 @@ def create_simulator(name):
     if not candidates:
         raise OSError(f"Install an iPhone simulator runtime compatible with iOS SDK {sdk_version}")
     _, runtime, device_type = max(candidates)
-    result = simctl("create", name, device_type, runtime, stdout=subprocess.PIPE, text=True, timeout=60)
+    result = simctl("create", name, device_type, runtime, stdout=subprocess.PIPE, text=True)
     simulator = result.stdout.strip()
     UUID(simulator)
     print(f"Testing {runtime} on a temporary {device_type.rsplit('.', 1)[-1]}", flush=True)
@@ -107,10 +113,10 @@ def wait_for_ios_report(report):
     rejected = sum(".reject." in name for name in rows)
     expected = (f"Swift smoke passed {len(rows) - rejected} wire vectors, "
                 f"{rejected} rejection cases, and clock/playback checks")
-    deadline = monotonic() + 30
+    deadline = monotonic() + IOS_REPORT_SECONDS
     while not report.is_file():
         if monotonic() >= deadline:
-            raise TimeoutError("The iOS app did not write its smoke test result within 30 seconds")
+            raise TimeoutError(f"The iOS app did not write its smoke test result within {IOS_REPORT_SECONDS}s")
         sleep(0.25)
     result = report.read_text(encoding="utf-8").strip()
     if result != expected:
@@ -133,12 +139,11 @@ def ios(sdk, work):
         app = derived_data / "Build/Products/Debug-iphonesimulator" / f"{IOS_SCHEME}.app"
         with (app / "Info.plist").open("rb") as info:
             bundle_id = plistlib.load(info)["CFBundleIdentifier"]
-        simctl("bootstatus", simulator, "-b", timeout=180)
-        print("Installing the smoke app on the booted simulator", flush=True)
-        simctl("install", simulator, app, timeout=180)
-        simctl("launch", simulator, bundle_id, timeout=60)
+        simctl("bootstatus", simulator, "-b")
+        simctl("install", simulator, app)
+        simctl("launch", simulator, bundle_id)
         result = simctl("get_app_container", simulator, bundle_id, "data",
-                        stdout=subprocess.PIPE, text=True, timeout=30)
+                        stdout=subprocess.PIPE, text=True, timeout=90)
         container = Path(result.stdout.strip())
         if not container.is_absolute():
             raise ValueError("Simulator did not report an absolute app data path")

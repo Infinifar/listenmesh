@@ -42,7 +42,7 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   in argument order and checks the queue before starting a suggested track.
   Single-room servers share validation, startup and shutdown handling.
 - The iOS smoke app targets ARM64 on Apple Silicon simulators. The test
-  allows three minutes each for runtime discovery and initial installation.
+  allows for cold starts and reports the timing of each simulator command.
 
 ## [0.1.0] - 2026-12-04
 
