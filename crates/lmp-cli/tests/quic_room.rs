@@ -909,6 +909,119 @@ async fn a_killed_server_recovers_within_its_revision_window() -> TestResult {
 
 #[cfg(any(unix, windows))]
 #[tokio::test]
+async fn track_waits_for_its_own_queue_head_before_sending_play() -> TestResult {
+    use std::process::Stdio;
+
+    async fn receive_client(recv: &mut quinn::RecvStream) -> TestResult<Envelope<ClientMessage>> {
+        loop {
+            let bytes = read_frame(recv).await?.ok_or("missing client frame")?;
+            let message = decode::<ClientMessage>(&bytes)?;
+            if !matches!(message.body, ClientMessage::Extension(_)) {
+                return Ok(message);
+            }
+        }
+    }
+
+    timeout(BUDGET, async {
+        let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
+        let server = server_endpoint(
+            loopback(),
+            tls.cert.der().clone(),
+            PrivatePkcs8KeyDer::from(tls.key_pair.serialize_der()).into(),
+        )?;
+        let work = tempfile::tempdir()?;
+        let certificate = work.path().join("cert.der");
+        tokio::fs::write(&certificate, tls.cert.der()).await?;
+        for scenario in ["competing", "handoff", "confirmed", "restored", "silent"] {
+            let seconds = if scenario == "restored" { "2" } else { "1" };
+            let child = support::lmp()
+                .arg("join")
+                .arg(server.local_addr()?.to_string())
+                .args([scenario, NAME])
+                .arg(&certificate)
+                .args(["--track", "requested", "--seconds", seconds])
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let mut connection = server.accept().await.ok_or("no CLI connection")?.await?;
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            let ClientMessage::Hello(hello) = receive_client(&mut recv).await?.body else {
+                return Err("missing CLI Hello".into());
+            };
+            let host = hello.client_id;
+            let guest = ClientId([9; 16]);
+            let (_, room) = Room::new(RoomId(scenario.into()), RoomConfig::default());
+            let mut snapshot = room.snapshot();
+            snapshot.host = Some(host);
+            snapshot.members = [host, guest]
+                .map(|client_id| Member {
+                    client_id,
+                    ready: false,
+                    buffered_until: None,
+                })
+                .into();
+            let welcome = ServerMessage::Welcome(Welcome {
+                epoch: Epoch(0),
+                snapshot: snapshot.clone(),
+            });
+            write_frame(
+                &mut send,
+                &encode(&Envelope::new(Epoch(0), Rev(2), welcome))?,
+            )
+            .await?;
+            let ClientMessage::Suggest(proposal) = receive_client(&mut recv).await?.body else {
+                return Err("expected Suggest before any playback control".into());
+            };
+            let epoch = Epoch(u64::from(matches!(scenario, "restored" | "handoff")));
+            if scenario != "silent" {
+                // Even an identical song submitted by a guest is not our entry.
+                snapshot.queue.push(QueueEntry {
+                    entry_id: 3,
+                    content: proposal.track,
+                    added_by: Some(if scenario == "competing" { guest } else { host }),
+                });
+                snapshot.queue_rev = Rev(3);
+                if scenario == "handoff" {
+                    snapshot.host = Some(guest);
+                }
+                let update = if scenario == "restored" {
+                    // Drop the first reply. The replacement Welcome confirms
+                    // the original proposal without a duplicate Suggest.
+                    connection.close(0_u32.into(), b"fixture disconnected");
+                    connection = server.accept().await.ok_or("no reconnect")?.await?;
+                    (send, recv) = connection.accept_bi().await?;
+                    assert!(matches!(receive_client(&mut recv).await?.body,
+                        ClientMessage::Hello(hello) if hello.client_id == host));
+                    ServerMessage::Welcome(Welcome { epoch, snapshot })
+                } else {
+                    ServerMessage::Resync(Resync { snapshot })
+                };
+                write_frame(&mut send, &encode(&Envelope::new(epoch, Rev(3), update))?).await?;
+            }
+            let confirmed = matches!(scenario, "confirmed" | "restored");
+            if confirmed {
+                let play = receive_client(&mut recv).await?;
+                assert_eq!(play.epoch, epoch);
+                assert_eq!(play.rev, Rev(3), "Play was sent before admission");
+                assert_eq!(play.body, intent(PlayAction::Play));
+            } else {
+                assert!(
+                    !matches!(read_frame(&mut recv).await, Ok(Some(_))),
+                    "unexpected control in {scenario}"
+                );
+            }
+            let output = child.wait_with_output().await?;
+            assert_eq!(output.status.success(), confirmed, "{scenario}: {output:?}");
+            if !output.status.success() {
+                assert!(String::from_utf8(output.stderr)?.contains("--track"));
+            }
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
 async fn track_rejects_a_retained_queue_and_releases_the_host_slot() -> TestResult {
     let room = RoomId("retained".into());
     let tls = rcgen::generate_simple_self_signed(vec![NAME.into()])?;

@@ -92,6 +92,9 @@ playback continues and the exit summary shows `realtime_denied=true`.
 ## Restart a room
 
 `--track` starts playback only when joining as host with an empty queue.
+The CLI waits up to five seconds (or the shorter `--seconds` limit) for the
+room to confirm its own entry at the front. If another member queues first,
+the CLI exits without starting playback. Its suggestion can remain in the queue.
 When a saved room already contains a song, omit `--track` and supply its matching
 local file. The native player follows room speeds from 0.25× to 4× through
 resampling, which changes pitch. Slew statistics measure only drift correction.

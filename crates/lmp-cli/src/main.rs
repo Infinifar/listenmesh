@@ -555,6 +555,54 @@ fn print_position(client: &mut QuicSession, id: ClientId, audio: AudioReport) ->
     Ok(())
 }
 
+// Suggest has no acceptance reply. Only a queue update or a full snapshot
+// can confirm that our proposal, rather than a concurrent one, is first.
+async fn start_track(
+    client: &mut QuicSession,
+    id: ClientId,
+    track: &Content,
+    reclaiming: bool,
+) -> AppResult {
+    let mut suggested = false;
+    loop {
+        let snapshot = client.snapshot().ok_or("missing room state")?;
+        if snapshot.host != Some(id) {
+            if !reclaiming || suggested {
+                return Err("--track requires host authority to start playback".into());
+            }
+        } else if let Some(head) = snapshot.queue.first() {
+            if head.added_by != Some(id)
+                || head.content.provider != track.provider
+                || head.content.id != track.id
+                || head.content.fingerprint != track.fingerprint
+            {
+                return Err(
+                    "--track could not confirm the requested track at the head of the queue".into(),
+                );
+            }
+            // A reconnect can restore the suggestion or even a playing track.
+            if snapshot.state == PlaybackState::Paused {
+                client
+                    .send(ClientMessage::Intent(Intent {
+                        action: PlayAction::Play,
+                        at_host_time: None,
+                    }))
+                    .await?;
+            }
+            return Ok(());
+        } else if !suggested {
+            client
+                .send(ClientMessage::Suggest(Suggest {
+                    track: track.clone(),
+                    client_seq: 0,
+                }))
+                .await?;
+            suggested = true;
+        }
+        client.drive().await?;
+    }
+}
+
 async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
     let join_token = read_join_token(options.join_token_file.as_deref()).await?;
     let pcm = options
@@ -611,8 +659,8 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
         snapshot.members.len(),
     )?;
 
-    if let Some(track) = options.track {
-        let track = if let Some(audio) = &audio {
+    let mut pending_track = options.track.map(|track| {
+        if let Some(audio) = &audio {
             audio.track(track)
         } else {
             Content {
@@ -621,23 +669,16 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
                 duration_hint: None,
                 fingerprint: None,
             }
-        };
-        client
-            .send(ClientMessage::Suggest(Suggest {
-                track,
-                client_seq: 0,
-            }))
-            .await?;
-        client
-            .send(ClientMessage::Intent(Intent {
-                action: PlayAction::Play,
-                at_host_time: None,
-            }))
-            .await?;
-    }
+        }
+    });
 
     let start = Instant::now();
     let stop = options.seconds.map(|duration| start + duration);
+    // A rejected proposal can be silent in v0. Bound this wait even if the
+    // server keeps answering probes or the transport has to reconnect.
+    let track_timeout = Duration::from_secs(5);
+    let track_deadline = start + options.seconds.unwrap_or(track_timeout).min(track_timeout);
+    let track_timeout_error = "--track timed out waiting for queue confirmation";
     let mut pause = options.pause_after.map(|duration| start + duration);
     let mut resume = options.resume_after.map(|duration| start + duration);
     let mut seek = options
@@ -661,9 +702,20 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
             writeln!(io::stderr().lock(), "Room playback rate was rejected. Expected a stopped timeline or 0.25× to 4×.")?;
         }
         reported_diagnostics = diagnostics;
-        if reclaim_after_rejoin {
+        let reclaiming = std::mem::take(&mut reclaim_after_rejoin);
+        if reclaiming {
             client.request_host_reclaim().await?;
-            reclaim_after_rejoin = false;
+        }
+        if let Some(track) = &pending_track {
+            tokio::select! {
+                result = start_track(&mut client, id, track, reclaiming) => result?,
+                _ = sleep_until(track_deadline) => return Err(track_timeout_error.into()),
+                signal = shutdown.as_mut() => {
+                    signal?;
+                    return Ok(false);
+                }
+            }
+            pending_track = None;
         }
         if let Some(audio) = &mut audio
             && !audio.update(&client)?
@@ -764,6 +816,8 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
                         .downcast_ref::<QuicClientError>()
                         .is_some_and(transport_lost)
                 {
+                    drop(client);
+                    active.endpoint.wait_idle().await;
                     return Err(error);
                 }
                 client.prepare_reconnect().await;
@@ -774,9 +828,19 @@ async fn run_client(args: ClientArgs, options: JoinOptions) -> AppResult {
                     io::stderr().lock(),
                     "room transport lost ({error}). Rejoining."
                 )?;
-                if !rejoin_until_exit(&mut client, &mut active, &args, stop, shutdown.as_mut())
-                    .await?
+                let rejoin_deadline = pending_track.as_ref().map(|_| track_deadline).or(stop);
+                if !rejoin_until_exit(
+                    &mut client,
+                    &mut active,
+                    &args,
+                    rejoin_deadline,
+                    shutdown.as_mut(),
+                )
+                .await?
                 {
+                    if pending_track.is_some() && Instant::now() >= track_deadline {
+                        return Err(track_timeout_error.into());
+                    }
                     break;
                 }
                 reported_seek = None;
