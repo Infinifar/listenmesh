@@ -34,6 +34,9 @@ use crate::media::Pcm;
 const BLOCK_FRAMES: usize = 256;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const DRIFT_INTERVAL_NS: u64 = 100_000_000;
+// Rubato keeps its original sinc cutoff when the playback ratio changes.
+// Prepare each filter for the fastest speed in its band, outside the callback.
+const SPEED_BANDS: [f64; 10] = [1.0, 1.125, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0];
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ResamplingStats {
@@ -403,7 +406,9 @@ struct Renderer {
     target_slew: f64,
     slew: f64,
     resampling: ResamplingStats,
-    resampler: Async<f32>,
+    resamplers: Vec<Async<f32>>,
+    band: usize,
+    normal_ratio: f64,
     input: Vec<f32>,
     output: Vec<f32>,
     next_input_frame: usize,
@@ -415,24 +420,31 @@ struct Renderer {
 
 impl Renderer {
     fn new(pcm: Arc<Pcm>, output_rate: u32) -> AppResult<Self> {
-        let resampler = Async::new_sinc(
-            f64::from(output_rate) / f64::from(pcm.rate),
-            // Preallocate for 0.25–4x plus absolute ±0.005 slew. Rubato
-            // bounds both the relative ratio and its reciprocal.
-            4.1,
-            &SincInterpolationParameters {
-                sinc_len: 64,
-                f_cutoff: None,
-                oversampling_factor: 128,
-                interpolation: SincInterpolationType::Linear,
-                window: WindowFunction::BlackmanHarris2,
-            },
-            BLOCK_FRAMES,
-            pcm.channels,
-            FixedAsync::Output,
-        )?;
-        let input = vec![0.0; resampler.input_frames_max() * pcm.channels];
-        let output = vec![0.0; resampler.output_frames_max() * pcm.channels];
+        let normal_ratio = f64::from(output_rate) / f64::from(pcm.rate);
+        let mut resamplers = Vec::with_capacity(SPEED_BANDS.len());
+        let mut max_frames = 0;
+        for upper in SPEED_BANDS {
+            let fast = upper > 1.0;
+            let resampler = Async::new_sinc(
+                normal_ratio / if fast { upper + 0.005 } else { 1.0 },
+                // Include ±0.005 drift correction at both ends of the band.
+                if fast { 1.3 } else { 4.1 },
+                &SincInterpolationParameters {
+                    sinc_len: if fast { 128 } else { 64 },
+                    f_cutoff: None,
+                    oversampling_factor: 128,
+                    interpolation: SincInterpolationType::Linear,
+                    window: WindowFunction::BlackmanHarris2,
+                },
+                BLOCK_FRAMES,
+                pcm.channels,
+                FixedAsync::Output,
+            )?;
+            max_frames = max_frames.max(resampler.input_frames_max());
+            resamplers.push(resampler);
+        }
+        let input = vec![0.0; max_frames * pcm.channels];
+        let output = vec![0.0; BLOCK_FRAMES * pcm.channels];
         Ok(Self {
             pcm,
             output_rate,
@@ -443,7 +455,9 @@ impl Renderer {
             target_slew: 0.0,
             slew: 0.0,
             resampling: ResamplingStats::default(),
-            resampler,
+            resamplers,
+            band: 0,
+            normal_ratio,
             input,
             output,
             next_input_frame: 0,
@@ -457,15 +471,17 @@ impl Renderer {
     fn restart(&mut self, at: PosMs, rate: Rate) -> Result<(), ()> {
         let frame = self.pcm.frame_at(at);
         self.nominal_speed = f64::from(rate.as_micros()) / f64::from(Rate::SCALE);
-        self.resampler.reset();
+        self.band = SPEED_BANDS.partition_point(|upper| *upper < self.nominal_speed);
+        let resampler = &mut self.resamplers[self.band];
+        resampler.reset();
         // Reset restores the original ratio. Apply the new nominal rate
         // immediately so the filter delay and first block use the same speed.
-        self.resampler
-            .set_resample_ratio_relative(self.nominal_speed.recip(), false)
+        resampler
+            .set_resample_ratio(self.normal_ratio / self.nominal_speed, false)
             .map_err(|_| ())?;
         self.next_input_frame = frame as usize;
         self.output_offset = BLOCK_FRAMES;
-        self.discard_frames = self.resampler.output_delay();
+        self.discard_frames = resampler.output_delay();
         self.source_frame = f64::from(frame);
         self.slew = 0.0;
         self.target_slew = 0.0;
@@ -597,10 +613,11 @@ impl Renderer {
         let max_step = 0.1 * f64::from(u32::try_from(BLOCK_FRAMES).map_err(|_| ())?)
             / f64::from(self.output_rate);
         self.slew += (self.target_slew - self.slew).clamp(-max_step, max_step);
-        self.resampler
-            .set_resample_ratio_relative((self.nominal_speed + self.slew).recip(), true)
+        let resampler = &mut self.resamplers[self.band];
+        resampler
+            .set_resample_ratio(self.normal_ratio / (self.nominal_speed + self.slew), true)
             .map_err(|_| ())?;
-        let frames = self.resampler.input_frames_next();
+        let frames = resampler.input_frames_next();
         let first = self.next_input_frame * self.pcm.channels;
         let last = first
             .saturating_add(frames * self.pcm.channels)
@@ -614,7 +631,7 @@ impl Renderer {
         let mut output =
             InterleavedSlice::new_mut(&mut self.output, self.pcm.channels, BLOCK_FRAMES)
                 .map_err(|_| ())?;
-        self.resampler
+        resampler
             .process_into_buffer(&input, &mut output, None)
             .map_err(|_| ())?;
         // Rubato ramps between these speeds, so both endpoints bound the block.
@@ -791,6 +808,37 @@ mod tests {
     }
 
     #[test]
+    fn fast_playback_filters_folded_tones_and_restores_the_normal_passband() -> AppResult {
+        // At 48 kHz, speeding an 8 kHz tone up to 4x would fold 32 kHz
+        // back to 16 kHz. A 1 kHz tone must remain audible at the same speed.
+        for (period, should_filter) in [(6_u16, true), (48, false)] {
+            let mut pcm = fixture();
+            let samples = Arc::get_mut(&mut pcm).ok_or("shared fixture")?;
+            samples.rate = 48_000;
+            for (i, sample) in (0_u16..).zip(&mut samples.samples) {
+                let phase = f32::from(i % period) / f32::from(period);
+                *sample = (phase * std::f32::consts::TAU).sin();
+            }
+            let mut renderer = Renderer::new(pcm, 48_000)?;
+            for (rev, rate) in [(1, Rate(4_000_000)), (2, Rate::NORMAL), (3, Rate(500_000))] {
+                let mut current = point(rev, PlaybackState::Playing, 0);
+                current.timeline.rate = rate;
+                let mut out = [0.0_f32; 2_048];
+                renderer
+                    .render_segment(&mut out, 1, rev * DRIFT_INTERVAL_NS, Some(current))
+                    .map_err(|()| "tone render failed")?;
+                let peak = out[256..].iter().map(|v| v.abs()).fold(0.0, f32::max);
+                if should_filter && rate == Rate(4_000_000) {
+                    assert!(peak < 0.01, "folded tone peak {peak}");
+                } else {
+                    assert!(peak > 0.8, "passband tone peak {peak} at {rate:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn nominal_rate_changes_align_the_pcm_and_cursor_from_the_first_block() -> AppResult {
         let mut renderer = Renderer::new(fixture(), 48_000)?;
         // The fixture changes sign at 500 ms. Check the actual samples as
@@ -818,7 +866,10 @@ mod tests {
             let expected = f64::from(renderer.pcm.frame_at(PosMs(start))) + 2_205.0 * speed;
             assert!((renderer.source_frame - expected).abs() < 1e-6);
             assert!(
-                (renderer.resampler.resample_ratio() - 48_000.0 / (44_100.0 * speed)).abs() < 1e-12
+                (renderer.resamplers[renderer.band].resample_ratio()
+                    - 48_000.0 / (44_100.0 * speed))
+                    .abs()
+                    < 1e-12
             );
         }
         assert!(renderer.resampling.min_slew.abs() < f64::EPSILON);
@@ -844,7 +895,8 @@ mod tests {
                 .render_segment(&mut out, 1, DRIFT_INTERVAL_NS, Some(current))
                 .map_err(|()| "slew at nominal limit failed")?;
             let speed = f64::from(rate.as_micros()) / f64::from(Rate::SCALE);
-            let actual_speed = 48_000.0 / (44_100.0 * renderer.resampler.resample_ratio());
+            let actual_speed =
+                48_000.0 / (44_100.0 * renderer.resamplers[renderer.band].resample_ratio());
             assert!((actual_speed - speed - delta).abs() < 1e-12);
             assert!((renderer.source_step - (speed + delta) * 44_100.0 / 48_000.0).abs() < 1e-12);
             let stats = renderer.resampling;
@@ -857,7 +909,10 @@ mod tests {
                 .map_err(|()| "seek at nominal limit failed")?;
             assert_eq!(result.map(|sample| sample.rendered), Some(PosMs(seek)));
             assert!(
-                (renderer.resampler.resample_ratio() - 48_000.0 / (44_100.0 * speed)).abs() < 1e-12
+                (renderer.resamplers[renderer.band].resample_ratio()
+                    - 48_000.0 / (44_100.0 * speed))
+                    .abs()
+                    < 1e-12
             );
             let expected = f64::from(renderer.pcm.frame_at(PosMs(seek))) + 4_410.0 * speed;
             assert!((renderer.source_frame - expected).abs() < 1e-6);
