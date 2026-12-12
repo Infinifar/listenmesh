@@ -140,6 +140,25 @@ pub async fn serve_persistent_with_policy(
     policy: WriteBehindConfig,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), QuicServerError> {
+    serve_persistent_room(
+        RoomIngress::Socket(endpoint),
+        room_id,
+        config,
+        store,
+        policy,
+        shutdown,
+    )
+    .await
+}
+
+async fn serve_persistent_room(
+    ingress: RoomIngress,
+    room_id: RoomId,
+    config: RoomConfig,
+    store: RoomStore,
+    policy: WriteBehindConfig,
+    shutdown: impl Future<Output = io::Result<()>>,
+) -> Result<(), QuicServerError> {
     let worker = durability::start(durability::Store::Single(store)).await?;
     let result = async {
         let (room, clock, durable) = worker
@@ -147,15 +166,7 @@ pub async fn serve_persistent_with_policy(
             .open_room(room_id, config, policy, None)
             .await?
             .ok_or(RoomError::AdmissionDenied)?;
-        serve_room(
-            RoomIngress::Socket(endpoint),
-            room,
-            clock,
-            config,
-            Some(durable),
-            shutdown,
-        )
-        .await
+        serve_room(ingress, room, clock, config, Some(durable), shutdown).await
     }
     .await;
     let storage = worker.stop().await;

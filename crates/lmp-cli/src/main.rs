@@ -136,6 +136,21 @@ struct ServerOptions {
     ws_only: bool,
 }
 
+impl ServerOptions {
+    fn validate_single_room(&self) -> AppResult {
+        let flag = if self.max_rooms.is_some() {
+            "--max-rooms"
+        } else if self.udp_recv_buffer.is_some() {
+            "--udp-recv-buffer"
+        } else if self.udp_recv_sockets.is_some() {
+            "--udp-recv-sockets"
+        } else {
+            return Ok(());
+        };
+        Err(format!("{flag} requires serve-node").into())
+    }
+}
+
 fn server_options(mut args: impl Iterator<Item = String>) -> AppResult<ServerOptions> {
     let mut options = ServerOptions::default();
     while let Some(arg) = args.next() {
@@ -768,15 +783,7 @@ async fn run() -> AppResult {
         Some("serve") => {
             let settings = connection_args(&mut args)?;
             let options = server_options(args)?;
-            if options.max_rooms.is_some() {
-                return Err("--max-rooms requires serve-node".into());
-            }
-            if options.udp_recv_buffer.is_some() {
-                return Err("--udp-recv-buffer requires serve-node".into());
-            }
-            if options.udp_recv_sockets.is_some() {
-                return Err("--udp-recv-sockets requires serve-node".into());
-            }
+            options.validate_single_room()?;
             if options.ws_only {
                 return Err("--ws-only requires serve-web".into());
             }
