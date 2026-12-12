@@ -53,6 +53,7 @@ const CLOCK_DATAGRAM: &str = "x.lmp.clock.datagram";
 const CLOCK_STREAM: &str = "x.lmp.clock.stream";
 const WEB_MEMBERSHIP: &str = "x.lmp.web-membership";
 const SOCKET_PROTOCOL: &str = "lmp.v0";
+const EPHEMERAL_PORT_RETRIES: usize = 7;
 
 /// Browser binding address, room and exact permitted page origin.
 #[derive(Debug)]
@@ -92,6 +93,28 @@ struct Binding {
     origin: HeaderValue,
 }
 
+async fn bind_udp_on_tcp_port<T>(
+    requested: SocketAddr,
+    tcp: &mut TcpListener,
+    mut bind_udp: impl FnMut(SocketAddr) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut retries = if requested.port() == 0 {
+        EPHEMERAL_PORT_RETRIES
+    } else {
+        0
+    };
+    loop {
+        match bind_udp(tcp.local_addr()?) {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && retries > 0 => {
+                retries -= 1;
+                // Keep the old TCP port occupied until the OS picks another one.
+                *tcp = TcpListener::bind(requested).await?;
+            }
+            result => return result,
+        }
+    }
+}
+
 impl Listener {
     /// Binds TLS WebSocket and, unless disabled, HTTP/3 WebTransport.
     /// # Errors
@@ -114,7 +137,7 @@ impl Listener {
             use std::fmt::Write as _;
             write!(path, "{byte:02x}").map_err(io::Error::other)?;
         }
-        let tcp = TcpListener::bind(config.address).await?;
+        let mut tcp = TcpListener::bind(config.address).await?;
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -137,7 +160,11 @@ impl Listener {
                 .max_concurrent_bidi_streams(4_u8.into())
                 .max_concurrent_uni_streams(8_u8.into());
             configuration.transport_config(Arc::new(transport));
-            Some(quinn::Endpoint::server(configuration, tcp.local_addr()?)?)
+            let endpoint = bind_udp_on_tcp_port(config.address, &mut tcp, |address| {
+                quinn::Endpoint::server(configuration.clone(), address)
+            })
+            .await?;
+            Some(endpoint)
         };
         Ok(Self {
             tcp,
@@ -689,4 +716,53 @@ async fn write_room_frame(
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EPHEMERAL_PORT_RETRIES, SocketAddr, TcpListener, bind_udp_on_tcp_port, io};
+
+    #[tokio::test]
+    async fn udp_collision_reselects_the_shared_ephemeral_port() -> io::Result<()> {
+        let requested = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut tcp = TcpListener::bind(requested).await?;
+        let busy = tcp.local_addr()?;
+        let udp = bind_udp_on_tcp_port(requested, &mut tcp, |address| {
+            if address == busy {
+                return Err(io::ErrorKind::AddrInUse.into());
+            }
+            Ok(address)
+        })
+        .await?;
+        assert_ne!(udp, busy);
+        assert_eq!(udp, tcp.local_addr()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_ephemeral_udp_collisions_are_retried_and_retries_are_bounded() -> io::Result<()> {
+        let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut tcp = TcpListener::bind(ephemeral).await?;
+        let fixed = tcp.local_addr()?;
+        for (requested, kind, attempts) in [
+            (fixed, io::ErrorKind::AddrInUse, 1),
+            (ephemeral, io::ErrorKind::PermissionDenied, 1),
+            (
+                ephemeral,
+                io::ErrorKind::AddrInUse,
+                EPHEMERAL_PORT_RETRIES + 1,
+            ),
+        ] {
+            let mut calls = 0;
+            let result = bind_udp_on_tcp_port(requested, &mut tcp, |_| {
+                calls += 1;
+                assert!(calls <= attempts);
+                Err::<(), _>(kind.into())
+            })
+            .await;
+            assert_eq!(result.err().map(|error| error.kind()), Some(kind));
+            assert_eq!(calls, attempts);
+        }
+        Ok(())
+    }
 }
