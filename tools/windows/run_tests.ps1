@@ -24,7 +24,7 @@ $cli = Join-Path $PSScriptRoot 'bin/lmp.exe'
 $release = $null
 if ($ReleaseDirectory) {
     $target = 'x86_64-pc-windows-msvc'
-    $prefix = "listenmesh-cli-$($ExpectedRevision.Substring(0, 12))-$target"
+    $prefix = "listenmesh-cli-$($ExpectedRevision.Substring(0, 12))-x86_64-windows-msvc"
     $archive = Join-Path $ReleaseDirectory "$prefix.zip"
     $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     $checksum = (Get-Content -LiteralPath "$archive.sha256" -Raw -Encoding UTF8).Trim()

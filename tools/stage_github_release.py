@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import tomllib
 from zipfile import BadZipFile, ZipFile
 
-from package_cli import WINDOWS
+from package_cli import WINDOWS, cli_prefix
 from prepare_release import (
     CLI_ARCHIVES, checksum_manifest, digest, verify_cli, verify_crate, verify_windows_receipt,
 )
@@ -68,7 +68,7 @@ def stage(artifact, output, tag):
     version = core["version"]
     if core["name"] != "lmp-core" or not isinstance(version, str) or not re.fullmatch(r"[0-9][0-9A-Za-z.+-]*", version):
         raise ValueError("The tag does not contain a valid lmp-core package identity")
-    cli = [(target, f"listenmesh-cli-{revision[:12]}-{target}", extension)
+    cli = [(target, cli_prefix(revision, target), extension)
            for target, _, extension in CLI_ARCHIVES]
     crate = f"lmp-core-{version}.crate"
     archives = [prefix + extension for _, prefix, extension in cli] + [crate]
@@ -82,6 +82,8 @@ def stage(artifact, output, tag):
             manifest = json.loads(bundle.read(CANDIDATE_DIR + MANIFEST))
             if (manifest["revision"], manifest["version"]) != (revision, version):
                 raise ValueError("The candidate revision does not match the tag or its crate version")
+            if tag != f"v{version}":
+                raise ValueError("The release tag does not match the packaged version")
             copy_candidate(bundle, staged, [*archives, MANIFEST, CHECKSUMS])
 
         checksums = {name: digest(staged / name) for name in archives}

@@ -63,7 +63,7 @@ linux-build:
     - |
       (
         cd target/listenmesh-cli-linux
-        prefix="listenmesh-cli-${CI_COMMIT_SHA:0:12}-x86_64-unknown-linux-gnu"
+        prefix="listenmesh-cli-${CI_COMMIT_SHA:0:12}-x86_64-linux-gnu"
         sha256sum --check "$prefix.tar.gz.sha256"
         smoke=$(mktemp -d)
         trap 'rm -rf -- "$smoke"' EXIT
