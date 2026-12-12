@@ -351,28 +351,69 @@ async function joinDemo(page, transport = "WebSocket") {
     assert.ok(actual.startsWith(`${transport} ·`), `expected ${transport}, saw ${actual}`);
 }
 
+async function waitForPlayback(pages, song, rate) {
+    await Promise.all(pages.map(page => page.waitForFunction(({ song, rate }) => {
+        if (document.querySelector("#track").textContent !== song.id) return false;
+        const player = [...window.testPlayers].find(audio => !audio.paused && !audio.seeking &&
+            Math.abs(audio.duration - song.duration) < 0.05 && Math.abs(audio.playbackRate - rate) < 0.02);
+        if (!player) return false;
+        const sample = window.testSample;
+        if (sample?.player !== player || sample.rate !== rate || sample.id !== song.id) {
+            window.testSample = { player, id: song.id, rate, position: player.currentTime };
+            return false;
+        }
+        if (player.currentTime <= sample.position + 0.15) return false;
+        window.testSample = null;
+        return true;
+    }, { song, rate }, { timeout: 10_000 })));
+}
+
 async function openSubsonicPlayback(origin, pin, hash) {
     const song = { id: "demo-song", title: "Marker tones", duration: 40, suffix: "wav" };
+    const next = { id: "second-song", title: "Short track", duration: 5, suffix: "wav" };
+    const shortFixture = join(scratch, "short.wav");
+    execFileSync("python3", [helper, "make-fixture", shortFixture, "--seconds", String(next.duration)]);
     const wav = await readFile(fixture);
+    const shortWav = await readFile(shortFixture);
+    // The PCM fixture starts with a 44-byte header; byte 28 holds bytes per second.
+    const firstChunk = 44 + 8 * wav.readUInt32LE(28);
+    const stalled = [];
+    const prefetched = new Set();
     const calls = [];
     const music = createServer(async (request, response) => {
         response.setHeader("Access-Control-Allow-Origin", origin);
         const params = new URLSearchParams(await text(request));
         const apiKey = params.get("apiKey");
-        if (request.method !== "POST" || !["host-key", "guest-key"].includes(apiKey) || params.get("id") !== song.id) {
+        const track = [song, next].find(track => track.id === params.get("id"));
+        if (request.method !== "POST" || !["host-key", "guest-key"].includes(apiKey) || !track) {
             return response.writeHead(400).end();
         }
-        calls.push([apiKey, request.url]);
+        calls.push([apiKey, track.id, request.url]);
         if (request.url === "/music/rest/getSong.view") {
             response.writeHead(200, { "Content-Type": "application/json" });
-            response.end(JSON.stringify({ "subsonic-response": { status: "ok", version: "1.16.1", song } }));
+            response.end(JSON.stringify({ "subsonic-response": { status: "ok", version: "1.16.1", song: track } }));
         } else if (request.url === "/music/rest/stream.view" && params.get("format") === "raw") {
-            response.writeHead(200, { "Content-Type": "audio/wav" }).end(wav);
+            const data = track === song ? wav : shortWav;
+            response.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": data.length });
+            if (track === song) {
+                response.write(wav.subarray(0, firstChunk));
+                stalled.push(response);
+            } else {
+                response.end(shortWav, () => {
+                    prefetched.add(apiKey);
+                    if (prefetched.size === 2) music.emit("prefetched");
+                });
+            }
         } else {
             response.writeHead(404).end();
         }
     });
-    listeners.push(music);
+    listeners.push({
+        close() {
+            music.close();
+            music.closeAllConnections();
+        },
+    });
     music.listen(0, "127.0.0.1");
     await once(music, "listening");
     const server = await serve(origin, "opensubsonic");
@@ -380,14 +421,17 @@ async function openSubsonicPlayback(origin, pin, hash) {
     const guestBrowser = await launch(pin);
     const host = await demoPage(hostBrowser, origin, server.url, hash);
     const guest = await demoPage(guestBrowser, origin, server.url, hash);
+    const pages = [host.page, guest.page];
     for (const [page, apiKey] of [[host.page, "host-key"], [guest.page, "guest-key"]]) {
+        page.setDefaultTimeout(12_000);
         await joinDemo(page, "WebTransport");
-        // Observe the real Web Audio start time without a sound card or loopback recorder.
+        // Keep the real media pipeline running and observe even detached audio elements.
         await page.evaluate(() => {
-            const start = AudioBufferSourceNode.prototype.start;
-            AudioBufferSourceNode.prototype.start = function (when, ...args) {
-                start.call(this, when, ...args);
-                window.testPlaybackStart = { context: this.context, when, rate: this.playbackRate.value };
+            window.testPlayers = new Set();
+            const play = HTMLMediaElement.prototype.play;
+            HTMLMediaElement.prototype.play = function () {
+                window.testPlayers.add(this);
+                return play.call(this);
             };
         });
         await page.locator("#music summary").click();
@@ -404,30 +448,47 @@ async function openSubsonicPlayback(origin, pin, hash) {
     for (const { page } of [host, guest]) {
         await page.waitForFunction(id => document.querySelector("#track").textContent === id, song.id);
     }
-    assert.deepEqual(calls, ["host-key", "guest-key"].flatMap(apiKey => [
-        [apiKey, "/music/rest/getSong.view"], [apiKey, "/music/rest/stream.view"],
-    ]));
     await host.page.locator("#status").filter({ hasText: "2 ready" }).waitFor();
     await host.page.locator("#play").click();
-    for (const rate of [1, 1.5]) {
-        if (rate !== 1) {
-            await host.page.locator("#rate").selectOption(String(rate));
-            await host.page.locator("#set-rate").click();
-        }
-        for (const { page } of [host, guest]) {
-            await page.waitForFunction(rate => window.testPlaybackStart?.rate === rate &&
-                window.testPlaybackStart.context.currentTime >= window.testPlaybackStart.when, rate);
-        }
+    await waitForPlayback(pages, song, 1);
+    await host.page.locator("#pause").click();
+    await Promise.all(pages.map(page => page.waitForFunction(() =>
+        [...window.testPlayers].some(media => media.paused && media.currentTime > 0))));
+    await host.page.locator("#position").fill("3");
+    await host.page.locator("#seek").click();
+    await Promise.all(pages.map(page => page.waitForFunction(() =>
+        [...window.testPlayers].some(media => media.paused && !media.seeking && Math.abs(media.currentTime - 3) < 0.05))));
+    await host.page.locator("#play").click();
+    await waitForPlayback(pages, song, 1);
+    await host.page.locator("#rate").selectOption("1.5");
+    await host.page.locator("#set-rate").click();
+    await waitForPlayback(pages, song, 1.5);
+    assert.equal(stalled.length, 2);
+    for (const response of stalled) {
+        assert.ok(!response.destroyed && !response.writableEnded);
+        response.end(wav.subarray(firstChunk));
     }
+    console.log("Both browsers played, paused, sought, resumed and changed rate before the last 32 seconds were sent.");
+
+    await host.page.locator("#song-id").fill(next.id);
+    await host.page.locator("#queue-song").click();
+    if (prefetched.size < 2) await once(music, "prefetched", { signal: AbortSignal.timeout(10_000) });
+    await waitForPlayback(pages, song, 1.5);
     await host.page.locator("#skip").click();
-    for (const { page } of [host, guest]) {
+    await waitForPlayback(pages, next, 1.5);
+    for (const page of pages) {
         await page.locator("#track").filter({ hasText: "add it to the queue" }).waitFor();
         assert.equal(await page.locator("#error").isVisible(), false);
         await page.locator("#leave").click();
         assert.equal(await page.locator("#api-key").inputValue(), "");
     }
+    for (const apiKey of ["host-key", "guest-key"]) {
+        assert.deepEqual(calls.filter(([key]) => key === apiKey), [song, next].flatMap(track => [
+            [apiKey, track.id, "/music/rest/getSong.view"], [apiKey, track.id, "/music/rest/stream.view"],
+        ]));
+    }
     assert.deepEqual([...host.errors, ...guest.errors], []);
-    console.log("Two browsers used separate OpenSubsonic keys, played the same song at 1× and 1.5× and skipped it.");
+    console.log("Both browsers prefetched the next song independently, played it without refetching and cleared the queue at the end.");
     await Promise.all([hostBrowser.close(), guestBrowser.close()]);
     assert.equal(await stop(server.process), 0);
 }
@@ -536,7 +597,8 @@ const pages = createServer(async (request, response) => {
     try {
         const html = request.url === "/";
         const path = html ? join(root, "web/index.html") :
-            /^\/(?:app|protocol|transport|clock|client|audio|opensubsonic)\.mjs$/.test(request.url) ? join(root, "web", request.url) : null;
+            /^\/(?:app|protocol|transport|clock|client|audio|opensubsonic|stream|stream-worker|remote)\.mjs$/.test(request.url)
+                ? join(root, "web", request.url) : null;
         if (!path) return response.writeHead(404).end();
         response.setHeader("Content-Type", html ? "text/html; charset=utf-8" : "text/javascript");
         response.end(await readFile(path));

@@ -37,7 +37,8 @@
             <label>Your music API key <input id="api-key" type="password" autocomplete="off"></label>
             <label>Song ID <input id="song-id" placeholder="Leave blank to load the room track"></label>
             <button id="load-song">Load song</button>
-            <p>Load the whole track before playback. Only the person choosing a new song needs to add it to the queue.</p>
+            <button id="queue-song" disabled>Queue another song</button>
+            <p>Load the room track once to follow this library. To start a room, enter a song ID, load it and add it to the queue. Queue another ID while listening to prepare the next song.</p>
         </details>
         <output id="loaded"></output>
         <div class="actions">

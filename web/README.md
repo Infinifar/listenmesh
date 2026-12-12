@@ -29,11 +29,22 @@ copy of that 32-byte file before joining.
 - For [OpenSubsonic or Navidrome](../docs/opensubsonic.md), use the same library
   alias and separate API keys. The host enters a song ID, loads the song and
   adds it to the queue. Listeners leave the ID blank and click **Load song**.
-  The demo fetches and decodes one complete song per device.
+  Each device starts buffering the song with its own credentials. Click
+  **Load song** once per device to authorize playback for this library.
 
-Check the ready count, then use the host's controls. **Next** removes the
-current entry. **Set speed** works during playback and changes pitch as well
-as speed. The room carries only control data and track references.
+Check the ready count, then use the host's controls. To add another remote
+track, enter its ID and click **Queue another song**. Both browsers prepare
+the next entry while playback continues. **Next** removes the current entry.
+For remote tracks the host advances the queue at the end of the song.
+**Set speed** works during playback. Local Web Audio playback changes pitch
+with speed. Remote tracks use the browser's native media decoder.
+
+Serve the complete `web/` directory at a dedicated scope. The demo registers
+[`stream-worker.mjs`](stream-worker.mjs) when you load a remote song. It handles
+only tab-specific audio URLs and never stores music credentials. Use HTTPS
+or loopback HTTP and serve `.mjs` as JavaScript. Without worker support,
+transferable streams or a known byte count, the demo displays **Downloaded**
+and uses the complete song. See [streaming requirements](../docs/opensubsonic.md#browser-playback).
 
 The audio player slews by up to ±0.005× from the room rate. It seeks after
 three consecutive errors from 12 ms to below 220 ms, or one error of at least
@@ -56,9 +67,10 @@ drops only a playing guest's UDP path and checks that it recovers the same
 membership and timeline over WebSocket within 10 seconds while the host
 stays connected.
 
-The default test also runs two browsers against a local OpenSubsonic fixture
-and verifies separate authenticated requests, playback, speed changes and
-skipping the track. It uses Python 3 to generate a WAV fixture.
+The default test also runs two browsers against a local OpenSubsonic fixture.
+It withholds the last 32 seconds of a 40-second WAV until both browsers
+play, seek and change speed. It checks separate credentials, prefetching,
+reuse on skip and automatic queue advancement. Python 3 generates the WAVs.
 
 `--audio` uses the demo page in two Chromium processes and records their
 outputs in one stereo PipeWire capture. It checks late join, pause and resume,

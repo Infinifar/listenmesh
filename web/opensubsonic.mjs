@@ -27,10 +27,16 @@ export class OpenSubsonic {
         return { provider: this.#provider, id, duration: null, fingerprint: null };
     }
 
-    async #request(endpoint, params, signal) {
+    accepts(track) {
+        return track?.provider === this.#provider && track.fingerprint == null &&
+            typeof track.id === "string" && track.id.length > 0;
+    }
+
+    async #request(endpoint, params, signal, range) {
         const response = await fetch(new URL(`${endpoint}.view`, this.#base), {
             method: "POST", credentials: "omit", redirect: "error", cache: "no-store",
             referrerPolicy: "no-referrer", signal,
+            headers: range ? { Range: range } : {},
             body: new URLSearchParams({
                 c: "ListenMesh", v: "1.16.1", f: "json", apiKey: this.#apiKey, ...params,
             }),
@@ -40,7 +46,7 @@ export class OpenSubsonic {
     }
 
     // Return the stream untouched so a native or incremental player can consume its body.
-    async open(track, { signal } = {}) {
+    async open(track, { signal, range } = {}) {
         if (track?.provider !== this.#provider) throw new Error("This track belongs to a different music library.");
         if (track.fingerprint != null) throw new Error("This adapter cannot verify a fingerprinted stream.");
         const { id } = this.reference(track.id);
@@ -52,11 +58,20 @@ export class OpenSubsonic {
             throw new Error(`Music server rejected getSong${Number.isInteger(code) ? " (" + code + ")" : ""}.`);
         }
         if (result.song?.id !== id) throw new Error("Music server returned a different song ID.");
-        const response = await this.#request("stream", { id, format: "raw" }, signal);
+        const response = await this.#request("stream", { id, format: "raw" }, signal, range);
         const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
         if (!type?.startsWith("audio/") && type !== "application/octet-stream" && type !== "application/ogg") {
             await response.body?.cancel();
             throw new Error("Music server did not return audio. Check access to this song.");
+        }
+        // The provider's original byte count can restore seekability behind
+        // a proxy that strips Content-Length from a raw (untranscoded) stream.
+        const size = result.song.size;
+        if (response.status === 200 && !response.headers.has("content-length") &&
+            Number.isSafeInteger(size) && size > 0) {
+            const headers = new Headers(response.headers);
+            headers.set("Content-Length", size);
+            return new Response(response.body, { headers });
         }
         return response;
     }

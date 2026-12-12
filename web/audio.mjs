@@ -28,40 +28,30 @@ export class RoomAudio {
 
     get matching() {
         const track = this.#client.snapshot?.queue[0];
-        if (!track || track.provider !== this.content?.provider) return false;
-        if (track.provider !== "local") return track.id === this.content.id && track.fingerprint == null;
-        return track.fingerprint?.algorithm === "sha256" && hex(track.fingerprint.value) === this.#file.digest;
+        return this.#file !== null && track?.provider === "local" &&
+            track.fingerprint?.algorithm === "sha256" && hex(track.fingerprint.value) === this.#file.digest;
     }
 
-    load(file) {
-        return this.#load(async () => {
-            const input = await file.arrayBuffer();
-            const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
-            const content = { provider: "local", id: file.name, fingerprint: { algorithm: "sha256", value: digest } };
-            return { input, digest: hex(digest), content };
-        });
-    }
-
-    loadSong(music, track) {
-        return this.#load(async signal => {
-            const response = await music.open(track, { signal });
-            return { input: await response.arrayBuffer(), content: music.reference(track.id) };
-        });
-    }
-
-    async #load(read) {
+    async load(file) {
         this.#loading?.abort();
         const request = this.#loading = new AbortController();
         try {
             await this.#context.resume();
-            const { input, digest, content } = await read(request.signal);
+            const input = await file.arrayBuffer();
+            const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
             request.signal.throwIfAborted();
             const buffer = await this.#context.decodeAudioData(input);
             request.signal.throwIfAborted();
             this.#stop();
             this.#ready = null;
-            content.duration = BigInt(Math.floor(buffer.duration * 1_000));
-            this.#file = { buffer, digest, content };
+            this.#file = {
+                buffer, digest: hex(digest),
+                content: {
+                    provider: "local", id: file.name,
+                    duration: BigInt(Math.floor(buffer.duration * 1_000)),
+                    fingerprint: { algorithm: "sha256", value: digest },
+                },
+            };
             this.#synchronize();
         } finally {
             if (this.#loading === request) this.#loading = null;
@@ -91,7 +81,7 @@ export class RoomAudio {
         const snapshot = client.snapshot;
         if (!snapshot) return;
         const track = snapshot.queue[0];
-        const ready = this.matching && this.#context.state === "running";
+        const ready = this.matching && !snapshot.awaitingTimeline && this.#context.state === "running";
         if (client.transport && track) {
             const readied = `${client.version.epoch}/${snapshot.queueRev}/${snapshot.state === 2 ? snapshot.timeline.rev : "ready"}/${ready}`;
             if (readied !== this.#ready) {
@@ -103,7 +93,7 @@ export class RoomAudio {
         } else {
             this.#ready = null;
         }
-        if (!ready || snapshot.awaitingTimeline) {
+        if (!ready) {
             this.#stop();
             return;
         }

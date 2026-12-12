@@ -85,11 +85,11 @@ export class RoomClient extends EventTarget {
     }
 
     suggest(content) { return this.#send(4, { ...content, seq: 0 }); }
-    ready(buffered) { return this.#send(3, { ready: buffered !== null, buffered }); }
+    ready(buffered, ready = buffered !== null) { return this.#send(3, { ready, buffered }); }
 
-    intent(action, value) {
+    intent(action, value, { immediate = false } = {}) {
         if (!this.canControl || !this.#clock.estimate) throw new Error("room clock or host authority unavailable");
-        const at = this.#clock.roomAt(performance.now() + 450);
+        const at = immediate ? null : this.#clock.roomAt(performance.now() + 450);
         const argument = action === 4 ? { rate: value } : { position: value };
         return this.#send(5, { action, at, ...argument });
     }

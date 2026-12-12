@@ -3,6 +3,8 @@ import { webcrypto } from "node:crypto";
 import test from "node:test";
 import { RoomAudio } from "../web/audio.mjs";
 import { OpenSubsonic } from "../web/opensubsonic.mjs";
+import { bufferedEnd, RemotePlayer } from "../web/remote.mjs";
+import { mediaResponse } from "../web/stream.mjs";
 
 globalThis.crypto ??= webcrypto;
 
@@ -36,6 +38,124 @@ const id = "曲目+1/&id=other";
 const song = () => Response.json({ "subsonic-response": { status: "ok", song: { id } } });
 const stream = () => new Response("fixture", { headers: { "Content-Type": "audio/wav" } });
 
+test("byte-range replies handle split network chunks, suffixes and out-of-file requests", async () => {
+    const reply = range => mediaResponse(new Response(new ReadableStream({
+        start(controller) {
+            for (const text of ["012", "3456", "789"]) controller.enqueue(new TextEncoder().encode(text));
+            controller.close();
+        },
+    }), { headers: { "Content-Type": "audio/mpeg", "Content-Length": "10" } }), range);
+    assert.equal(await reply(null).text(), "0123456789");
+    for (const [range, expected, contentRange] of [
+        ["bytes=0-", "0123456789", "bytes 0-9/10"],
+        ["bytes=0-1", "01", "bytes 0-1/10"],
+        ["bytes=2-7", "234567", "bytes 2-7/10"],
+        ["bytes=-4", "6789", "bytes 6-9/10"],
+        ["bytes=5-99", "56789", "bytes 5-9/10"],
+    ]) {
+        const result = reply(range);
+        assert.equal(result.status, 206);
+        assert.equal(result.headers.get("Content-Range"), contentRange);
+        assert.equal(result.headers.get("Content-Length"), String(expected.length));
+        assert.equal(await result.text(), expected);
+    }
+    assert.equal(reply("bytes=10-").status, 416);
+    const partial = () => new Response("789", { status: 206, headers: {
+        "Content-Length": "3", "Content-Type": "audio/mpeg",
+    } });
+    const remote = mediaResponse(partial(), "bytes=7-", 10);
+    assert.equal(remote.headers.get("Content-Range"), "bytes 7-9/10");
+    assert.equal(await remote.text(), "789");
+    assert.throws(() => mediaResponse(partial(), "bytes=6-", 10), /different audio range/);
+});
+
+const ranges = (...intervals) => ({
+    length: intervals.length, start: i => intervals[i][0], end: i => intervals[i][1],
+});
+
+test("a seek inside a hole cannot use a later range as proof of readiness", () => {
+    const buffered = ranges([0, 3], [5, 9]);
+    assert.equal(bufferedEnd(buffered, 2), 3);
+    assert.equal(bufferedEnd(buffered, 3), null);
+    assert.equal(bufferedEnd(buffered, 4), null);
+    assert.equal(bufferedEnd(buffered, 5), 9);
+});
+
+test("a stale prefetch is cancelled and only the new queue head can report or advance", async t => {
+    const players = [];
+    const previous = globalThis.Audio;
+    t.after(() => { if (previous) globalThis.Audio = previous; else delete globalThis.Audio; });
+    globalThis.Audio = class extends EventTarget {
+        currentTime = 0;
+        duration = 30;
+        readyState = 3;
+        buffered = ranges([0, 6]);
+        seekable = ranges([0, 30]);
+        paused = true;
+        constructor() { super(); players.push(this); }
+        pause() { this.paused = true; }
+        async play() { this.paused = false; }
+        load() {}
+        removeAttribute() {}
+    };
+    const music = new OpenSubsonic(options);
+    const requests = [];
+    t.mock.method(music, "open", async (track, { signal }) => {
+        requests.push({ track, signal });
+        return stream();
+    });
+    const track = (entry, id) => ({ entry, ...music.reference(id) });
+    const first = track(1n, "song");
+    const again = track(3n, "song");
+    const ready = [];
+    const client = Object.assign(new EventTarget(), {
+        transport: "WebSocket", version: { epoch: 1n }, canControl: true,
+        clock: { estimate: { count: 3 }, localAt: () => performance.now() - 1 },
+        snapshot: { queue: [first, track(2n, "old")], state: 0, timeline: { rev: 1n, position: 0n, rate: 0 } },
+        async ready(end, value) { ready.push([end, value]); },
+    });
+    let ended = 0;
+    const player = new RemotePlayer(client, music, first, {
+        changed() {}, error: assert.fail, ended() { ended++; },
+    });
+    t.after(() => player.close());
+    const update = () => client.dispatchEvent(new Event("update"));
+    players[0].dispatchEvent(new Event("canplay"));
+    assert.deepEqual(ready.at(-1), [6000n, true]);
+    client.snapshot.queue = [first, again];
+    update();
+    assert.equal(requests[1].signal.aborted, true);
+    players[1].dispatchEvent(new Event("ended"));
+    players[2].dispatchEvent(new Event("canplay"));
+    assert.equal(players[2].paused, true);
+    client.snapshot.state = 2;
+    client.snapshot.timeline = { rev: 2n, position: 9000n, rate: 0 };
+    update();
+    assert.deepEqual(ready.at(-1), [null, false]);
+    assert.equal(players[0].currentTime, 9);
+    players[0].buffered = ranges([0, 15]);
+    players[0].dispatchEvent(new Event("progress"));
+    assert.deepEqual(ready.at(-1), [15000n, true]);
+    client.snapshot.state = 1;
+    client.snapshot.timeline = { rev: 3n, position: 0n, rate: 1_000_000 };
+    client.snapshot.queue = [again, { ...track(4n, "other"), provider: "opensubsonic:unknown" }];
+    update();
+    assert.equal(requests[0].signal.aborted, true);
+    assert.equal(requests.length, 3);
+    assert.equal(players[2].paused, false);
+    client.canControl = false;
+    players[2].ended = true;
+    players[2].dispatchEvent(new Event("ended"));
+    assert.equal(ended, 0);
+    client.canControl = true;
+    update();
+    update();
+    assert.equal(ended, 1);
+    await new Promise(resolve => setImmediate(resolve));
+    player.close();
+    assert.equal(requests[2].signal.aborted, true);
+});
+
 test("music requests use only local settings and the exact song ID", async t => {
     const requests = [];
     t.mock.method(globalThis, "fetch", async (url, init) => {
@@ -60,6 +180,30 @@ test("music requests use only local settings and the exact song ID", async t => 
     assert.deepEqual(requests, ["https://example.org/music/rest/getSong.view", "https://example.org/music/rest/stream.view"]);
 });
 
+test("only the audio request carries a range and metadata can supply the raw byte count", async t => {
+    const music = new OpenSubsonic(options);
+    const requests = [];
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+        requests.push([url.pathname, init.headers.Range]);
+        if (url.pathname.endsWith("/getSong.view")) {
+            return Response.json({ "subsonic-response": { status: "ok", song: { id, size: 7 } } });
+        }
+        if (!init.headers.Range) return stream();
+        return new Response("ure", {
+            status: 206, headers: { "Content-Type": "audio/wav", "Content-Length": 3 },
+        });
+    });
+    const full = await music.open(music.reference(id));
+    assert.equal(full.headers.get("content-length"), "7");
+    const partial = await music.open(music.reference(id), { range: "bytes=4-" });
+    assert.equal(partial.status, 206);
+    assert.equal(partial.headers.get("content-length"), "3");
+    assert.deepEqual(requests, [
+        ["/music/rest/getSong.view", undefined], ["/music/rest/stream.view", undefined],
+        ["/music/rest/getSong.view", undefined], ["/music/rest/stream.view", "bytes=4-"],
+    ]);
+});
+
 test("invalid settings, access failures and wrong tracks do not reach the decoder", async t => {
     for (const server of ["http://example.org", "https://u:p@music.test", "https://music.test/?apiKey=a"]) {
         assert.throws(() => new OpenSubsonic({ ...options, server }));
@@ -80,21 +224,18 @@ test("invalid settings, access failures and wrong tracks do not reach the decode
     assert.equal(responses.length, 0);
 });
 
-test("remote audio is ready only for the configured song and a running audio context", async t => {
-    const responses = [song(), stream()];
-    t.mock.method(globalThis, "fetch", async () => responses.shift());
-    const music = new OpenSubsonic(options);
+test("local audio is ready only for a matching fingerprint and a running audio context", async () => {
     const ready = [];
-    const track = { ...music.reference(id), entry: 1n };
     const client = Object.assign(new EventTarget(), {
         transport: "WebSocket", version: { epoch: 1n }, clock: {},
-        snapshot: { queue: [track], queueRev: 1n, state: 0 },
         async ready(duration) { ready.push(duration); },
     });
     const context = new OutputContext();
     const player = new RoomAudio(client, context);
-    await player.loadSong(music, track);
-    assert.deepEqual(player.content, { ...music.reference(id), duration: 60_000n });
+    await player.load({ name: "track.wav", async arrayBuffer() { return new ArrayBuffer(8); } });
+    const track = { ...player.content, entry: 1n };
+    client.snapshot = { queue: [track], queueRev: 1n, state: 0 };
+    client.dispatchEvent(new Event("update"));
     assert.equal(player.matching, true);
     context.state = "suspended";
     context.dispatchEvent(new Event("statechange"));
