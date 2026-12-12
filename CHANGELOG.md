@@ -41,8 +41,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 - The CLI checks missing values and invalid UTF-8, reports server option errors
   in argument order and checks the queue before starting a suggested track.
   Single-room servers share validation, startup and shutdown handling.
-- The iOS smoke app targets ARM64 on Apple Silicon simulators and allows
-  enough time for the initial installation.
+- The iOS smoke app targets ARM64 on Apple Silicon simulators. The test
+  allows three minutes each for runtime discovery and initial installation.
 
 ## [0.1.0] - 2026-12-04
 

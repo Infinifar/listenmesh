@@ -76,8 +76,11 @@ def create_simulator(name):
     sdk_version = run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version",
                       stdout=subprocess.PIPE, text=True, timeout=30).stdout.strip()
     sdk_major_minor = tuple(map(int, sdk_version.split(".")[:2]))
+    # The first simctl call can start CoreSimulator and mount runtime images.
+    # Give discovery the same cold-start budget as booting the simulator.
+    print(f"Looking for iPhone simulator runtimes for iOS SDK {sdk_version}", flush=True)
     runtimes = json.loads(simctl("list", "runtimes", "available", "--json",
-                                 stdout=subprocess.PIPE, text=True, timeout=30).stdout)["runtimes"]
+                                 stdout=subprocess.PIPE, text=True, timeout=180).stdout)["runtimes"]
     candidates = []
     for runtime in runtimes:
         identifier = runtime["identifier"]
