@@ -25,7 +25,11 @@ field.
    Album IDs, titles and share links identify different things.
 4. On the listener, leave **Song ID** empty and click **Load song**. The page
    uses the room's current track. When the status shows **2 ready**, the host
-   clicks **Play**. Try **Set speed**, **Pause**, **Seek** and **Next**.
+   clicks **Play**. Try **Set speed**, **Pause** and **Seek**.
+5. Enter a second ID and click **Queue another song**. Both players should
+   show **Buffered next** once the second decoder can play. Click **Next** or
+   let the current track finish. Neither device has to load the second song
+   manually. On Android, see the [Kotlin player example](../sdk/android/README.md).
 
 | Setting | Host at home | Listener away from home |
 |---|---|---|
@@ -80,11 +84,37 @@ async function openCurrent(client, signal) {
 }
 ```
 
-For a concrete Web Audio implementation, see [app.mjs](../web/app.mjs) and
-[RoomAudio.loadSong](../web/audio.mjs). The demo holds one decoded song in
-memory. It downloads the entire track before declaring readiness. Loading a
-different song replaces that buffer. After a skip, load the new room track on
-each device. This makes short, browser-decodable tracks a good starting point.
+### Browser playback
+
+[RemotePlayer](../web/remote.mjs) keeps one decoder for the current entry and
+one for the next entry. It reuses the prepared decoder only if the room entry
+number, provider and song ID match. Replacing an entry or leaving the room
+cancels its fetch. Two consecutive plays of the same recording have distinct
+entry numbers. Only the host sends `SkipNext` after the decoder signals the
+end of playback. Room delivery and decoder startup can introduce a short gap.
+
+[The page](../web/stream.mjs) transfers each authenticated response body to
+a [service worker](../web/stream-worker.mjs) through a private message port.
+The browser plays an opaque same-origin URL. The worker handles only audio
+requests under `.listenmesh-audio/` for the requesting tab. It never receives
+the key and does not write to Cache Storage. If another application controls
+the page, the demo leaves its worker alone.
+
+For progressive playback use a browser with transferable streams, a supported
+audio format and a server that supplies the raw byte length in `Content-Length`
+or `getSong.song.size`. The demo uses a complete download as a fallback when
+these streaming APIs or a byte count are unavailable. Some codecs require a
+file trailer before they can play. Seeking outside the buffer works best if
+the server honors single byte ranges on POST. A server returning the whole
+file may require another forward download up to the target. If autoplay is
+blocked, interact with the page and click **Load song** again.
+
+Readiness follows the continuous buffered range containing the room target.
+The player waits for 350 ms of data or the end of the file. It reports
+buffering when that range is missing or a seek is in progress. A prefetched
+entry cannot report readiness for the current song.
+
+### Other players
 
 For progressive playback in a music app, feed `response.body` to a streaming
 decoder. Cancel outdated loads on a queue-head change. Check the entry ID again
@@ -152,6 +182,7 @@ Keep keys, signed URLs, request bodies and audio bytes out of room messages and 
 
 Build `lmp-cli`, then run `bash tools/test_web_browser.sh` with Chrome installed.
 The test starts an isolated room and an OpenSubsonic fixture. Two Chromium
-instances request the same track with distinct keys, start Web Audio playback,
-change speed and skip the track. No live account is required. This checks
+instances request the same track with distinct keys, play, seek and change
+speed before the response finishes. They then reuse the prefetched next
+entry and observe its natural end. No live account is required. This checks
 playback scheduling. Acoustic skew requires a [separate recording](../web/README.md#loopback-verification).

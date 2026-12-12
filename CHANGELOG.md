@@ -11,6 +11,11 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Added
 
+- Progressive OpenSubsonic playback in the browser, with byte-range seeks,
+  prefetching of the next entry and host-driven advancement on natural end.
+- A [Kotlin Android player example](sdk/android/README.md) with streaming
+  MediaDataSource, scheduled playback and next-track preparation.
+
 - The browser demo can load a shared OpenSubsonic song ID from Navidrome
   or another compatible server. Each device uses its own API key. See the
   [integration examples](docs/opensubsonic.md).
@@ -128,6 +133,9 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   advertise support. Other clients receive a complete room snapshot.
 
 ### Fixed
+
+- The room ignores stale skip requests after a queue-head change or group
+  seek, including a delayed duplicate of a manual skip.
 
 - The server now handles scheduled skips and rate changes. Pause and restart
   preserve the nominal speed. Back up room state before upgrading because old

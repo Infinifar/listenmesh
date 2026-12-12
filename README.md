@@ -14,10 +14,11 @@ The v0.1.0 [native CLI](crates/lmp-cli/README.md) and [browser demo](web/README.
 use matching local files on each device. The CLI plays WAV, FLAC and MP3 files,
 and the browser demo connects over WebTransport or WebSocket.
 
-The browser demo in this checkout also supports
-[OpenSubsonic and Navidrome](docs/opensubsonic.md). Share a library alias and
-song ID in the room. Each listener uses their own API key to fetch and decode
-the song before playback. Audio and credentials stay out of the room.
+The current [browser demo](web/README.md) and [Android player example](sdk/android/README.md)
+also support [OpenSubsonic and Navidrome](docs/opensubsonic.md). Each device
+uses its own account to stream the current track and prepare the next one.
+The room shares a library alias and song ID. Audio and credentials stay out
+of the room.
 
 ## Run the CLI
 
