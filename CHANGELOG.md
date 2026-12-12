@@ -123,6 +123,9 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Fixed
 
+- `serve`, `serve-web` and `serve-node` report the first invalid option in command-line
+  order. Required combinations such as checkpoint options with `--state-dir` are
+  checked after all options have been read.
 - Build the iOS smoke app for ARM64 on Apple Silicon simulators.
 - Release assembly accepts integral totals from PowerShell's Windows test
   receipt and records the verified integer count in the release manifest.

@@ -10,7 +10,9 @@ use lmp_server::room::RoomConfig;
 use lmp_server::storage::RoomStore;
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 
-use super::{AppResult, export_metrics, read_join_token, server_options, server_shutdown, value};
+use super::{
+    AppResult, ServerMode, export_metrics, read_join_token, server_options, server_shutdown, value,
+};
 
 pub(crate) async fn serve_command(mut args: impl Iterator<Item = String>) -> AppResult {
     let address = value(&mut args, "bind socket address")?.parse()?;
@@ -18,8 +20,7 @@ pub(crate) async fn serve_command(mut args: impl Iterator<Item = String>) -> App
     let origin = value(&mut args, "browser origin")?;
     let certificate = PathBuf::from(value(&mut args, "certificate chain PEM")?);
     let key = PathBuf::from(value(&mut args, "private key PEM")?);
-    let options = server_options(args)?;
-    options.validate_single_room()?;
+    let options = server_options(ServerMode::WebRoom, args)?;
     let directory = options.state_dir.ok_or("serve-web requires --state-dir")?;
     let shutdown = server_shutdown()?;
     let join_token = read_join_token(options.join_token_file.as_deref()).await?;

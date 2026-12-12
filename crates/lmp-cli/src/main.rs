@@ -123,6 +123,13 @@ impl ClientTarget {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum ServerMode {
+    NativeRoom,
+    WebRoom,
+    Node,
+}
+
 #[derive(Default)]
 struct ServerOptions {
     metrics_addr: Option<SocketAddr>,
@@ -132,48 +139,49 @@ struct ServerOptions {
     udp_recv_buffer: Option<NonZeroUsize>,
     udp_recv_sockets: Option<NonZeroU8>,
     policy: WriteBehindConfig,
-    checkpoint_options: bool,
     ws_only: bool,
 }
 
-impl ServerOptions {
-    fn validate_single_room(&self) -> AppResult {
-        let flag = if self.max_rooms.is_some() {
-            "--max-rooms"
-        } else if self.udp_recv_buffer.is_some() {
-            "--udp-recv-buffer"
-        } else if self.udp_recv_sockets.is_some() {
-            "--udp-recv-sockets"
-        } else {
-            return Ok(());
-        };
-        Err(format!("{flag} requires serve-node").into())
-    }
-}
-
-fn server_options(mut args: impl Iterator<Item = String>) -> AppResult<ServerOptions> {
+fn server_options(
+    mode: ServerMode,
+    mut args: impl Iterator<Item = String>,
+) -> AppResult<ServerOptions> {
     let mut options = ServerOptions::default();
+    let mut has_checkpoint_option = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--metrics-addr" => options.metrics_addr = Some(value(&mut args, &arg)?.parse()?),
             "--join-token-file" => options.join_token_file = Some(value(&mut args, &arg)?.into()),
+            "--state-dir" if mode == ServerMode::Node => {
+                return Err("serve-node uses its catalog directory for state".into());
+            }
             "--state-dir" => options.state_dir = Some(value(&mut args, &arg)?.into()),
+            "--max-rooms" | "--udp-recv-buffer" | "--udp-recv-sockets"
+                if mode != ServerMode::Node =>
+            {
+                return Err(format!("{arg} requires serve-node").into());
+            }
             "--max-rooms" => options.max_rooms = Some(value(&mut args, &arg)?.parse()?),
             "--udp-recv-buffer" => options.udp_recv_buffer = Some(value(&mut args, &arg)?.parse()?),
             "--udp-recv-sockets" => {
                 options.udp_recv_sockets = Some(value(&mut args, &arg)?.parse()?)
             }
-            "--ws-only" => options.ws_only = true,
+            "--ws-only" if mode == ServerMode::WebRoom => options.ws_only = true,
+            "--ws-only" => return Err("--ws-only requires serve-web".into()),
             "--checkpoint-revs" => {
-                options.checkpoint_options = true;
+                has_checkpoint_option = true;
                 options.policy.max_revisions = value(&mut args, &arg)?.parse()?;
             }
             "--checkpoint-ms" => {
-                options.checkpoint_options = true;
+                has_checkpoint_option = true;
                 options.policy.max_delay = Duration::from_millis(value(&mut args, &arg)?.parse()?);
             }
             _ => return Err(format!("unexpected server argument {arg}").into()),
         }
+    }
+    // --state-dir can appear after either checkpoint option.
+    if mode == ServerMode::NativeRoom && has_checkpoint_option && options.state_dir.is_none() {
+        return Err("checkpoint options require --state-dir".into());
     }
     Ok(options)
 }
@@ -782,14 +790,7 @@ async fn run() -> AppResult {
         }
         Some("serve") => {
             let settings = connection_args(&mut args)?;
-            let options = server_options(args)?;
-            options.validate_single_room()?;
-            if options.ws_only {
-                return Err("--ws-only requires serve-web".into());
-            }
-            if options.checkpoint_options && options.state_dir.is_none() {
-                return Err("checkpoint options require --state-dir".into());
-            }
+            let options = server_options(ServerMode::NativeRoom, args)?;
             let join_token = read_join_token(options.join_token_file.as_deref()).await?;
             run_server(
                 settings,
@@ -845,7 +846,42 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppResult, join_options};
+    use super::{AppResult, ServerMode, join_options, server_options};
+
+    #[test]
+    fn checkpoint_options_allow_state_dir_in_either_order() -> AppResult {
+        for flags in [
+            [
+                "--checkpoint-revs",
+                "3",
+                "--checkpoint-ms",
+                "40",
+                "--state-dir",
+                "state",
+            ],
+            [
+                "--state-dir",
+                "state",
+                "--checkpoint-ms",
+                "40",
+                "--checkpoint-revs",
+                "3",
+            ],
+        ] {
+            let options =
+                server_options(ServerMode::NativeRoom, flags.map(str::to_owned).into_iter())?;
+            assert_eq!(
+                options.state_dir.as_deref(),
+                Some(std::path::Path::new("state"))
+            );
+            assert_eq!(options.policy.max_revisions, 3);
+            assert_eq!(
+                options.policy.max_delay,
+                std::time::Duration::from_millis(40)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn output_device_can_be_selected_for_audio_playback() -> AppResult {
