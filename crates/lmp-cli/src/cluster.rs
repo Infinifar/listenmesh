@@ -12,8 +12,8 @@ use lmp_server::room::RoomConfig;
 use lmp_server::sharding::{ShardNode, Topology, rebalance};
 
 use super::{
-    AppResult, export_certificate, export_metrics, load_identity, read_join_token, server_options,
-    server_shutdown, value,
+    AppResult, ServerMode, export_certificate, export_metrics, load_identity, read_join_token,
+    server_options, server_shutdown, value,
 };
 
 pub(crate) fn routed_room(name: String) -> AppResult<RoomId> {
@@ -64,13 +64,7 @@ pub(crate) async fn node_command(mut args: impl Iterator<Item = String>) -> AppR
     let name = id.clone();
     let tls_name = value(&mut args, "TLS name")?;
     let certificate = PathBuf::from(value(&mut args, "certificate path")?);
-    let options = server_options(args)?;
-    if options.ws_only {
-        return Err("--ws-only requires serve-web".into());
-    }
-    if options.state_dir.is_some() {
-        return Err("serve-node uses its catalog directory for state".into());
-    }
+    let options = server_options(ServerMode::Node, args)?;
     let shutdown = server_shutdown()?;
     let join_token = read_join_token(options.join_token_file.as_deref()).await?;
     let (node, identity) = tokio::task::spawn_blocking(move || {
