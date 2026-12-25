@@ -457,6 +457,78 @@ fn skip_next_survives_tail_appends_but_not_a_new_head_or_seek() {
 }
 
 #[test]
+fn appending_while_a_skip_is_pending_keeps_its_deadline() {
+    let (inbox, mut room, rev) = established_pair(8);
+    submit(&inbox, &mut room, suggest(HOST, rev, "first".into(), 0));
+    let head = room.snapshot().queue_rev;
+    let skip = host_action(PlayAction::SkipNext, head, 1_000, 5_000);
+    submit(&inbox, &mut room, skip);
+    submit(&inbox, &mut room, suggest(HOST, head, "second".into(), 1));
+    let appended = room.snapshot();
+    assert_eq!(appended.queue.len(), 2);
+    submit(
+        &inbox,
+        &mut room,
+        RoomInput::Tick {
+            now: HostTime(5_000),
+        },
+    );
+    assert_eq!(room.snapshot().queue, appended.queue[1..]);
+    assert_eq!(room.snapshot().timeline.base_host_time, HostTime(5_000));
+}
+
+#[test]
+fn consecutive_seeks_may_share_the_same_observed_revision() {
+    let (inbox, mut room, rev) = established_pair(8);
+    submit(&inbox, &mut room, suggest(HOST, rev, "first".into(), 0));
+    let observed = room.snapshot().queue_rev;
+    let seek = |pos, now| {
+        host_action(
+            PlayAction::Seek { pos_ms: PosMs(pos) },
+            observed,
+            now,
+            4_000,
+        )
+    };
+    submit(&inbox, &mut room, seek(1_500, 2_000));
+    let first = room.snapshot().timeline;
+    submit(&inbox, &mut room, seek(500, 3_000));
+    let second = room.snapshot().timeline;
+    assert_eq!(first.base_pos_ms, PosMs(1_500));
+    assert_eq!(second.base_pos_ms, PosMs(500));
+    assert!(second.rev > first.rev);
+}
+
+#[test]
+fn group_seek_cancels_an_already_scheduled_skip_for_the_old_playhead() {
+    // The old skip can be due before or after the seek takes effect.
+    for skip_at in [3_500, 5_000] {
+        let (inbox, mut room, rev) = established_pair(8);
+        for (seq, id) in [(0, "first"), (1, "second")] {
+            submit(&inbox, &mut room, suggest(HOST, rev, id.into(), seq));
+        }
+        let head = room.snapshot().queue_rev;
+        let skip = host_action(PlayAction::SkipNext, head, 2_000, skip_at);
+        submit(&inbox, &mut room, skip);
+        let seek = PlayAction::Seek { pos_ms: PosMs(500) };
+        submit(&inbox, &mut room, host_action(seek, head, 3_000, 4_000));
+        let seeking = room.snapshot();
+        assert_eq!(seeking.timeline.base_pos_ms, PosMs(500));
+        let tick = |at| RoomInput::Tick { now: HostTime(at) };
+        submit(&inbox, &mut room, tick(skip_at));
+        assert_eq!(room.snapshot(), seeking);
+
+        // A new timer based on the seek must fire exactly at its own deadline.
+        let skip = host_action(PlayAction::SkipNext, seeking.timeline.rev, 6_000, 7_000);
+        submit(&inbox, &mut room, skip);
+        submit(&inbox, &mut room, tick(6_999));
+        assert_eq!(room.snapshot(), seeking);
+        submit(&inbox, &mut room, tick(7_000));
+        assert_eq!(room.snapshot().queue, seeking.queue[1..]);
+    }
+}
+
+#[test]
 fn skip_next_switches_at_the_anchor_and_invalidates_old_readiness() {
     let (inbox, mut room, rev) = established_pair(8);
     for (seq, id) in [(0, "first"), (1, "second")] {

@@ -99,9 +99,14 @@ When a saved room already contains a song, omit `--track` and supply its matchin
 local file. The native player follows room speeds from 0.25× to 4× through
 resampling, which changes pitch. Slew statistics measure only drift correction.
 
-Back up the private state directory before upgrading. The current server reads
-older checkpoints. Older binaries cannot read records saved with a non-default
-nominal speed or a scheduled skip.
+Back up the private state directory before upgrading. When loading a v0.1.1
+checkpoint, the server cancels a scheduled skip if a group seek might have
+invalidated it. The host can request another skip. The queue and nominal
+speed are preserved.
+
+Use the backup to roll back. Version 0.1.1 cannot read the new
+[scheduled skip records](../../docs/adr/0011-write-behind-room-storage.md#scheduled-skips-across-restarts).
+Versions before 0.1.1 also cannot read records with a non-default nominal speed.
 
 Use a fixed listening address and a private state directory when starting the
 server. Keep any configured join token and use the same command on restart.

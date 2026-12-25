@@ -41,7 +41,8 @@ function refresh() {
     byId("loaded").textContent = file.disabled ? "Loading audio…" : loaded;
     byId("queue-song").disabled = file.disabled || !audio?.matching || !(audio instanceof RemotePlayer) || !client.transport;
     byId("add").disabled = file.disabled || !audio?.content || !client.transport || audio.matching;
-    if (skipping && (!client.canControl || track?.entry !== skipping.entry || performance.now() >= skipping.until)) {
+    if (skipping && (!client.canControl || track?.entry !== skipping.entry ||
+        (state === 2 && timeline.rev !== skipping.rev) || performance.now() >= skipping.until)) {
         skipping = null;
     }
     const canControl = client.canControl && estimate?.count >= 3 && !skipping;
@@ -62,10 +63,12 @@ function showError(cause) {
 
 async function invoke(action) {
     error.hidden = true;
-    try { await action(); } catch (cause) {
+    try { return await action(); } catch (cause) {
         if (cause.name !== "AbortError") showError(cause);
+        return false;
+    } finally {
+        refresh();
     }
-    refresh();
 }
 
 form.addEventListener("submit", event => {
@@ -149,14 +152,18 @@ byId("add").addEventListener("click", () => invoke(() => client.suggest(audio.co
 byId("play").addEventListener("click", () => invoke(() => client.intent(0)));
 byId("pause").addEventListener("click", () => invoke(() => client.intent(1)));
 async function skip(immediate) {
-    if (skipping || !client.canControl || !client.snapshot.queue.length) return;
+    if (skipping || !client.canControl || !client.snapshot.queue.length) return false;
     // Avoid sending an intent for the outgoing track. Release controls if the server ignores Next.
-    skipping = { entry: client.snapshot.queue[0].entry, until: performance.now() + 3_000 };
+    const { queue, timeline } = client.snapshot;
+    const request = { entry: queue[0].entry, rev: timeline.rev, until: performance.now() + 3_000 };
+    skipping = request;
     refresh();
     try { await client.intent(3, undefined, { immediate }); } catch (error) {
+        if (skipping !== request) return false;
         skipping = null;
         throw error;
     }
+    return true;
 }
 byId("skip").addEventListener("click", () => invoke(() => skip(false)));
 byId("set-rate").addEventListener("click", () => invoke(() => client.intent(4, Number(byId("rate").value) * RATE_SCALE)));

@@ -596,8 +596,10 @@ track are discarded when it leaves the queue.
 
 The reference server ignores a `SkipNext` whose envelope revision predates
 the current queue head or the latest group seek, or exceeds the current room
-revision. This prevents a delayed end-of-track event from skipping another
-song. Appending another queue entry leaves the current head valid.
+revision. Accepting a group seek also cancels a skip scheduled for the
+previous playhead that has not yet taken effect. This prevents a delayed
+end-of-track event from undoing a seek or skipping another song. Appending
+another queue entry leaves the current head and its pending skip valid.
 
 The reference server accepts `SetRate` from 0.25× to 4× while playing.
 Pause and resume preserve the nominal rate. Use `Pause` to stop playback.
@@ -646,6 +648,12 @@ transition.
    `Pause` intents until the group resume takes effect.
 5. Local playback remains suspended until the scheduled resume time. During
    suspension, the drift controller (§7.1) MUST NOT seek.
+
+A room revision identifies the state observed by the sender. Two distinct
+seeks can share that revision. The reference server treats each authorized
+`Seek` on the ordered control channel as a new request, which also cancels
+any pending skip. On reconnect, use the new snapshot to decide whether a
+seek is still needed. Replaying an old request can cancel a later skip.
 
 Implementation: [#5](https://github.com/Infinifar/listenmesh/issues/5).
 

@@ -476,19 +476,33 @@ async function openSubsonicPlayback(origin, pin, hash) {
     await waitForPlayback(pages, song, 1.5);
     await host.page.locator("#skip").click();
     await waitForPlayback(pages, next, 1.5);
+    // Drop the first automatic Next before it reaches the transport. Exercise
+    // the real UI error path and ensure only one retry reaches the server.
+    await host.page.evaluate(async () => {
+        const { RoomClient } = await import("/client.mjs");
+        const intent = RoomClient.prototype.intent;
+        window.endAttempts = 0;
+        RoomClient.prototype.intent = function (action, value, options) {
+            if (action === 3 && options?.immediate && ++window.endAttempts === 1) {
+                throw new Error("Simulated failure to send Next");
+            }
+            return intent.call(this, action, value, options);
+        };
+    });
     for (const page of pages) {
         await page.locator("#track").filter({ hasText: "add it to the queue" }).waitFor();
         assert.equal(await page.locator("#error").isVisible(), false);
         await page.locator("#leave").click();
         assert.equal(await page.locator("#api-key").inputValue(), "");
     }
+    assert.equal(await host.page.evaluate(() => window.endAttempts), 2);
     for (const apiKey of ["host-key", "guest-key"]) {
         assert.deepEqual(calls.filter(([key]) => key === apiKey), [song, next].flatMap(track => [
             [apiKey, track.id, "/music/rest/getSong.view"], [apiKey, track.id, "/music/rest/stream.view"],
         ]));
     }
     assert.deepEqual([...host.errors, ...guest.errors], []);
-    console.log("Both browsers prefetched the next song independently, played it without refetching and cleared the queue at the end.");
+    console.log("Both browsers reused the prefetched song. The host retried a failed automatic skip once and cleared the queue.");
     await Promise.all([hostBrowser.close(), guestBrowser.close()]);
     assert.equal(await stop(server.process), 0);
 }

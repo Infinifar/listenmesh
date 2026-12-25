@@ -48,6 +48,26 @@ credentials and belongs in the same private state directory as the TLS key.
 The existing room snapshot can seed the database on upgrade. The database is
 authoritative once it contains the room record.
 
+### Scheduled skips across restarts
+
+A pending skip belongs to the queue head and playhead that the host observed.
+The server saves its deadline and the room's readiness revision together in
+record suffix 1. A head change or group seek advances that revision. A tail
+append, pause, speed change or restart leaves it intact. Restore drops older
+timers before advancing the room clock and rejects a timer with a future
+media revision. The publication ceiling never substitutes for this revision.
+
+Version 0.1.1 stored only the deadline and nominal speed in suffix 0. A seek
+could leave that deadline armed even after playback resumed. On upgrade, the
+server discards a legacy skip during a seek. Otherwise it keeps the timer
+only if the readiness revision matches the head's entry ID, the queue revision
+or the active timeline revision. Each match identifies a head change in that
+version. When none matches, a valid skip could be lost, but the room keeps
+its current song. A host can request another skip.
+
+Records without a pending skip retain their previous encoding. Version 0.1.1
+cannot read suffix 1. Use a pre-upgrade backup to roll back.
+
 This is the persistence design for [#13](https://github.com/Infinifar/listenmesh/issues/13).
 Node routing and migration use the same room records. See
 [ADR-0006](0006-per-room-actor-no-global-lock.md) and

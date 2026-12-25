@@ -247,10 +247,16 @@ enum SeekPhase {
     Resuming,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct PendingSkip {
+    at: HostTime,
+    media_rev: Rev,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PlaybackOptions {
-    nominal_rate: Rate,
-    skip_at: Option<HostTime>,
+    pub(crate) nominal_rate: Rate,
+    pub(crate) skip: Option<PendingSkip>,
 }
 
 /// Owns one room's version, queue, timeline and member connections.
@@ -433,11 +439,18 @@ impl Room {
         !self.members.is_empty()
     }
 
+    fn skip_at(&self) -> Option<HostTime> {
+        self.playback
+            .skip
+            .filter(|skip| skip.media_rev == self.readiness_rev)
+            .map(|skip| skip.at)
+    }
+
     pub(crate) fn next_tick_at(&self) -> Option<HostTime> {
         self.pending
             .map(|timeline| timeline.base_host_time)
             .into_iter()
-            .chain(self.playback.skip_at)
+            .chain(self.skip_at())
             .chain(self.next_seek_check())
             .chain(self.drift.next_at())
             .chain(self.next_election_at())
@@ -494,7 +507,7 @@ impl Room {
 
     fn advance_playback(&mut self, now: HostTime) -> Result<(), RoomError> {
         // A late tick must not apply an old track's transition after the skip.
-        let skip = self.playback.skip_at.filter(|at| *at <= now);
+        let skip = self.skip_at().filter(|at| *at <= now);
         if let Some(timeline) = self
             .pending
             .take_if(|timeline| timeline.base_host_time <= skip.unwrap_or(now))
@@ -1065,7 +1078,10 @@ impl Room {
                 // Queue changes take effect on receipt. Retain the current head
                 // until the deadline, but checkpoint the timer at its own revision.
                 self.rev = self.next_rev()?;
-                self.playback.skip_at = Some(effective_at);
+                self.playback.skip = Some(PendingSkip {
+                    at: effective_at,
+                    media_rev: self.readiness_rev,
+                });
                 return self.publish(None);
             }
             PlayAction::Play if self.seek.is_none() => self.playback.nominal_rate,
@@ -1111,7 +1127,7 @@ impl Room {
         };
         self.queue.remove(0);
         self.queue_rev = rev;
-        self.playback.skip_at = None;
+        self.playback.skip = None;
         self.seek = None;
         self.schedule(
             Timeline {
@@ -1136,6 +1152,9 @@ impl Room {
         let resume_rate = self.resume_rate();
         let timeout_ns = u64::try_from(self.config.seek_timeout.as_nanos()).unwrap_or(u64::MAX);
         let rev = self.next_rev()?;
+        // Invalidate end-of-track requests already scheduled for the old
+        // playhead, just as accepts_media_revision rejects late arrivals.
+        self.playback.skip = None;
         self.schedule(
             Timeline {
                 base_host_time: effective_at,
@@ -1513,15 +1532,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_paused_rate_and_overdue_skip_survive_a_checkpoint()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::storage::RoomStore;
-
-        let id = RoomId("paused-skip".into());
+    fn room_with_two_tracks(id: &RoomId) -> Result<Room, RoomError> {
         let (_, mut room) = Room::new(id.clone(), RoomConfig::default());
-        let now = HostTime(0);
-        admit(&mut room, HOST, None, now)?;
+        admit(&mut room, HOST, None, HostTime(0))?;
         for track in ["first", "second"] {
             room.suggest(
                 HOST,
@@ -1533,12 +1546,162 @@ mod tests {
                 },
             )?;
         }
+        Ok(room)
+    }
+
+    fn restart_from_database(
+        room: &Room,
+        at: HostTime,
+    ) -> Result<(Room, Rev), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let store = crate::storage::RoomStore::open(directory.path())?;
+        let database = store.checkpoint_db()?;
+        let through = Rev(room.rev.0 + 16);
+        database.save(&room.checkpoint(room.now, None), through)?;
+        let saved = database.load(&room.id)?.ok_or("missing checkpoint")?;
+        let (_, mut restored) = Room::new(room.id.clone(), RoomConfig::default());
+        restored.restore_checkpoint(saved.checkpoint, saved.through, at, true)?;
+        Ok((restored, through))
+    }
+
+    #[test]
+    fn upgrading_v011_skips_preserves_the_head_after_a_seek()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::storage::RoomStore;
+
+        let directory = tempfile::tempdir()?;
+        let store = RoomStore::open(directory.path())?;
+        let database = store.checkpoint_db()?;
+        let deadline = HostTime(3 * NANOS_PER_SECOND);
+        let rate = Rate(1_500_000);
+        for name in ["no-seek", "pending", "resumed", "resumed-and-appended"] {
+            let id = RoomId(name.into());
+            let mut room = room_with_two_tracks(&id)?;
+            room.intent(
+                HOST,
+                Intent {
+                    action: PlayAction::SkipNext,
+                    at_host_time: Some(deadline),
+                },
+                HostTime(0),
+            )?;
+            if name != "no-seek" {
+                room.begin_seek(PosMs(15_000), HostTime(NANOS_PER_SECOND), HostTime(0))?;
+            }
+            if matches!(name, "resumed" | "resumed-and-appended") {
+                room.advance_time(HostTime(NANOS_PER_SECOND))?;
+                make_ready(&mut room, HOST)?;
+                room.advance_time(HostTime(2 * NANOS_PER_SECOND))?;
+                assert!(room.seek.is_none());
+            }
+            if name == "resumed-and-appended" {
+                room.suggest(HOST, room.queue[0].content.clone())?;
+            }
+
+            // v0.1.1 wrote variant 0, nominal rate and the unbound deadline.
+            // Encode those bytes independently of the current suffix writer.
+            let checkpoint = room.checkpoint(room.now, None);
+            let through = Rev(room.rev.0 + 16);
+            let record = (&checkpoint, &checkpoint.election, through);
+            let bytes = postcard::to_allocvec(&(record, 0_u8, rate, Some(deadline)))?;
+            let batch = database.batch()?;
+            batch.insert_new(&id, &bytes)?;
+            batch.commit()?;
+            let saved = database.load(&id)?.ok_or("missing v0.1.1 record")?;
+            let (_, mut restored) = Room::new(id, RoomConfig::default());
+            let later = HostTime(8 * NANOS_PER_SECOND);
+            restored.restore_checkpoint(saved.checkpoint, saved.through, later, true)?;
+            let skipped = usize::from(name == "no-seek");
+            assert_eq!(restored.queue, room.queue[skipped..], "{name}");
+            assert_eq!(restored.playback.nominal_rate, rate);
+            if skipped == 0 {
+                assert_eq!(restored.latest_timeline().base_pos_ms, PosMs(15_000));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_timer_neither_wakes_the_room_nor_survives_restore()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = RoomId("stale-skip".into());
+        let mut room = room_with_two_tracks(&id)?;
+        let now = HostTime(0);
+        let seek_at = HostTime(2 * NANOS_PER_SECOND);
+        let old = PendingSkip {
+            at: HostTime(NANOS_PER_SECOND),
+            media_rev: room.readiness_rev,
+        };
+        room.begin_seek(PosMs(15_000), seek_at, now)?;
+        // Simulate a timer retained by a path that missed eager cancellation.
+        room.playback.skip = Some(old);
+        assert_eq!(room.next_tick_at(), Some(seek_at));
+
+        let (mut restored, _) = restart_from_database(&room, now)?;
+        assert!(restored.playback.skip.is_none());
+        for instance in [&mut room, &mut restored] {
+            instance.advance_time(old.at)?;
+            assert_eq!(instance.queue.len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_skip_from_a_future_media_revision_is_invalid() -> Result<(), RoomError> {
+        let id = RoomId("invalid-skip".into());
+        let room = room_with_two_tracks(&id)?;
+        let now = HostTime(0);
+        let mut saved = room.checkpoint(now, None);
+        // The tail append advanced the room, but did not change the head.
+        assert!(room.rev > room.readiness_rev);
+        saved.playback.skip = Some(PendingSkip {
+            at: now,
+            media_rev: room.rev,
+        });
+        let (_, mut restored) = Room::new(id, RoomConfig::default());
+        assert!(matches!(
+            restored.restore_checkpoint(saved, room.rev, now, true),
+            Err(RoomError::InvalidCheckpoint(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_timer_scheduled_during_a_seek_survives_a_checkpoint()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = RoomId("post-seek-skip".into());
+        let mut room = room_with_two_tracks(&id)?;
+        let now = HostTime(0);
+        let deadline = HostTime(3 * NANOS_PER_SECOND);
+        room.begin_seek(PosMs(15_000), HostTime(NANOS_PER_SECOND), now)?;
+        room.intent(
+            HOST,
+            Intent {
+                action: PlayAction::SkipNext,
+                at_host_time: Some(deadline),
+            },
+            now,
+        )?;
+        let (mut restored, _) = restart_from_database(&room, HostTime(deadline.0 - 1))?;
+        assert_eq!(restored.queue, room.queue);
+        restored.advance_time(deadline)?;
+        assert_eq!(restored.queue, room.queue[1..]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_rate_and_overdue_skip_survive_a_checkpoint()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = RoomId("paused-skip".into());
+        let mut room = room_with_two_tracks(&id)?;
+        let now = HostTime(0);
         let rate = Rate(2_000_000);
+        // Ordinary timeline changes must leave the scheduled skip armed.
         for action in [
+            PlayAction::SkipNext,
             PlayAction::Play,
             PlayAction::SetRate { rate },
             PlayAction::Pause,
-            PlayAction::SkipNext,
         ] {
             let at_host_time = (action != PlayAction::SkipNext).then_some(now);
             room.intent(
@@ -1552,15 +1715,8 @@ mod tests {
         }
         assert_eq!(room.next_tick_at(), Some(HostTime(BEST_EFFORT_LEAD_NS)));
 
-        let directory = tempfile::tempdir()?;
-        let store = RoomStore::open(directory.path())?;
-        let database = store.checkpoint_db()?;
-        let through = Rev(room.rev.0 + 16);
-        database.save(&room.checkpoint(now, None), through)?;
-        let saved = database.load(&id)?.ok_or("missing checkpoint")?;
-        let (_, mut restored) = Room::new(id, RoomConfig::default());
         let later = HostTime(NANOS_PER_SECOND);
-        restored.restore_checkpoint(saved.checkpoint, saved.through, later, true)?;
+        let (mut restored, through) = restart_from_database(&room, later)?;
         assert_eq!(restored.queue, room.queue[1..]);
         assert_eq!(restored.active.rate, Rate::ZERO);
         assert_eq!(
@@ -1568,7 +1724,7 @@ mod tests {
             HostTime(BEST_EFFORT_LEAD_NS)
         );
         assert!(restored.active.rev > through);
-        assert!(restored.playback.skip_at.is_none());
+        assert!(restored.playback.skip.is_none());
         admit(&mut restored, HOST, Some(HOST_SECRET), later)?;
         restored.intent(
             HOST,
@@ -1743,6 +1899,16 @@ mod tests {
             HostTime(0),
         )?;
         room.advance_time(playing_at)?;
+        // The checkpoint must not resurrect an end-of-track timer that
+        // was superseded by the seek below.
+        room.intent(
+            HOST,
+            Intent {
+                action: PlayAction::SkipNext,
+                at_host_time: Some(HostTime(3 * NANOS_PER_SECOND)),
+            },
+            playing_at,
+        )?;
         room.begin_seek(PosMs(1_000), HostTime(2 * NANOS_PER_SECOND), playing_at)?;
         let saved = room.checkpoint(playing_at, None);
         let through = Rev(room.rev.0 + 16);

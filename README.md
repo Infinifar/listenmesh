@@ -23,17 +23,17 @@ the room. Audio and music server credentials stay out of the room.
 ## Run the CLI
 
 Download the Linux or Windows x86-64 archive from the
-[ListenMesh v0.1.1 release](https://github.com/Infinifar/listenmesh/releases/tag/v0.1.1)
+[ListenMesh v0.1.2 release](https://github.com/Infinifar/listenmesh/releases/tag/v0.1.2)
 and extract it. The release includes
-[`SHA256SUMS`](https://github.com/Infinifar/listenmesh/releases/download/v0.1.1/SHA256SUMS)
+[`SHA256SUMS`](https://github.com/Infinifar/listenmesh/releases/download/v0.1.2/SHA256SUMS)
 for checking the downloads. To start or join a room, follow the
 [CLI guide](crates/lmp-cli/README.md) and substitute the path to the extracted
 `lmp` or `lmp.exe` for `./target/debug/lmp` in the examples.
 
 ## Integrate ListenMesh
 
-- **Rust** — Install [`lmp-core` 0.1.1](https://crates.io/crates/lmp-core/0.1.1)
-  with `cargo add lmp-core@0.1.1`. The [Rust guide](crates/lmp-core/README.md)
+- **Rust** — Install [`lmp-core` 0.1.2](https://crates.io/crates/lmp-core/0.1.2)
+  with `cargo add lmp-core@0.1.2`. The [Rust guide](crates/lmp-core/README.md)
   covers the wire codec, clocks, timeline projection and drift correction.
 - **Music apps** — See the [OpenSubsonic adapter](web/opensubsonic.mjs),
   [Rust track mapping](docs/opensubsonic.md#rust-room-integration) and

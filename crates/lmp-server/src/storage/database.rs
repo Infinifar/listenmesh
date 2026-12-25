@@ -5,20 +5,42 @@ use std::fs::OpenOptions;
 use std::path::PathBuf;
 
 use lmp_core::message::RoomId;
-use lmp_core::time::Rev;
+use lmp_core::time::{HostTime, Rate, Rev};
 use redb::{
     Database, Durability, ReadableTable as _, TableDefinition, TableError, WriteTransaction,
 };
 
 use super::{MAX_STATE_BYTES, StorageError, decode, invalid, io_at, sync_directory};
-use crate::room::PlaybackOptions;
 use crate::room::checkpoint::{Checkpoint, ElectionCheckpoint};
+use crate::room::{PendingSkip, PlaybackOptions};
 
 const ROOMS: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("rooms-v1");
 
 #[derive(serde::Deserialize, serde::Serialize)]
 enum RecordSuffix {
-    Playback(PlaybackOptions),
+    // Keep tag 0 and its field order byte-compatible with v0.1.1.
+    Playback {
+        nominal_rate: Rate,
+        skip_at: Option<HostTime>,
+    },
+    ScheduledSkip {
+        nominal_rate: Rate,
+        skip: PendingSkip,
+    },
+}
+
+impl RecordSuffix {
+    fn for_playback(options: PlaybackOptions) -> Option<Self> {
+        let PlaybackOptions { nominal_rate, skip } = options;
+        match skip {
+            Some(skip) => Some(Self::ScheduledSkip { nominal_rate, skip }),
+            None if nominal_rate == Rate::NORMAL => None,
+            None => Some(Self::Playback {
+                nominal_rate,
+                skip_at: None,
+            }),
+        }
+    }
 }
 
 pub(crate) struct SavedRoom {
@@ -102,8 +124,19 @@ impl CheckpointDb {
             postcard::take_from_bytes::<(Checkpoint, ElectionCheckpoint, Rev)>(data)
                 .map_err(|_| invalid(&self.path, "invalid encoding"))?;
         if !suffix.is_empty() {
-            let RecordSuffix::Playback(playback) = decode(suffix, &self.path)?;
-            checkpoint.playback = playback;
+            checkpoint.playback = match decode(suffix, &self.path)? {
+                RecordSuffix::Playback {
+                    nominal_rate,
+                    skip_at,
+                } => PlaybackOptions {
+                    nominal_rate,
+                    skip: skip_at.and_then(|at| checkpoint.legacy_skip(at)),
+                },
+                RecordSuffix::ScheduledSkip { nominal_rate, skip } => PlaybackOptions {
+                    nominal_rate,
+                    skip: Some(skip),
+                },
+            };
         }
         if checkpoint.room_id().0 != key || checkpoint.version().1 > through {
             return Err(invalid(
@@ -134,10 +167,9 @@ impl CheckpointDb {
                 .map_err(|e| self.error(e))?;
             for (checkpoint, through) in records {
                 let record = (checkpoint, &checkpoint.election, through);
-                let data = if checkpoint.playback == PlaybackOptions::default() {
-                    postcard::to_allocvec(&record)
-                } else {
-                    postcard::to_allocvec(&(record, RecordSuffix::Playback(checkpoint.playback)))
+                let data = match RecordSuffix::for_playback(checkpoint.playback) {
+                    Some(suffix) => postcard::to_allocvec(&(record, suffix)),
+                    None => postcard::to_allocvec(&record),
                 }
                 .map_err(|_| invalid(&self.path, "could not encode room record"))?;
                 if data.len() > MAX_STATE_BYTES {
@@ -201,8 +233,6 @@ impl CheckpointBatch<'_> {
 
 #[cfg(test)]
 mod tests {
-    use lmp_core::time::HostTime;
-
     use super::*;
     use crate::room::{Room, RoomConfig};
 
@@ -232,8 +262,33 @@ mod tests {
         record.push(0); // Truncated playback payload.
         assert!(database.decode_record(&id.0, &record).is_err());
         record.pop();
-        record.push(1); // Unknown suffix variant.
+        record.push(1); // Truncated revision-bound skip.
         assert!(database.decode_record(&id.0, &record).is_err());
+        record.pop();
+        record.push(2); // Unknown suffix variant.
+        assert!(database.decode_record(&id.0, &record).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_rate_without_a_skip_keeps_the_v011_encoding() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = CheckpointDb::open(directory.path().join("rooms.redb"))?;
+        let id = RoomId("speed-only".into());
+        let (_, room) = Room::new(id.clone(), RoomConfig::default());
+        let mut checkpoint = room.checkpoint(HostTime(1), None);
+        let rate = Rate(1_500_000);
+        checkpoint.playback.nominal_rate = rate;
+        let through = Rev(8);
+        let record = (&checkpoint, &checkpoint.election, through);
+        let expected = postcard::to_allocvec(&(record, 0_u8, rate, None::<HostTime>))?;
+        database.save(&checkpoint, through)?;
+        let saved = database.load(&id)?.ok_or("missing checkpoint")?;
+        assert_eq!(saved.checkpoint.playback, checkpoint.playback);
+        database.visit_rooms(|_, bytes| {
+            assert_eq!(bytes, expected);
+            Ok(())
+        })?;
         Ok(())
     }
 

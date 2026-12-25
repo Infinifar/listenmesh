@@ -9,6 +9,31 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-25
+
+### Fixed
+
+- Seeking cancels a scheduled skip for the previous playhead, even when the
+  skip was due before the seek would have taken effect. Appending songs,
+  pausing and changing speed preserve a valid skip.
+- Restarting a room no longer revives a skip invalidated by a seek. A
+  v0.1.1 timer is cancelled if its original playhead cannot be confirmed.
+- The browser host retries a failed automatic skip and can advance again
+  after reconnecting. Seeking just before the end of a song now moves the
+  decoder out of its ended state.
+- Local browser playback waits for the group seek time before reporting
+  readiness and stops the previous queue entry when the same file repeats.
+- The OpenSubsonic adapter rejects unsolicited partial responses and empty
+  audio responses. Invalid byte ranges release the upstream download.
+
+### Upgrade notes
+
+- **Back up the private state directory before upgrading.** Version 0.1.1
+  cannot read the new scheduled skip records. Use the backup for rollback.
+  See [room storage](docs/adr/0011-write-behind-room-storage.md#scheduled-skips-across-restarts).
+- The network protocol stays at v0. The `lmp-core` 0.1.2 package updates the
+  reference links and installation instructions. Its Rust API is unchanged.
+
 ## [0.1.1] - 2026-12-13
 
 ### Added

@@ -8,10 +8,10 @@ Applications supply the network connection, media decoder and audio output.
 ## Generate bindings
 
 Build the Swift and Kotlin SDK from a ListenMesh source checkout. For the
-v0.1.1 release, use the matching source tag.
+v0.1.2 release, use the matching source tag.
 
 ```sh
-git clone --branch v0.1.1 https://github.com/Infinifar/listenmesh.git
+git clone --branch v0.1.2 https://github.com/Infinifar/listenmesh.git
 cd listenmesh
 ```
 
