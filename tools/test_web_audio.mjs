@@ -69,6 +69,21 @@ test("byte-range replies handle split network chunks, suffixes and out-of-file r
     assert.throws(() => mediaResponse(partial(), "bytes=6-", 10), /different audio range/);
 });
 
+test("a rejected audio range releases the upstream download", () => {
+    for (const [range, status, headers, reason] of [
+        ["bytes=7-", 200, { "Content-Length": "9" }, /size/],
+        [null, 206, { "Content-Length": "3" }, /Unexpected partial/],
+        ["bytes=7-", 206, { "Content-Range": "bytes 0-2/10" }, /different audio range/],
+        ["bytes=7-", 206, { "Content-Length": "4" }, /different audio range/],
+    ]) {
+        let cancelled = false;
+        const body = new ReadableStream({ cancel() { cancelled = true; } });
+        const response = new Response(body, { status, headers });
+        assert.throws(() => mediaResponse(response, range, 10), reason);
+        assert.equal(cancelled, true);
+    }
+});
+
 const ranges = (...intervals) => ({
     length: intervals.length, start: i => intervals[i][0], end: i => intervals[i][1],
 });
@@ -162,6 +177,64 @@ test("a stale prefetch is cancelled and only the new queue head can report or ad
     assert.equal(requests[2].signal.aborted, true);
 });
 
+test("an unconfirmed end can advance again after reconnecting to the same entry", async t => {
+    const { players: [media], client, update, ended } = remoteFixture(t);
+    client.snapshot.state = 1;
+    client.snapshot.timeline = { rev: 2n, position: 0n, rate: 1_000_000 };
+    update();
+    let finishOldSend;
+    ended.mock.mockImplementationOnce(() => new Promise(resolve => { finishOldSend = resolve; }));
+    Object.assign(media, { ended: true, paused: true, currentTime: 30 });
+    update();
+    update();
+    assert.equal(ended.mock.callCount(), 1);
+
+    client.transport = null;
+    client.canControl = false;
+    update();
+    client.transport = "WebSocket";
+    client.canControl = true;
+    client.clock.estimate = null;
+    update();
+    assert.equal(ended.mock.callCount(), 1);
+    client.clock.estimate = { count: 3 };
+    update();
+    assert.equal(ended.mock.callCount(), 2);
+
+    // A late failure from the old connection must not undo the new attempt.
+    finishOldSend(false);
+    await new Promise(resolve => setImmediate(resolve));
+    update();
+    assert.equal(ended.mock.callCount(), 2);
+});
+
+test("a declined automatic skip is retried without flooding the room", async t => {
+    const error = t.mock.fn();
+    const { players: [media], client, update, ended } = remoteFixture(t, error);
+    let now = 10_000;
+    t.mock.method(performance, "now", () => now);
+    client.snapshot.state = 1;
+    client.snapshot.timeline = { rev: 2n, position: 0n, rate: 1_000_000 };
+    update();
+    ended.mock.mockImplementationOnce(async () => false);
+    Object.assign(media, { ended: true, paused: true, currentTime: 30 });
+    update();
+    await new Promise(resolve => setImmediate(resolve));
+    update();
+    assert.equal(ended.mock.callCount(), 1);
+    now += 3_000;
+    ended.mock.mockImplementationOnce(async () => { throw new Error("Send failed"); });
+    update();
+    await new Promise(resolve => setImmediate(resolve));
+    update();
+    assert.equal(ended.mock.callCount(), 2);
+    assert.equal(error.mock.callCount(), 1);
+    now += 3_000;
+    update();
+    update();
+    assert.equal(ended.mock.callCount(), 3);
+});
+
 test("an end during a scheduled speed change advances once when the anchor arrives", t => {
     const { players: [media], client, update, ended } = remoteFixture(t);
     client.snapshot.state = 1;
@@ -213,6 +286,37 @@ test("a group seek to the exact end acknowledges the decoder and advances only o
     update();
     update();
     assert.equal(ended.mock.callCount(), 1);
+});
+
+test("a group seek to EOF supersedes an automatic skip already sent for that entry", t => {
+    const { players: [media], client, update, ended } = remoteFixture(t);
+    client.snapshot.state = 1;
+    client.snapshot.timeline = { rev: 2n, position: 0n, rate: 1_000_000 };
+    update();
+    Object.assign(media, { ended: true, paused: true, currentTime: 30 });
+    update();
+    assert.equal(ended.mock.callCount(), 1);
+    client.snapshot.state = 2;
+    client.snapshot.timeline = { rev: 3n, position: 30_000n, rate: 0 };
+    update();
+    assert.equal(ended.mock.callCount(), 1);
+    client.snapshot.state = 1;
+    client.snapshot.timeline = { rev: 4n, position: 30_000n, rate: 1_000_000 };
+    update();
+    update();
+    assert.equal(ended.mock.callCount(), 2);
+});
+
+test("a seek just before EOF leaves the ended state even inside the drift tolerance", t => {
+    const { players: [media], client, update, ended } = remoteFixture(t);
+    client.snapshot.state = 2;
+    for (const [rev, buffered] of [[2n, ranges([0, 30])], [3n, ranges([0, 6])]]) {
+        Object.assign(media, { buffered, ended: true, paused: true, currentTime: 30 });
+        client.snapshot.timeline = { rev, position: 29_995n, rate: 0 };
+        update();
+        assert.equal(media.currentTime, 29.995);
+        assert.equal(ended.mock.callCount(), 0);
+    }
 });
 
 test("a late join can reach EOF while still buffering an earlier seek on the same timeline", t => {
@@ -309,6 +413,17 @@ test("only the audio request carries a range and metadata can supply the raw byt
     ]);
 });
 
+test("an unsolicited partial song cannot be mistaken for a complete download", async t => {
+    const music = new OpenSubsonic(options);
+    let cancelled = false;
+    t.mock.method(globalThis, "fetch", async url => url.pathname.endsWith("/getSong.view") ? song() :
+        new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
+            status: 206, headers: { "Content-Type": "audio/wav", "Content-Range": "bytes 0-2/10" },
+        }));
+    await assert.rejects(music.open(music.reference(id)), /partial/i);
+    assert.equal(cancelled, true);
+});
+
 test("invalid settings, access failures and wrong tracks do not reach the decoder", async t => {
     for (const server of ["http://example.org", "https://u:p@music.test", "https://music.test/?apiKey=a"]) {
         assert.throws(() => new OpenSubsonic({ ...options, server }));
@@ -321,9 +436,10 @@ test("invalid settings, access failures and wrong tracks do not reach the decode
         song(), Response.json({ "subsonic-response": { status: "failed" } }),
         song(), new Response("<error/>", { headers: { "Content-Type": "application/xml" } }),
         song(), new Response(null, { status: 403 }),
+        song(), new Response(null, { status: 204, headers: { "Content-Type": "audio/mpeg" } }),
     ];
     t.mock.method(globalThis, "fetch", async () => responses.shift());
-    for (const pattern of [/44/, /song ID/i, /audio/i, /audio/i, /403/]) {
+    for (const pattern of [/44/, /song ID/i, /audio/i, /audio/i, /403/, /audio/i]) {
         await assert.rejects(music.open(reference), error => pattern.test(error.message) && !error.message.includes(options.apiKey));
     }
     assert.equal(responses.length, 0);
@@ -375,8 +491,46 @@ async function playing(rate = 1_000_000) {
         client.dispatchEvent(new Event("update"));
     };
     measure(1);
-    return { measure, sources: context.sources };
+    return { client, measure, sources: context.sources };
 }
+
+test("a new entry with the same file silences the old source before the reconnect clock locks", async () => {
+    const { client, measure, sources } = await playing();
+    measure(1.1);
+    client.snapshot.queue = [{ ...client.snapshot.queue[0], entry: "repeat" }];
+    client.snapshot.queueRev = 2n;
+    client.snapshot.timeline = { base: 0n, position: 0n, rate: 1_000_000, rev: 2n };
+    client.clock.estimate = null;
+    measure(1.2);
+    assert.ok(Object.hasOwn(sources[0], "stopped"));
+    assert.equal(sources.length, 1);
+    client.clock.estimate = { count: 3 };
+    measure(1.5);
+    assert.equal(sources.length, 2);
+});
+
+test("local group seek readiness waits for a clock and the effective time", async t => {
+    const { client, measure, sources } = await playing();
+    let now = 2_100;
+    t.mock.method(performance, "now", () => now);
+    const reports = [];
+    client.ready = async duration => reports.push(duration);
+    client.snapshot.state = 2;
+    client.snapshot.timeline = { base: 0n, position: 10_000n, rate: 0, rev: 2n };
+    client.clock.estimate = null;
+    measure(1.1);
+    assert.deepEqual(reports, []);
+
+    client.clock.estimate = { count: 3 };
+    measure(1.1, 1_800);
+    assert.deepEqual(reports, []);
+    assert.equal(sources[0].stopped, 1.8);
+    now = 2_800;
+    measure(1.8, 1_800);
+    client.snapshot.queueRev = 3n;
+    measure(1.9, 1_800);
+    assert.deepEqual(reports, [60_000n]);
+});
 
 test("three persistent medium errors schedule one corrective seek", async () => {
     const { measure, sources } = await playing();

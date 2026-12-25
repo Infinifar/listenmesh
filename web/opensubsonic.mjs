@@ -41,7 +41,11 @@ export class OpenSubsonic {
                 c: "ListenMesh", v: "1.16.1", f: "json", apiKey: this.#apiKey, ...params,
             }),
         });
-        if (!response.ok) throw new Error(`Music server returned HTTP ${response.status}.`);
+        if (!response.ok || (response.status === 206 && !range)) {
+            response.body?.cancel().catch(() => {});
+            if (response.status === 206) throw new Error("Unexpected partial response from the music server.");
+            throw new Error(`Music server returned HTTP ${response.status}.`);
+        }
         return response;
     }
 
@@ -60,8 +64,8 @@ export class OpenSubsonic {
         if (result.song?.id !== id) throw new Error("Music server returned a different song ID.");
         const response = await this.#request("stream", { id, format: "raw" }, signal, range);
         const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
-        if (!type?.startsWith("audio/") && type !== "application/octet-stream" && type !== "application/ogg") {
-            await response.body?.cancel();
+        if (!response.body || (!type?.startsWith("audio/") && type !== "application/octet-stream" && type !== "application/ogg")) {
+            response.body?.cancel().catch(() => {});
             throw new Error("Music server did not return audio. Check access to this song.");
         }
         // The provider's original byte count can restore seekability behind

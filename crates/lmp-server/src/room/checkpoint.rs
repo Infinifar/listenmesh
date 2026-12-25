@@ -99,6 +99,25 @@ impl Checkpoint {
         (self.epoch, self.rev)
     }
 
+    pub(crate) fn legacy_skip(&self, at: HostTime) -> Option<PendingSkip> {
+        // v0.1.1 kept the deadline even across a seek. A completed seek has
+        // a newer resume timeline, and appending can hide it behind queue_rev.
+        // Keep only timers whose readiness reset can be traced to the head.
+        // An empty queue with a timer is still rejected during restore.
+        if let Some(head) = self.queue.first() {
+            let head_reset = self.readiness_rev.0 == head.entry_id
+                || self.readiness_rev == self.queue_rev
+                || self.readiness_rev == self.active.rev;
+            if self.seek.is_some() || !head_reset {
+                return None;
+            }
+        }
+        Some(PendingSkip {
+            at,
+            media_rev: self.readiness_rev,
+        })
+    }
+
     pub(crate) fn elapsed_to(&self, current: Option<&BootTime>) -> Option<u64> {
         let saved = self.boot_time.as_ref()?;
         let current = current
@@ -211,7 +230,10 @@ impl Room {
         }
         if saved.playback.nominal_rate.is_stopped()
             || !saved.playback.nominal_rate.is_valid_playback()
-            || (saved.playback.skip_at.is_some() && saved.queue.is_empty())
+            || saved
+                .playback
+                .skip
+                .is_some_and(|skip| saved.queue.is_empty() || skip.media_rev > saved.readiness_rev)
         {
             return Err(RoomError::InvalidCheckpoint("invalid playback options"));
         }
@@ -297,7 +319,13 @@ impl Room {
         self.readiness_rev = saved.readiness_rev;
         self.active = saved.active;
         self.pending = saved.pending;
-        self.playback = saved.playback;
+        self.playback = PlaybackOptions {
+            skip: saved
+                .playback
+                .skip
+                .filter(|skip| skip.media_rev == saved.readiness_rev),
+            ..saved.playback
+        };
         self.seek = saved.seek;
         self.advance_time(now)?;
         self.snapshot_frame(true)?;

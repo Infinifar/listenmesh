@@ -3,6 +3,11 @@ const scope = new URL("./", worker);
 const sources = new Map();
 let installing;
 
+function rejectAudio(response, message) {
+    response.body?.cancel().catch(() => {});
+    throw new Error(message);
+}
+
 // A browser may request just the header, or reopen at another offset after
 // evicting a buffered region. Slice the raw POST without putting a key in src.
 export function mediaResponse(response, range, size = Number(response.headers.get("content-length"))) {
@@ -13,20 +18,23 @@ export function mediaResponse(response, range, size = Number(response.headers.ge
     const partial = response.status === 206;
     const length = response.headers.get("content-length");
     if (!partial && length && size && Number(length) !== size) {
-        throw new Error("The size of the audio changed during playback.");
+        rejectAudio(response, "The size of the audio changed during playback.");
     }
-    if (!Number.isSafeInteger(size) || size <= 0) return new Response(response.body, { headers });
+    if (!Number.isSafeInteger(size) || size <= 0) {
+        if (partial) rejectAudio(response, "Unexpected partial audio response.");
+        return new Response(response.body, { headers });
+    }
     headers.set("Accept-Ranges", "bytes");
     const match = /^bytes=(\d*)-(\d*)$/.exec(range);
     if (!match || (!match[1] && !match[2])) {
-        if (partial) throw new Error("Unexpected partial audio response.");
+        if (partial) rejectAudio(response, "Unexpected partial audio response.");
         headers.set("Content-Length", size);
         return new Response(response.body, { headers });
     }
     const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
     const end = match[1] && match[2] ? Math.min(size, Number(match[2]) + 1) : size;
     if (start >= end) {
-        response.body.cancel().catch(() => {});
+        response.body?.cancel().catch(() => {});
         return new Response(null, { status: 416, headers: { "Content-Range": "bytes */" + size } });
     }
     headers.set("Content-Range", "bytes " + start + "-" + (end - 1) + "/" + size);
@@ -36,7 +44,7 @@ export function mediaResponse(response, range, size = Number(response.headers.ge
         // A CORS response can hide Content-Range, but exposes Content-Length.
         const returned = response.headers.get("content-range");
         if ((length && Number(length) !== end - start) || (returned && returned !== headers.get("Content-Range"))) {
-            throw new Error("The server returned a different audio range.");
+            rejectAudio(response, "The server returned a different audio range.");
         }
     } else if (start > 0 || end < size) {
         let offset = 0;

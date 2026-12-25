@@ -149,6 +149,24 @@ export class RemotePlayer {
         });
     }
 
+    async #advance(slot) {
+        // Only a successful send suppresses future attempts on this connection.
+        // A completion from a previous connection or seek may arrive late.
+        const attempt = {};
+        slot.advance = attempt;
+        try {
+            if ((await this.#events.ended()) !== false) return;
+        } catch (error) {
+            if (slot === this.#head && slot.advance === attempt && error.name !== "AbortError") {
+                this.#events.error(error);
+            }
+        }
+        if (slot.advance === attempt) {
+            slot.advance = null;
+            slot.retryAt = performance.now() + 1_000;
+        }
+    }
+
     #sync() {
         if (this.#closed) return;
         clearTimeout(this.#timer);
@@ -163,9 +181,15 @@ export class RemotePlayer {
             this.#ready(false);
             return;
         }
-        if (!client.transport) this.#report = null;
-        if ((client.clock.estimate?.count ?? 0) < 3) return;
         const { timeline, state } = snapshot;
+        if (!client.transport) this.#report = null;
+        // A seek cancels any scheduled skip on the server, including when
+        // the decoder stays at EOF and never enters the buffered path below.
+        if (!client.transport || state === 2) {
+            slot.advance = null;
+            slot.retryAt = 0;
+        }
+        if ((client.clock.estimate?.count ?? 0) < 3) return;
         const now = performance.now();
         const anchor = client.clock.localAt(timeline.base);
         if (anchor > now) {
@@ -181,12 +205,9 @@ export class RemotePlayer {
         const atEnd = media.duration > 0 && target >= media.duration;
         // A rate change may become effective after the decoder has ended.
         // A seek back into the track must instead clear that old end state.
-        if (playing && media.ended && (slot.revision === timeline.rev || atEnd)) {
+        if (playing && media.ended && !media.seeking && (slot.revision === timeline.rev || atEnd)) {
             this.#ready(false);
-            if (client.canControl && !slot.advanced) {
-                slot.advanced = true;
-                this.#events.ended();
-            }
+            if (client.canControl && !slot.advance && now >= (slot.retryAt ?? 0)) this.#advance(slot);
             return;
         }
 
@@ -210,7 +231,7 @@ export class RemotePlayer {
             if (!available && !media.ended) media.pause();
             // A late join or distant group seek may require a byte range the
             // browser will never fetch if we wait for it at the old position.
-            if (end == null && !media.seeking && absolute >= 0.25 &&
+            if (end == null && !media.seeking && (media.ended || absolute >= 0.25) &&
                 (slot.soughtRev !== timeline.rev || now - slot.soughtAt > 2000) &&
                 bufferedEnd(media.seekable, target) != null) {
                 slot.soughtRev = timeline.rev;
@@ -224,14 +245,17 @@ export class RemotePlayer {
         const sample = now - slot.measured >= 250;
         if (changed) {
             slot.revision = timeline.rev;
-            slot.advanced = false;
+            slot.advance = null;
+            slot.retryAt = 0;
             slot.strikes = 0;
         }
         if (sample) {
             slot.measured = now;
             slot.strikes = absolute >= 0.012 ? slot.strikes + 1 : 0;
         }
-        const align = (changed || media.paused) && absolute >= 0.010;
+        // play() on an ended element can restart from zero. A seek back
+        // into the last few milliseconds must bypass the drift tolerance.
+        const align = (changed || media.paused) && (media.ended || absolute >= 0.010);
         const correct = playing && sample && (absolute >= 0.220 || slot.strikes >= 3);
         if (correct || (align && (slot.soughtRev !== timeline.rev || now - slot.soughtAt > 250))) {
             slot.strikes = 0;
