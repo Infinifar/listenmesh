@@ -65,7 +65,7 @@ the ListenMesh checkout, fetch the release tag from GitHub and stage the ZIP
 with Python 3.11 or later.
 
 ```sh
-tag=v0.1.1
+tag=v0.1.2
 git fetch origin tag "$tag"
 python3 -B tools/stage_github_release.py gitlab-release-candidate.zip \
   target/listenmesh-github-release "$tag"
