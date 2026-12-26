@@ -32,6 +32,9 @@ linux-tests:
     - python3.11 -B crates/lmp-conformance/test_capacity_local.py
     - python3.11 -B tools/test_package_cli.py
     - python3.11 -B tools/test_prepare_release.py
+    - python3.11 -B tools/test_stage_mobile_sdk.py
+    - python3.11 -B tools/test_verify_mobile_sdk.py
+    - python3.11 -B sdk/ios/test_package.py
     - python3.11 -B tools/test_m3_chaos.py
     - python3.11 -B tools/test_m2_check.py
     - |
@@ -161,9 +164,26 @@ android-sdk:
     - export GRADLE_OPTS="${LISTENMESH_ANDROID_GRADLE_OPTS:-}"
     - cargo ndk --version
     - python3.11 -B sdk/android/test_smoke.py
-    - python3.11 -B sdk/build.py --android --out-dir target/listenmesh-sdk-android
-    - cargo build --locked -p lmp-cli
-    - python3.11 -B sdk/android/smoke.py --sdk-dir target/listenmesh-sdk-android --room-server target/debug/lmp
+    - |
+      SDK_SOURCE=.
+      if [[ -n "${ANDROID_SOURCE_TAG:-}" ]]; then
+        [[ "$ANDROID_SOURCE_TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "Expected vX.Y.Z"; exit 1; }
+        # Mirror the GitHub release tag into GitLab first. Keep the SDK
+        # and server separate from this branch's tools and consumer.
+        SDK_SOURCE=target/android-source
+        mkdir -p target
+        mkdir "$SDK_SOURCE"
+        git -C "$SDK_SOURCE" init --quiet
+        git -C "$SDK_SOURCE" fetch --no-tags --depth=1 "$CI_REPOSITORY_URL" "refs/tags/$ANDROID_SOURCE_TAG"
+        git -C "$SDK_SOURCE" checkout --quiet --detach FETCH_HEAD
+      fi
+      python3.11 -B "$SDK_SOURCE/sdk/build.py" --android --out-dir target/listenmesh-sdk-android
+      (cd "$SDK_SOURCE" && cargo build --locked -p lmp-cli)
+      room_server="$SDK_SOURCE/target/debug/lmp"
+    - python3.11 -B sdk/android/smoke.py --sdk-dir target/listenmesh-sdk-android --room-server "$room_server"
+    - python3.11 -B sdk/android/package.py --sdk-dir target/listenmesh-sdk-android
+    - python3.11 -B sdk/android/smoke.py --aar target/listenmesh-android-dist/listenmesh.aar --output target/listenmesh-aar-smoke --room-server "$room_server"
+    - python3.11 -B tools/record_mobile_sdk.py android "$SDK_SOURCE" target/listenmesh-android-dist
   artifacts:
     when: always
     name: "listenmesh-sdk-android-$CI_COMMIT_SHORT_SHA"
@@ -172,6 +192,8 @@ android-sdk:
       - target/listenmesh-sdk-android/LICENSE-APACHE
       - target/listenmesh-sdk-android/LICENSE-MIT
       - target/listenmesh-android/
+      - target/listenmesh-android-dist/
+      - target/listenmesh-aar-smoke/
     expire_in: 14 days
 
 release-candidate:

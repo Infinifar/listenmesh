@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      ios_source_tag:
+        description: Existing release tag to package with the current iOS tooling (blank uses this ref)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -84,6 +89,9 @@ jobs:
       - run: python3 -B crates/lmp-conformance/test_capacity_local.py
       - run: python3 -B tools/test_m3_chaos.py
       - run: python3 -B tools/test_m2_check.py
+      - run: python3 -B tools/test_stage_mobile_sdk.py
+      - run: python3 -B tools/test_verify_mobile_sdk.py
+      - run: python3 -B sdk/ios/test_package.py
       - run: node --test tools/test_web_protocol.mjs tools/test_web_audio.mjs
       - name: Check wire changes against the protocol specification
         if: github.event_name != 'workflow_dispatch'
@@ -135,16 +143,54 @@ jobs:
     name: iOS SDK application
     # The XCFramework contains an ARM64 simulator slice.
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 50
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      SDK_SOURCE: ${{ inputs.ios_source_tag && 'ios-source' || '.' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check release toolchain
+        run: |
+          xcodebuild -version | tee "$RUNNER_TEMP/xcode-version"
+          grep -Fx 'Xcode 16.4' "$RUNNER_TEMP/xcode-version"
+          xcrun swiftc --version | grep -F 'Apple Swift version 6.1.2 '
+      - if: inputs.ios_source_tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.ios_source_tag }}
+          path: ios-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.PINNED_TOOLCHAIN }}
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '${{ env.SDK_SOURCE }} -> target'
       - run: python3 -B sdk/build.py --ios
-      - run: python3 -B sdk/smoke.py ios
+        working-directory: ${{ env.SDK_SOURCE }}
+      - name: Build the Swift and Rust binary package
+        run: python3 -B sdk/ios/package.py --source-root "$SDK_SOURCE"
+      - name: Test a clean install of the binary package
+        run: |
+          installed="$RUNNER_TEMP/installed-sdk"
+          mkdir -p "$installed/swift/ios"
+          unzip -q target/listenmesh-ios-dist/listenmesh-ios.zip -d "$installed/swift/ios"
+          python3 -B sdk/smoke.py ios --sdk-dir "$installed"
+      - name: Test the generated source package
+        run: python3 -B sdk/smoke.py ios --sdk-dir "$SDK_SOURCE/target/listenmesh-sdk"
+      - name: Verify and record the SDK source, packaging tools and archive
+        run: python3 -B tools/record_mobile_sdk.py ios "$SDK_SOURCE" target/listenmesh-ios-dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: listenmesh-ios
+          path: target/listenmesh-ios-dist/
+          if-no-files-found: error
 
   doc:
     name: rustdoc

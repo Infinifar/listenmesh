@@ -1,6 +1,7 @@
 # Join a room with AVPlayer on iOS 14+
 
-Build and link the [Swift package](../README.md#swift). The package includes
+Use Xcode 16.4 and Apple Swift 6.1.2 or later to add the
+[binary Swift package](../README.md#ios-swift-package). The package includes
 `WebSocketRoom` and `AVRoomPlayer`. Use the main actor for both. Give the
 adapter exclusive control of a dedicated AVPlayer during the membership.
 
