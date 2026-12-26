@@ -2,8 +2,9 @@
 """Pin two binary packages by Git tag in a clean consumer, then roll back."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import json
+import os
 from pathlib import Path
 import re
 import plistlib
@@ -24,7 +25,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk"))
 sys.path.insert(0, str(ROOT / "tools"))
 import smoke
-from prepare_mobile_distribution import write_swiftpm
+from route_fixture import route_fixture
+from prepare_mobile_distribution import PROJECT, write_swiftpm
 
 BASELINE = "0.1.3"
 PIN = "55275ffd57de42edc6f1f6bb6be5acd934ebe47d572b3f0e9c16f4597eda9e08"
@@ -43,8 +45,13 @@ def mirror(work, source, version):
     remote = (dist / "swiftpm/Package.swift").read_text()
     archive = next((dist / "release").glob("*.xcframework.zip"))
     checksum = subprocess.check_output(["swift", "package", "compute-checksum", archive], text=True).strip()
-    if f'checksum: "{checksum}"' not in remote:
-        raise ValueError("SwiftPM checksum does not match the generated manifest")
+    url = f"{PROJECT}/releases/download/v{version}/{archive.name}"
+    target = f'url: "{url}", checksum: "{checksum}"'
+    if remote.count(target) != 1:
+        raise ValueError("SwiftPM URL or checksum does not match the generated manifest")
+    # Derive the Xcode mirror from the distribution manifest. The Linux
+    # resolver independently exercises HTTPS, bad checksums and TLS failure.
+    local = remote.replace(target, 'path: "ListenMesh.xcframework"')
     repo = work / "ListenMesh"
     if not repo.exists():
         call("git", "init", "-q", repo)
@@ -52,8 +59,7 @@ def mirror(work, source, version):
         shutil.rmtree(repo / "ListenMesh.xcframework")
     with ZipFile(archive) as files:
         files.extractall(repo)
-    with ZipFile(source) as files:
-        (repo / "Package.swift").write_bytes(files.read("Package.swift"))
+    (repo / "Package.swift").write_text(local)
     call("git", "add", "ListenMesh.xcframework", "Package.swift", cwd=repo)
     call("git", "-c", "user.name=Preview", "-c", "user.email=preview@example.invalid",
          "-c", "commit.gpgsign=false", "commit", "-qm", version, cwd=repo)
@@ -74,7 +80,7 @@ def template(work):
     return project / f"{smoke.IOS_SCHEME}.xcodeproj"
 
 
-def build(work, repo, project, simulator, version):
+def build(work, repo, project, simulator, version, *, step):
     pbx = project / "project.pbxproj"
     text = (smoke.IOS_SMOKE / project.name / pbx.name).read_text()
     if text.count("relativePath = ListenMesh;") != 1:
@@ -83,9 +89,12 @@ def build(work, repo, project, simulator, version):
                    .replace("relativePath = ListenMesh;", f'repositoryURL = "{repo.as_uri()}";\n'
                             f'\t\t\trequirement = {{kind = exactVersion; version = {version}; }};'))
     derived = work / "DerivedData"
+    flags = []
+    if step == 1:
+        flags.append("SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) LISTENMESH_ROUTE_ISSUES")
     smoke.run("xcodebuild", "-project", project, "-scheme", smoke.IOS_SCHEME, "-configuration", "Debug",
               "-derivedDataPath", derived, "-destination", f"platform=iOS Simulator,id={simulator}",
-              "-scmProvider", "system", "build", timeout=420)
+              "-scmProvider", "system", *flags, "build", timeout=420)
     pins = json.loads((project / "project.xcworkspace/xcshareddata/swiftpm/Package.resolved").read_text())["pins"]
     if len(pins) != 1 or pins[0]["state"]["version"] != version:
         raise ValueError(f"Expected the Swift package pinned to {version}")
@@ -99,7 +108,8 @@ def build(work, repo, project, simulator, version):
 
 class Relay(socketserver.BaseRequestHandler):
     def handle(self):
-        with socket.create_connection((HOST, self.server.destination), timeout=5) as target:
+        destination = next(self.server.overrides, self.server.destination)
+        with socket.create_connection((HOST, destination), timeout=5) as target:
             pair = (self.request, target)
             self.server.active = self.request
             try:
@@ -144,7 +154,7 @@ def room_server(work, binary):
     with (work / "room.log").open("w") as log, subprocess.Popen(
         [binary, "serve-web", f"{HOST}:0", "demo", "https://player.example", "leaf.pem", "leaf.key",
          "--state-dir", "state", "--join-token-file", "token", "--ws-only"],
-        cwd=work, stdout=log, stderr=subprocess.STDOUT,
+        cwd=work, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
     ) as server:
         try:
             deadline = monotonic() + 20
@@ -155,6 +165,8 @@ def room_server(work, binary):
             with socketserver.ThreadingTCPServer((HOST, 0), Relay) as gateway:
                 gateway.daemon_threads = True
                 gateway.destination = int(match[1])
+                gateway.overrides = iter(())
+                gateway.tls = work / "leaf.pem", work / "leaf.key"
                 gateway.active = None
                 thread = threading.Thread(target=gateway.serve_forever, daemon=True)
                 thread.start()
@@ -164,16 +176,35 @@ def room_server(work, binary):
                     gateway.shutdown()
                     thread.join()
         finally:
-            if server.poll() is None:
-                server.send_signal(signal.SIGINT)
-                try:
-                    server.wait(timeout=20)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    raise
+            stop_server(server)
 
 
-def exercise(sim, app, gateway, step, version):
+def stop_server(server):
+    if server.poll() is not None:
+        return
+    try:
+        with suppress(ProcessLookupError):
+            os.killpg(server.pid, signal.SIGINT)
+        server.wait(timeout=20)
+    finally:
+        # Popen's context manager waits for the child, including on timeout.
+        if server.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(server.pid, signal.SIGKILL)
+
+
+def validate(report, version, step, previous):
+    match = re.fullmatch(rf"version {re.escape(version)} step {step} ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)", report)
+    if not match:
+        raise ValueError(f"iOS SDK {version}, step {step} failed: {report}")
+    start, cut, resumed, paused = map(int, match.groups())
+    # Match the consumer's live checks and independently link the three installs.
+    if start != previous or not start + 400 < cut < resumed <= paused:
+        raise ValueError(f"Unexpected playback progress after {previous} ms: {report}")
+    return paused
+
+
+def exercise(sim, app, gateway, step, version, previous):
     with (app / "Info.plist").open("rb") as info:
         bundle = plistlib.load(info)["CFBundleIdentifier"]
     smoke.simctl("install", sim, app)
@@ -181,21 +212,64 @@ def exercise(sim, app, gateway, step, version):
     docs = Path(result.stdout.strip()) / "Documents"
     report = docs / smoke.IOS_REPORT
     report.unlink(missing_ok=True)
-    smoke.simctl("launch", sim, bundle, "--fixture", str(step), f"wss://{HOST}:{gateway.server_address[1]}")
-    dropped = False
-    deadline = monotonic() + 100
-    while not report.is_file():
-        if not dropped and (docs / f"cut-{step}").exists():
-            gateway.active.shutdown(socket.SHUT_RDWR)
-            dropped = True
-        if monotonic() >= deadline:
-            raise TimeoutError(f"Missing verification for {version}, link dropped={dropped}")
-        sleep(0.05)
+    cut = docs / f"cut-{step}"
+    cut.unlink(missing_ok=True)
+    with ExitStack() as fixtures:
+        server = f"wss://{HOST}:{gateway.server_address[1]}"
+        extra = []
+        if step == 1:
+            wrong = fixtures.enter_context(route_fixture(*gateway.tls, 4014))
+            unavailable = fixtures.enter_context(route_fixture(*gateway.tls, 4015))
+            extra.append(f"wss://{HOST}:{unavailable}")
+        smoke.simctl("launch", sim, bundle, "--fixture", str(step), server, *extra)
+        dropped = False
+        deadline = monotonic() + 100
+        while not report.is_file():
+            if not dropped and cut.exists():
+                if step == 1:
+                    # Only the first automatic reconnect goes to the wrong node.
+                    gateway.overrides = iter((wrong,))
+                gateway.active.shutdown(socket.SHUT_RDWR)
+                dropped = True
+            if monotonic() >= deadline:
+                raise TimeoutError(f"Missing verification for {version}, link dropped={dropped}")
+            sleep(0.05)
     result = report.read_text()
-    if not dropped or not re.fullmatch(rf"version step {step} \d+ \d+ \d+ \d+", result):
-        raise ValueError(f"iOS {version}: {result}")
-    print(f"iOS {version}: {result}", flush=True)
+    if not dropped:
+        raise ValueError(f"iOS {version} step {step} finished without a link cut: {result}")
+    if step == 1:
+        prefix = "routes 4014 4015 "
+        if not result.startswith(prefix):
+            raise ValueError(f"Missing iOS route recovery: {result}")
+        result = result.removeprefix(prefix)
+        print("iOS candidate recovered from WSS 4014 and 4015", flush=True)
+    paused = validate(result, version, step, previous)
+    print(f"iOS {result}", flush=True)
     smoke.simctl("terminate", sim, bundle)
+    return paused
+
+
+def replacements(work, repo, app, sim, gateway, current):
+    previous = 0
+    for step, version in enumerate((BASELINE, current, BASELINE)):
+        package = build(work, repo, app, sim, version, step=step)
+        previous = exercise(sim, package, gateway, step, version, previous)
+
+
+@contextmanager
+def simulator_session(name, runtime, device):
+    sim = smoke.create_simulator(name, runtime, device)
+    try:
+        yield sim
+    finally:
+        try:
+            smoke.simctl("shutdown", sim, check=False, timeout=60)
+        finally:
+            smoke.simctl("delete", sim, timeout=60)
+
+
+def terminate(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 def main():
@@ -204,6 +278,7 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--room-server", type=Path, required=True)
     args = parser.parse_args()
+    signal.signal(signal.SIGTERM, terminate)
     with (ROOT / "crates/lmp-core/Cargo.toml").open("rb") as manifest:
         current = tomllib.load(manifest)["package"]["version"]
     with TemporaryDirectory(prefix="listenmesh-versions-") as directory:
@@ -216,16 +291,11 @@ def main():
                                            stdout=subprocess.PIPE, text=True).stdout)["runtimes"]
         sdk = subprocess.check_output(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], text=True)
         runtime, device = smoke.simulator_targets(runtimes, sdk.strip(), include_oldest=False)[0]
-        sim = smoke.create_simulator(work.name, runtime, device)
-        try:
+        with simulator_session(work.name, runtime, device) as sim:
             smoke.simctl("bootstatus", sim, "-b")
             smoke.simctl("keychain", sim, "add-root-cert", work / "root.der")
             with room_server(work, args.room_server.resolve()) as gateway:
-                for step, version in enumerate((BASELINE, current, BASELINE)):
-                    exercise(sim, build(work, repo, app, sim, version), gateway, step, version)
-        finally:
-            smoke.simctl("shutdown", sim, check=False, timeout=60)
-            smoke.simctl("delete", sim, timeout=60)
+                replacements(work, repo, app, sim, gateway, current)
 
 
 if __name__ == "__main__":

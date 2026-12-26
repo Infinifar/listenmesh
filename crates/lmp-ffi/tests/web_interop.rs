@@ -10,7 +10,10 @@ use lmp_client::{quic::QuicSession, session::Session};
 use lmp_core::message::{
     ClientId, ClientMessage, Content, PlaybackState, RoomId, ServerMessage, Suggest,
 };
-use lmp_ffi::{PlaybackTarget, PlayerAdapter, PlayerSample, RoomClient, RoomStatus, RoomTransport};
+use lmp_ffi::{
+    PlaybackTarget, PlayerAdapter, PlayerSample, RoomClient, RoomRouteIssue, RoomStatus,
+    RoomTransport,
+};
 use lmp_quic::MembershipSecret;
 use lmp_server::quic::web::{Listener, NodeListener, WebConfig, serve};
 use lmp_server::quic::{NodeConfig, QuicServerError, serve_node_with_wss};
@@ -480,6 +483,12 @@ async fn shared_node() -> TestResult {
     }
     let mut remote = Peer::new(&wrong, host_id)?;
     assert_eq!(remote.drive(first, |_| Ok(true)).await?, Some(4014));
+    assert_eq!(
+        remote.client.route_issue()?,
+        Some(RoomRouteIssue::WrongNode)
+    );
+    assert_eq!(remote.client.status()?, RoomStatus::Reconnecting);
+    remote.client.leave()?;
 
     let mut host = Peer::new(&room, host_id)?;
     host.until(first, |_| true).await?;

@@ -9,6 +9,10 @@ func verifyVersion() async throws -> String {
     guard let key = args.firstIndex(of: "--fixture"), args.count >= key + 3,
           let step = Int(args[key + 1]) else { throw SmokeFailure("Missing fixture") }
     let server = args[key + 2]
+    let framework = Bundle(for: AVRoomPlayer.self)
+    guard framework.bundleURL.lastPathComponent == "ListenMesh.framework",
+          let version = framework.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    else { throw SmokeFailure("Missing ListenMesh framework version") }
     let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     let saved = docs.appendingPathComponent("position-\(step)")
     let previous: UInt64? = try step == 0 ? 0 : UInt64(String(contentsOf: saved, encoding: .utf8))
@@ -25,6 +29,16 @@ func verifyVersion() async throws -> String {
                                  clientId: id, joinToken: Data(repeating: 7, count: 32),
                                  player: adapter) { _ in failed = true }
     defer { if (try? room.client.status()) != .closed { try? room.leave() } }
+    #if LISTENMESH_ROUTE_ISSUES
+    guard step == 1, args.count >= key + 4 else { throw SmokeFailure("Missing candidate route fixtures") }
+    let alternate = args[key + 3]
+    let expected: [RoomRouteIssue] = [.wrongNode, .roomUnavailable]
+    var issues: [RoomRouteIssue] = []
+    var retries = 0
+    room.onRouteIssue = { issues.append($0) }
+    #else
+    try check(step != 1, "Candidate did not enable route checks")
+    #endif
     try room.start()
     var stage = "join"
     var cut = UInt64(0)
@@ -36,6 +50,24 @@ func verifyVersion() async throws -> String {
         let status = try client.status()
         try check(!failed && status != .closed && adapter.failure == nil, "Failure during \(stage), \(status)")
         if stage == "cut" && status == .reconnecting { stage = "resume" }
+        #if LISTENMESH_ROUTE_ISSUES
+        if stage == "resume", let issue = try client.routeIssue() {
+            try check(retries < expected.count && issue == expected[retries], "Unexpected route failure")
+            do {
+                try room.retryRoute(server: server + "/rooms/untrusted")
+                throw SmokeFailure("Accepted a non-authority URL")
+            } catch let error as URLError where error.code == .badURL {}
+            // Multiple timer ticks must not notify twice or clear the blocked route.
+            try await Task.sleep(nanoseconds: 300_000_000)
+            try check(client.status() == .reconnecting && client.routeIssue() == issue,
+                      "Invalid retry changed the blocked route")
+            try check(issues == Array(expected.prefix(retries + 1)), "Missing or duplicate route callback")
+            try room.retryRoute(server: retries == 0 ? alternate : server)
+            try check(client.routeIssue() == nil, "Explicit retry did not clear the route failure")
+            retries += 1
+            continue
+        }
+        #endif
         guard status == .joined, let snapshot = try client.snapshot() else { continue }
         try check(snapshot.host == id && snapshot.members.map(\.clientId) == [id], "Membership changed")
         let sample = adapter.sample()
@@ -75,7 +107,13 @@ func verifyVersion() async throws -> String {
                                            atomically: true, encoding: .utf8)
                 try room.leave()
                 try await Task.sleep(nanoseconds: 500_000_000)
-                return "version step \(step) \(previous) \(cut) \(resumed) \(position)"
+                #if LISTENMESH_ROUTE_ISSUES
+                try check(retries == 2 && issues == expected, "Expected both route failures before resuming")
+                let evidence = "routes 4014 4015 "
+                #else
+                let evidence = ""
+                #endif
+                return evidence + "version \(version) step \(step) \(previous) \(cut) \(resumed) \(position)"
             }
         default: break
         }

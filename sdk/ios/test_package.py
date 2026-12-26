@@ -1,15 +1,18 @@
 """Check binary project inputs and runtime selection without requiring Xcode."""
 
 from pathlib import Path
+import signal
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import package
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import smoke
+import version_smoke as versions
 
 
 class SourceTest(unittest.TestCase):
@@ -58,6 +61,69 @@ class RuntimeTest(unittest.TestCase):
     def test_no_runtime_below_deployment_target(self):
         with self.assertRaises(OSError):
             smoke.simulator_targets([runtime("13.7")], "18.5", include_oldest=True)
+
+
+class VersionTest(unittest.TestCase):
+    def test_upgrade_and_rollback_preserve_each_pause(self):
+        reports = [
+            "version 0.1.3 step 0 0 401 420 480",
+            "version 0.1.4 step 1 480 930 960 960",
+            "version 0.1.3 step 2 960 1460 1580 1600",
+        ]
+
+        def exercise(sim, app, gateway, step, version, previous):
+            return versions.validate(reports[step], version, step, previous)
+
+        with (patch.object(versions, "build") as build, patch.object(versions, "exercise", side_effect=exercise)):
+            versions.replacements("work", "repo", "app", "sim", "gateway", "0.1.4")
+        self.assertEqual([item.args[-1] for item in build.call_args_list], ["0.1.3", "0.1.4", "0.1.3"])
+
+    def test_wrong_version_step_position_or_progress_fails(self):
+        for report in (
+            "version 0.1.3 step 1 480 930 960 1000",
+            "version 0x1x4 step 1 480 930 960 1000",
+            "version 0.1.4 step 2 480 930 960 1000",
+            "version 0.1.4 step 1 481 930 960 1000",
+            "version 0.1.4 step 1 480 880 960 1000",
+            "version 0.1.4 step 1 480 930 930 1000",
+            "version 0.1.4 step 1 480 930 960 959",
+            "version 0.1.4 step 1 480 930 960 1000 extra",
+        ):
+            with self.subTest(report=report), self.assertRaises(ValueError):
+                versions.validate(report, "0.1.4", 1, 480)
+
+    def test_termination_during_startup_cleans_server_simulator_and_directory(self):
+        with (patch.object(smoke, "create_simulator", return_value="sim"),
+              patch.object(smoke, "simctl") as simctl,
+              patch.object(versions.subprocess, "Popen") as spawn,
+              patch.object(versions.os, "killpg") as kill,
+              patch.object(versions, "sleep", side_effect=lambda _: versions.terminate(signal.SIGTERM, None))):
+            server = spawn.return_value.__enter__.return_value
+            server.poll.side_effect = [None, None, 0]
+            with self.assertRaises(SystemExit) as raised, TemporaryDirectory() as temp:
+                with versions.simulator_session("test", "runtime", "phone"), versions.room_server(Path(temp), "lmp"):
+                    self.fail("unexpected room startup")
+        self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
+        self.assertFalse(Path(temp).exists())
+        self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+        kill.assert_called_once_with(server.pid, signal.SIGINT)
+        server.wait.assert_called_once_with(timeout=20)
+        self.assertEqual([item.args for item in simctl.call_args_list], [("shutdown", "sim"), ("delete", "sim")])
+
+    def test_delete_after_simulator_shutdown_timeout(self):
+        with (patch.object(smoke, "create_simulator", return_value="sim"),
+              patch.object(smoke, "simctl", side_effect=[subprocess.TimeoutExpired("shutdown", 60), None]) as simctl):
+            with self.assertRaises(subprocess.TimeoutExpired), versions.simulator_session("test", "runtime", "phone"):
+                pass
+        self.assertEqual(simctl.call_args, call("delete", "sim", timeout=60))
+
+    def test_stuck_room_process_group_is_killed(self):
+        server = Mock(pid=123)
+        server.poll.return_value = None
+        server.wait.side_effect = subprocess.TimeoutExpired("lmp", 20)
+        with patch.object(versions.os, "killpg") as kill, self.assertRaises(subprocess.TimeoutExpired):
+            versions.stop_server(server)
+        self.assertEqual(kill.call_args_list, [call(123, signal.SIGINT), call(123, signal.SIGKILL)])
 
 
 if __name__ == "__main__":

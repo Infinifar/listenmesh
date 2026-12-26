@@ -50,6 +50,7 @@ function fixture(t, behavior = () => ({})) {
             this.plan = behavior(this.origin, sockets);
             sockets.push(this);
             this.timer = setTimeout(() => {
+                if (this.plan.offline) return this.close();
                 this.readyState = 1;
                 this.dispatchEvent(new Event("open"));
             }, this.plan.delay ?? 0);
@@ -78,8 +79,8 @@ function fixture(t, behavior = () => ({})) {
             this.dispatchEvent(Object.assign(new Event("message"), { data: bytes.buffer }));
         }
     });
-    function client(discovery) {
-        const instance = new RoomClient(manual, "r", { discovery, joinToken });
+    function client(discovery, origin = manual) {
+        const instance = new RoomClient(origin, "r", { discovery, joinToken });
         t.after(() => instance.close());
         return instance;
     }
@@ -151,6 +152,74 @@ test("wrong placement and unavailable storage switch origins, denials never rota
         room.close();
     }
     assert.ok(sockets.every(item => [primary, backup].includes(item.origin)));
+});
+
+test("replacing the local manual origin removes the old listener even if advertised", async t => {
+    const { client, sockets } = fixture(t);
+    const first = client(policy({ allowedOrigins: [primary] }));
+    await first.join();
+    first.close();
+    const replacement = client(policy({ allowedOrigins: [backup] }), "https://b.example:8443");
+    await replacement.join();
+    assert.equal(replacement.activeOrigin, backup);
+    assert.deepEqual(sockets.map(socket => socket.origin), [primary, backup]);
+});
+
+async function reconnect(room, socket, code) {
+    let disconnected = false;
+    room.addEventListener("disconnect", () => { disconnected = true; }, { once: true });
+    socket.close(code);
+    for (let i = 0; i < 100; i++) {
+        if (disconnected && room.activeOrigin) return;
+        await sleep(20);
+    }
+    assert.fail("expected a new active room connection");
+}
+
+test("a dropped backup stays eligible when the directory fails or omits it and manual is down", async t => {
+    const { sockets, client } = fixture(t, origin => ({ offline: origin === primary }));
+    for (const refresh of [
+        async () => { throw new Error("directory down"); },
+        () => new Promise(() => {}),
+        async () => ({ ...owner, origins: [] }),
+        async () => ({ ...owner, origins: [primary] }),
+    ]) {
+        let lookups = 0;
+        const room = client(policy({
+            timeoutMs: 100,
+            resolve: () => ++lookups === 1 ? { ...owner, origins: [backup] } : refresh(),
+        }));
+        const start = sockets.length;
+        await room.join();
+        assert.equal(room.activeOrigin, backup);
+        const joined = sockets.slice(start).find(socket => socket.sent.length);
+        const next = sockets.length;
+        await reconnect(room, joined, 1006);
+        assert.equal(room.activeOrigin, backup);
+        assert.equal(lookups, 2);
+        const attempts = sockets.slice(next);
+        assert.deepEqual(attempts.map(socket => socket.origin), [primary, backup]);
+        assert.equal(attempts[0].sent.length, 0);
+        assert.deepEqual(attempts[1].sent[0].slice(4, 20), joined.sent[0].slice(4, 20));
+        assert.deepEqual(attempts[1].sent[1], membershipFrame(1n, 1n, secret, joinToken));
+        room.close();
+    }
+});
+
+test("an established connection switches trusted listeners on 4014 and 4015 with the same proof", async t => {
+    const { client, sockets } = fixture(t, origin => ({ delay: origin === primary ? 0 : 10 }));
+    for (const code of [4014, 4015]) {
+        const room = client(policy());
+        const start = sockets.length;
+        await room.join();
+        assert.equal(room.activeOrigin, primary);
+        const next = sockets.length;
+        await reconnect(room, sockets[start], code);
+        assert.equal(room.activeOrigin, backup);
+        assert.deepEqual(sockets.slice(next).map(socket => socket.origin), [backup]);
+        assert.deepEqual(sockets[next].sent[1], membershipFrame(1n, 1n, secret, joinToken));
+        room.close();
+    }
 });
 
 test("an upgraded but silent listener cannot hold the join open", async t => {

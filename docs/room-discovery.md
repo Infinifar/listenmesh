@@ -68,10 +68,10 @@ of the directory and all URLs.
   trailing slash is allowed. Omit user information, paths, query strings,
   fragments and explicit default ports. The browser must trust each TLS
   certificate. WebTransport certificate hashes cannot authenticate WSS.
-- Mismatched IDs, a failed lookup or an invalid list (more than 32 entries)
-  fall back to the manual WSS listener. Other entries outside the local list
-  are discarded before a socket opens. Discovery always includes the manual
-  listener, so remove a revoked endpoint from the local policy.
+- The directory suggests candidates. The local policy decides trust. On
+  initial join, mismatched IDs, a failed lookup or an invalid list (more than
+  32 entries) leave only the manual WSS listener. Entries outside the local
+  list are discarded before a socket opens.
 - Eligible listeners race a TLS and `lmp.v0` WebSocket handshake for the
   room path. The first successful upgrade wins. Each attempted listener
   sees the normal room path and browser origin. The client closes losing
@@ -79,10 +79,12 @@ of the directory and all URLs.
   This measures connection setup time. It cannot predict sustained latency.
   `timeoutMs` (1–5000, default 1500) bounds each lookup, connection and
   membership handshake separately.
-- After loss, the client repeats discovery and tries an alternative before
-  the disconnected listener. A wrong-owner close (4014) or unavailable
-  storage (4015) can select another approved listener. Close reasons cannot
-  add addresses. Changing owners requires a new application trust decision.
+- After loss, the client repeats discovery and tries the other eligible
+  listeners, including the manual one if different. If those cannot connect,
+  it retries the last connected listener even when the lookup failed, timed
+  out or omitted that listener. Only this previous connection gets that
+  fallback. A wrong-owner close (4014) or unavailable storage (4015) can
+  select another approved listener. Close reasons cannot add addresses.
 - Reconnection retains the client ID, resume secret and version floor.
   After resume expiry (4011), the client retries once on the same listener
   without the expired proof. Admission rejection, supersession (4010) and
@@ -91,6 +93,22 @@ of the directory and all URLs.
   for guests. The current server can remove a disconnected guest immediately
   while retaining the host during its silence interval. Read the new snapshot
   before issuing another command. `activeOrigin` is null while disconnected.
+
+## Replacing or revoking a listener
+
+Each client snapshots its local allowlist at construction. Removing an entry
+from a directory response or editing the original array cannot revoke it.
+Close the old client with `roomClient.close()` to stop retries. Construct a
+new client with the revoked origin removed from `allowedOrigins`.
+
+The manual origin is a required trusted fallback. To retire the example's
+east listener, replace the first constructor argument with
+`https://west.rooms.example:8443` and set `allowedOrigins` to
+`["wss://west.rooms.example:8443"]`. Leaving the old manual origin in place
+while removing it from the allowlist fails at construction. If no trusted
+listener remains, keep the client closed. Changing owners also requires a
+new policy. A new client has a new identity and cannot resume the old
+membership. Rotate exposed credentials separately.
 
 ## Verification
 

@@ -487,6 +487,42 @@ fn guest_can_suggest_but_cannot_control_and_failed_writes_do_not_replay() {
 }
 
 #[test]
+fn routing_failures_wait_for_the_app_without_losing_membership() {
+    for (code, issue) in [
+        (4014, RoomRouteIssue::WrongNode),
+        (4015, RoomRouteIssue::RoomUnavailable),
+    ] {
+        let (client, ports) = join(room());
+        assert!(matches!(client.retry_route(), Err(RoomError::NotReady)));
+        client.disconnected(1, code).unwrap();
+        client.disconnected(1, 4011).unwrap();
+        assert_eq!(client.route_issue().unwrap(), Some(issue));
+        let later = 60 * SECOND;
+        client.driver().unwrap().tick(later).unwrap();
+        assert_eq!(client.status().unwrap(), RoomStatus::Reconnecting);
+        client.retry_route().unwrap();
+        assert_eq!(client.route_issue().unwrap(), None);
+        assert!(matches!(client.retry_route(), Err(RoomError::NotReady)));
+        client.driver().unwrap().tick(later).unwrap();
+        assert_eq!(client.status().unwrap(), RoomStatus::Connecting);
+        client.disconnected(1, code).unwrap();
+        assert_eq!(client.route_issue().unwrap(), None);
+        admit(&client, 2, room());
+        assert!(ports.trace().messages.iter().any(|message| matches!(
+            message,
+            ClientMessage::Extension(x) if x.name == "x.lmp.membership"
+                && x.payload == [&[1][..], &[9; 32]].concat()
+        )));
+        client.disconnected(2, code).unwrap();
+        client.leave().unwrap();
+        assert_eq!(client.route_issue().unwrap(), None);
+        assert!(matches!(client.retry_route(), Err(RoomError::NotReady)));
+        client.driver().unwrap().tick(u64::MAX).unwrap();
+        assert_eq!(client.status().unwrap(), RoomStatus::Closed);
+    }
+}
+
+#[test]
 fn timeout_retries_with_a_proof_and_expiry_retries_without_it() {
     let (client, ports) = join(room());
     // An unsolicited reply must not hide a silent server.

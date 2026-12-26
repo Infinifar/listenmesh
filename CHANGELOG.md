@@ -11,6 +11,9 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Added
 
+- Android and iOS connectors expose wrong-node and room-storage errors.
+  [Choose a trusted route](sdk/room-client.md#recover-from-a-routing-error-014-preview)
+  to resume the membership without replaying commands.
 - Media3 and AVPlayer can stream OpenSubsonic tracks using each local
   account. New tests cover permissions, cancellation, range requests,
   late joins and repeated tracks with a [Navidrome fixture](docs/navidrome-fixture.md).
@@ -19,7 +22,6 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   room connection and checks identity and position after reconnecting.
 - [Maven and remote SwiftPM preparation](docs/mobile-distribution.md) with
   version-pinned consumer examples and upgrade and rollback checks.
-
 - A single leased node can serve multiple WSS listeners and native QUIC
   rooms. Browser clients can [select and retry trusted listeners](docs/room-discovery.md)
   for the same room owner.

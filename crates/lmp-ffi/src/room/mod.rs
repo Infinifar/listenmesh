@@ -50,6 +50,15 @@ pub enum RoomStatus {
     Closed,
 }
 
+/// A routing rejection requires a trusted application decision before reconnecting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RoomRouteIssue {
+    /// This node does not own the room (WSS 4014).
+    WrongNode,
+    /// The owner could not open the room's stored state (WSS 4015).
+    RoomUnavailable,
+}
+
 /// Rejected client operations. No diagnostic contains credentials or raw frames.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum RoomError {
@@ -104,6 +113,7 @@ struct Driver {
     link: Box<dyn RoomTransport>,
     player: Renderer,
     status: RoomStatus,
+    route_issue: Option<RoomRouteIssue>,
     connection: u64,
     last_rx: u64,
     retry_at: u64,
@@ -128,6 +138,7 @@ impl Driver {
 
     fn stop(&mut self) {
         self.status = RoomStatus::Closed;
+        self.route_issue = None;
         self.web.forget_membership();
         self.player.stop();
     }
@@ -197,7 +208,10 @@ impl Driver {
     }
 
     fn tick(&mut self, now: u64) -> Result<(), RoomError> {
-        if self.status == RoomStatus::Reconnecting && now >= self.retry_at {
+        if self.status == RoomStatus::Reconnecting
+            && self.route_issue.is_none()
+            && now >= self.retry_at
+        {
             self.connect(now);
         }
         if self.live() && now.saturating_sub(self.last_rx) >= SILENCE_NS {
@@ -274,6 +288,7 @@ impl RoomClient {
                 link: transport,
                 player: Renderer::new(player),
                 status: RoomStatus::Idle,
+                route_issue: None,
                 connection: 0,
                 last_rx: 0,
                 retry_at: 0,
@@ -358,8 +373,11 @@ impl RoomClient {
                 1000 | 1002 | 4010 => d.stop(),
                 _ => {
                     d.retry(self.clock.now_ns(), code == 1012);
-                    if code == 4011 {
-                        d.web.forget_membership();
+                    match code {
+                        4011 => d.web.forget_membership(),
+                        4014 => d.route_issue = Some(RoomRouteIssue::WrongNode),
+                        4015 => d.route_issue = Some(RoomRouteIssue::RoomUnavailable),
+                        _ => {}
                     }
                 }
             }
@@ -372,6 +390,25 @@ impl RoomClient {
     /// Fails on reentry, invalid outgoing data or transport rejection.
     pub fn tick(&self) -> Result<(), RoomError> {
         self.driver()?.tick(self.clock.now_ns())
+    }
+
+    /// Routing failure holding the client in Reconnecting. Keep ticking for offline playback.
+    /// # Errors
+    /// Fails on concurrent calls.
+    pub fn route_issue(&self) -> Result<Option<RoomRouteIssue>, RoomError> {
+        Ok(self.driver()?.route_issue)
+    }
+
+    /// Resume backoff after the app has selected a trusted route for the same room.
+    /// No socket is opened until a subsequent tick. Never follow a peer-supplied URL.
+    /// # Errors
+    /// Fails without a pending routing failure or on concurrent calls.
+    pub fn retry_route(&self) -> Result<(), RoomError> {
+        self.driver()?
+            .route_issue
+            .take()
+            .ok_or(RoomError::NotReady)?;
+        Ok(())
     }
 
     /// Inspect connection progress.

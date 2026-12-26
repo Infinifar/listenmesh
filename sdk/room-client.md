@@ -133,6 +133,28 @@ even when it references the same song. A superseded membership or rejected
 admission closes the client. A failed write can leave the outcome of an
 action unknown. Reconcile with the next snapshot before asking to retry.
 
+### Recover from a routing error (0.1.4 preview)
+
+A WSS close with code 4014 means the node does not own the room. Code
+4015 means the owner could not open the room state. The client keeps its
+membership proof and pauses automatic socket retries in `Reconnecting`.
+Continue calling `tick()`. Inspect `routeIssue()` for `WrongNode` or
+`RoomUnavailable`. Ordinary transport failures still retry automatically.
+
+Use the app's own trusted configuration to select an entry for the same
+room service and owner. A storage failure may require waiting for repair
+before retrying the same entry. Never use a URL from a close reason.
+On the managed connectors set `onRouteIssue` before starting the client.
+It fires once per rejection on the playback looper or main actor. Choose
+a locally trusted authority and call `connection.retryRoute(endpoint)`
+on Android or `try room.retryRoute(server: endpoint)` on iOS. Invalid
+addresses leave the error pending.
+
+For a custom transport, update its destination and call `retryRoute()` on
+the client. This clears the issue once. The next eligible tick reconnects
+after the existing backoff, without replaying commands. Leave the room
+instead if no trusted route is available.
+
 ## Adapt a player
 
 Implement two methods on the same executor. See the working

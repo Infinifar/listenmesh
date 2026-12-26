@@ -99,7 +99,10 @@ export class RoomDiscovery {
         signal.throwIfAborted();
         const known = await this.#candidates(signal);
         known.add(this.#manual);
-        const retryPrevious = known.delete(previous);
+        known.delete(previous);
+        // A missing directory entry does not revoke local trust. Keep the
+        // last connected listener as a fallback even during a lookup outage.
+        const retryPrevious = this.#allowed.has(previous);
         let failure = Object.assign(new Error("no trusted room listener available"), { code: null });
         // On a dropped transport try a different listener before the old one.
         for (const group of [known, new Set(retryPrevious ? [previous] : [])]) {

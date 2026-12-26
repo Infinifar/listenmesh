@@ -34,5 +34,10 @@ web-transport-quinn.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["time"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+lmp-client = { workspace = true, features = ["quic"] }
+rcgen.workspace = true
+socket2.workspace = true
+
 [lints]
 workspace = true

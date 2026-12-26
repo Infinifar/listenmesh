@@ -2,12 +2,20 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 import re
 import subprocess
 import sys
+from threading import Barrier
 from time import monotonic, sleep
 
 from room_music import music_server
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    from route_fixture import route_fixture
+finally:
+    sys.path.pop(0)
 
 
 def certificate(work):
@@ -24,9 +32,13 @@ def exercise(cli, devices, apk, package, work, output, env, background):
     # join once the host is already rendering the incomplete first stream.
     late = output / "late"
     late.mkdir(exist_ok=True)
-    guest = session(cli, devices, apk, package, work, output, env, background)
-    if session(cli, devices, apk, package, work, late, env, background, guest) == guest:
-        raise ValueError("The players did not exchange host and guest roles")
+    cert, key = work / "room.pem", work / "key.pem"
+    with route_fixture(cert, key, 4014) as wrong, route_fixture(cert, key, 4015) as unavailable:
+        routes = {"19445": wrong, "19446": unavailable}
+        guest = session(cli, devices, apk, package, work, output, env, background, routes=routes)
+        if session(cli, devices, apk, package, work, late, env, background, guest, routes=routes) == guest:
+            raise ValueError("The players did not exchange host and guest roles")
+        print("Both Android connectors handled WSS 4014 and 4015 before admission", flush=True)
 
 
 @contextmanager
@@ -50,14 +62,26 @@ def room_service(cli, work, output, env, background, *, room, state):
         yield port
 
 
-def session(cli, devices, apk, package, work, output, env, background, solo=None):
+def session(cli, devices, apk, package, work, output, env, background, solo=None, *, routes=None):
     with room_service(cli, work, output, env, background,
                       room="pair/β", state="late-state" if solo else "room-state") as port:
         with music_server(env.get("NAVIDROME_BIN")) as (music_port, catalog):
+            # Do not consume the stream's withheld-tail budget installing
+            # the guest. Both APKs and their reverse tunnels must be ready.
+            installed = Barrier(2, timeout=90)
+
             def run(adb):
-                if solo is not None and adb != solo and not catalog.first_play.wait(35):
-                    raise ValueError("Host did not start playback before late join")
-                return run_device(adb, apk, package, port, output, env, music_port, adb == solo)
+                def before_start():
+                    installed.wait()
+                    if solo is not None and adb != solo and not catalog.first_play.wait(35):
+                        raise ValueError("Host did not start playback before late join")
+
+                try:
+                    return run_device(adb, apk, package, port, output, env, music_port,
+                                      adb == solo, before_start=before_start, routes=routes)
+                except BaseException:
+                    installed.abort()
+                    raise
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 first, second = pool.map(run, devices)
@@ -74,18 +98,20 @@ def session(cli, devices, apk, package, work, output, env, background, solo=None
         return devices[0] if first[0] == "guest" else devices[1]
 
 
-def run_device(adb, apk, package, port, output, env, music_port, solo=False):
+def run_device(adb, apk, package, port, output, env, music_port, solo=False, *, before_start=None, routes=None):
     log = output / f"pair-{adb[-1]}.log"
     with log.open("w", encoding="utf-8") as stream:
         def device(*args, timeout=90):
             subprocess.run([*adb, *args], env=env, stdout=stream, stderr=subprocess.STDOUT,
                            check=True, timeout=timeout)
 
-        forwards = {"19443": port, "19444": music_port}
+        forwards = {"19443": port, "19444": music_port, **(routes or {})}
         device("install", "--abi", "x86_64", apk)
         try:
             for local, remote in forwards.items():
                 device("reverse", f"tcp:{local}", f"tcp:{remote}")
+            if before_start:
+                before_start()
             device("shell", "am", "instrument", "-w", "-e", "pair", "solo" if solo else "true",
                    f"{package}/.SdkInstrumentation")
             report = log.read_text(encoding="utf-8")

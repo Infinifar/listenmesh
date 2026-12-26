@@ -34,6 +34,13 @@ drift metrics, checkpoint and restart notice.
 The node bounds in-flight handshakes across all ports and transports at 128.
 The `listenmesh_node_handshake_refusals_total` counter reports connections
 refused at this limit, labeled by `transport` (`quic` or `wss`).
+A WSS accept error increments `listenmesh_node_wss_accept_errors_total`
+with `listener` set to the zero-based index in the `--wss-bind` list.
+Only the affected listener backs off, for 5 ms after an interrupted or
+aborted connection and 100 ms for other errors such as file descriptor
+exhaustion. Check the node's resource limits if this counter keeps rising.
+Startup still fails if a configured address cannot bind.
+
 Each room has 16 pending join slots in addition to its membership limit.
 Cold-room admissions use a per-source budget. A full queue can drop a new
 connection before the application close frame is sent. Room-local failures

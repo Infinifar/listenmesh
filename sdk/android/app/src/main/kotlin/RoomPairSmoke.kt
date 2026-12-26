@@ -119,6 +119,7 @@ internal fun runRoomPair(app: Instrumentation, solo: Boolean): String {
         val sockets = RoomSockets()
         var reconnecting = false
         var rejoined = false
+        var reroutes = 0
         var droppedAt = 0L
         var recoveredMs = 0L
         var exo: ExoPlayer? = null
@@ -129,15 +130,35 @@ internal fun runRoomPair(app: Instrumentation, solo: Boolean): String {
                 val engine = ExoPlayer.Builder(app.targetContext)
                     .setMediaSourceFactory(DefaultMediaSourceFactory(streams)).build()
                 exo = engine
-                Media3RoomPlayer(engine, reportError, streams::mediaItem)
+                Media3RoomPlayer(engine, streams, reportError)
             } else RoomPlayer(dir, account, reportError)
             observed = ObservedPlayer(player)
-            connection = RoomConnection("wss://127.0.0.1:19443", "https://player.example", name,
+            connection = RoomConnection("wss://127.0.0.1:19445", "https://player.example", name,
                 observed, ByteArray(32) { 7 }, http.newBuilder().socketFactory(sockets).build(),
                 onStatus = { status ->
                     if (droppedAt > 0 && status == RoomStatus.RECONNECTING) reconnecting = true
                     if (reconnecting && status == RoomStatus.JOINED) rejoined = true
                 }, onError = reportError)
+            connection.onRouteIssue = { issue ->
+                // The trusted test endpoints are app configuration. A peer's
+                // close reason never supplies the next connection address.
+                val expected = when (reroutes) {
+                    0 -> RoomRouteIssue.WRONG_NODE
+                    1 -> RoomRouteIssue.ROOM_UNAVAILABLE
+                    else -> null
+                }
+                if (issue != expected || connection.client.routeIssue() != issue) {
+                    reportError("Unexpected route rejection")
+                } else {
+                    val invalid = runCatching { connection.retryRoute("wss://127.0.0.1/path") }.exceptionOrNull()
+                    if (invalid !is IllegalArgumentException || connection.client.routeIssue() != issue) {
+                        reportError("Invalid route consumed the membership retry")
+                    } else {
+                        val port = if (reroutes++ == 0) 19446 else 19443
+                        connection.retryRoute("wss://127.0.0.1:$port")
+                    }
+                }
+            }
             connection.start()
         }
         try {
@@ -151,6 +172,7 @@ internal fun runRoomPair(app: Instrumentation, solo: Boolean): String {
                 var notifyPlayback = false
                 var dropLink = false
                 app.runOnMainSync {
+                    check(failure == null) { "Pair failed at $stage: $failure" }
                     val client = connection.client
                     val state = client.snapshot() ?: return@runOnMainSync
                     val host = state.host == connection.clientId
@@ -167,6 +189,7 @@ internal fun runRoomPair(app: Instrumentation, solo: Boolean): String {
                     }
                     when (stage) {
                         "join" -> if (state.members.size == 2 || (solo && host)) {
+                            check(reroutes == 2 && client.routeIssue() == null)
                             role = if (host) "host" else "guest"
                             if (host) client.suggest(track)
                             stage = "prepare"
@@ -176,11 +199,10 @@ internal fun runRoomPair(app: Instrumentation, solo: Boolean): String {
                             if (host) client.play()
                             stage = "play"
                         }
-                        "play" -> if (playing && ms in 1200..8000) {
+                        "play" -> if (playing && ms >= 1200) {
                             if (!media3) check(sample?.bufferedUntil == null)
                             notifyPlayback = true
                             if (host) {
-                                // Keep the local observation even if the guest confirms after 8 s.
                                 stage = "wait for guest"
                             } else {
                                 client.suggest(next)

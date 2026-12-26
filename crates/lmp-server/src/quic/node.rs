@@ -28,7 +28,7 @@ use crate::room::RoomConfig;
 use crate::sharding::{ShardNode, Topology};
 use crate::storage::WriteBehindConfig;
 
-const MAX_PENDING_NODE_HANDSHAKES: usize = 128;
+pub(super) const MAX_PENDING_NODE_HANDSHAKES: usize = 128;
 const ROOM_JOIN_INBOX: usize = 16;
 
 struct Route {
@@ -75,7 +75,8 @@ pub async fn serve_node(
 /// Accepts QUIC and WSS peers through one dispatcher, catalog lease and set
 /// of room actors. All listener addresses share the same admission budgets.
 /// # Errors
-/// Returns an error on WSS listener failure, node storage or shutdown failure.
+/// Returns an error on node storage or shutdown failure. An accept error
+/// temporarily backs off just the affected WSS listener.
 pub async fn serve_node_with_wss(
     endpoint: Endpoint,
     node: ShardNode,
@@ -148,10 +149,6 @@ async fn dispatch_rooms(
                     None => std::future::pending().await,
                 }
             } => {
-                let incoming = match incoming {
-                    Ok(peer) => peer,
-                    Err(error) => break Err(QuicServerError::WebIo(error)),
-                };
                 if peers.len() < MAX_PENDING_NODE_HANDSHAKES {
                     peers.spawn(incoming.handshake(reject.clone()));
                 } else {

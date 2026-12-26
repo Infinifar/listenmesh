@@ -30,7 +30,7 @@ class RoomConnection(
     private val onError: (String) -> Unit = {},
 ) : Closeable {
     private val handler = Handler(checkNotNull(Looper.myLooper()))
-    private val authority = endpoint.removeSuffix("/")
+    private var authority = checkedServer(endpoint)
     private val limit = maxEnvelopeSize().toInt()
     private val sockets = http.newBuilder()
         .followRedirects(false).followSslRedirects(false)
@@ -40,20 +40,27 @@ class RoomConnection(
             networkInterceptors().clear()
         }.build()
 
+    private fun authorityOnly(value: String): URI {
+        val uri = runCatching { URI(value) }.getOrNull()
+        require(uri != null && uri.host != null && uri.rawUserInfo == null &&
+            uri.rawPath.isNullOrEmpty() && uri.rawQuery == null && uri.rawFragment == null &&
+            !value.endsWith(':') && (uri.port == -1 || uri.port in 1..65535))
+        return uri
+    }
+
+    private fun checkedServer(server: String): String = server.removeSuffix("/").also {
+        require(it.all { c -> c.code in 33..126 } && '%' !in it && '\\' !in it && authorityOnly(it).scheme == "wss")
+    }
+
     init {
-        fun authorityOnly(value: String): URI {
-            val uri = runCatching { URI(value) }.getOrNull()
-            require(uri != null && uri.host != null && uri.rawUserInfo == null &&
-                uri.rawPath.isNullOrEmpty() && uri.rawQuery == null && uri.rawFragment == null &&
-                !value.endsWith(':') && (uri.port == -1 || uri.port in 1..65535))
-            return uri
-        }
-        require(authorityOnly(authority).scheme == "wss")
         val page = authorityOnly(origin)
         require(page.scheme == "https" || (page.scheme == "http" &&
             page.host in setOf("localhost", "127.0.0.1", "[::1]")))
     }
 
+    /** Called once per blocked attempt on the playback looper. Only the issue is exposed. */
+    var onRouteIssue: ((RoomRouteIssue) -> Unit)? = null
+    private var routeReported = false
     private var released = false
     private var previous = RoomStatus.IDLE
     private var socket: WebSocket? = null
@@ -68,7 +75,7 @@ class RoomConnection(
                 socket = sockets.newWebSocket(request, Listener(connection))
             } catch (_: Exception) {
                 // Never reenter RoomClient from inside a native callback.
-                disconnected(connection, 1002)
+                disconnected(connection) { 1002 }
             }
         }
 
@@ -103,6 +110,15 @@ class RoomConnection(
             if (status == RoomStatus.CLOSED) handler.removeCallbacks(tick)
             onStatus(status)
         }
+        if (released) return
+        if (status != RoomStatus.RECONNECTING) {
+            routeReported = false
+        } else if (!routeReported) {
+            val notify = onRouteIssue ?: return
+            val issue = client.routeIssue() ?: return
+            routeReported = true
+            notify(issue)
+        }
     }
 
     private val tick = object : Runnable {
@@ -117,6 +133,15 @@ class RoomConnection(
         client.start()
         handler.post(tick)
         drive {}
+    }
+
+    /** Resume with an app-trusted WSS authority, including the same one after recovery. */
+    fun retryRoute(server: String) {
+        check(Looper.myLooper() == handler.looper && !released)
+        val next = checkedServer(server)
+        client.retryRoute()
+        authority = next
+        routeReported = false
     }
 
     override fun close() {
@@ -140,8 +165,9 @@ class RoomConnection(
         }
     }
 
-    private fun disconnected(connection: ULong, code: Int) {
+    private fun disconnected(connection: ULong, closeCode: () -> Int) {
         post(connection) {
+            val code = closeCode()
             detach()
             client.disconnected(connection, code.toUShort())
             if (code != 1000 && client.status() == RoomStatus.CLOSED) {
@@ -151,8 +177,16 @@ class RoomConnection(
     }
 
     private inner class Listener(private val id: ULong) : WebSocketListener() {
+        // Prefer an observed route close over a transport failure queued on the same looper.
+        @Volatile private var routeCode: Int? = null
+
+        private fun closed(code: Int) {
+            if (code == 4014 || code == 4015) routeCode = code
+            disconnected(id) { routeCode ?: code }
+        }
+
         private fun reject(webSocket: WebSocket) {
-            disconnected(id, 1002)
+            closed(1002)
             webSocket.cancel()
         }
 
@@ -175,14 +209,16 @@ class RoomConnection(
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            disconnected(id, code)
+            closed(code)
             webSocket.close(1000, null)
         }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = closed(code)
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             val terminal = t is SSLHandshakeException || t is SSLPeerUnverifiedException ||
                 (response != null && response.code < 500 && response.code !in setOf(408, 429))
-            disconnected(id, if (terminal) 1002 else 1006)
+            closed(if (terminal) 1002 else 1006)
         }
     }
 }
