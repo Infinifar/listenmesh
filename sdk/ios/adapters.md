@@ -47,6 +47,56 @@ the resolver fast and nonblocking. Check the library alias and permissions
 locally. Treat an unavailable track as unready by returning nil. Never open
 a URL supplied by a room member.
 
+## Stream from Navidrome or OpenSubsonic
+
+The development SDK adds `OpenSubsonicAccount` after v0.1.3. Use a build
+that includes this adapter. The original v0.1.3 download supports the custom
+resolver above.
+
+Configure the music origin locally, including any reverse proxy prefix and
+omitting `/rest`. The server must support HTTPS, API keys and form POST.
+Map the `home` alias on both devices to the same trusted Navidrome catalog.
+Each device uses its own key from private storage. A matching alias alone
+cannot identify the server or prove access to the same recording.
+
+```swift
+@MainActor
+func joinLibrary(player: AVPlayer, localKey: String, invitation: String,
+                 onError: @escaping (Error) -> Void) throws -> (WebSocketRoom, AVRoomPlayer) {
+    let music = try OpenSubsonicAccount(server: "https://music.example/music",
+                                        library: "home", apiKey: localKey)
+    let roomName = try roomFromInvite(link: invitation, service: "east", library: "home")
+    let adapter = AVRoomPlayer(player: player) { music.item(for: $0) }
+    let id = try clientIdFromBytes(bytes: Data((0..<16).map { _ in UInt8.random(in: 0...255) }))
+    let room = try WebSocketRoom(server: "wss://room.example:4433",
+                                 origin: "https://player.example", room: roomName,
+                                 clientId: id, player: adapter, onError: onError)
+    try room.start()
+    return (room, adapter)
+}
+```
+
+For example, share `try roomInviteLink(room: "demo", service: "east", library: "home")`.
+Once connected, the device choosing the song calls
+`try room.client.suggest(content: music.reference(songID: "song-42"))` using
+its account and a song ID from its own library. The other device follows
+the queue automatically. Retain the account in the app if it can add songs.
+
+The resolver rejects foreign aliases and unsupported fingerprints locally.
+It verifies the exact song ID via `getSong` before requesting raw audio.
+An AVFoundation resource loader issues authenticated byte-range requests
+on demand. Keys and song IDs travel only in POST bodies to the configured
+music server. It refuses redirects and uses an ephemeral session without
+cookies or persistent caching. Leave `protocolClasses` at its default unless
+all supplied handlers are trusted to see the key.
+
+Use a codec AVPlayer can decode. A partial response needs a matching
+`Content-Range` with the full size. A server returning the entire file must
+include its byte count. Such a server may have to send the prefix again
+on a seek. An HTTP error, a denied lookup or a malformed audio response
+leaves the item unready. To refresh credentials before retrying, have
+the resolver read the current account from the app each time it is called.
+
 ## Recover a failed track
 
 Keep a reference to the adapter if your app offers a retry action. Assign
@@ -77,3 +127,10 @@ background execution and any output-latency calibration. The iOS smoke app
 plays a local silent WAV through AVPlayer. It checks missing-file recovery,
 replacement after an interrupted play, stale events, natural completion,
 replay, unavailable media and cleanup.
+
+The simulator also checks an authenticated silent WAV through a private
+URLProtocol fixture. It denies one account, verifies that no stream was
+requested, then retries with another key. The fixture withholds seconds
+15–30 of a 60-second track while AVPlayer plays the beginning and seeks
+to second 45. The checks run against both source and binary SDKs and
+require no live music service.

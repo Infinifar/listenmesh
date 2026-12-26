@@ -31,7 +31,12 @@ final class SmokeSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 }
                 let summary = try Consumer.check(vectors: vectors)
                 try await checkAdapters()
-                result = summary + "\nAVPlayer passed recovery, stale events, natural end and replay"
+                var report = summary + "\nAVPlayer passed recovery, stale events, natural end and replay"
+                #if LISTENMESH_OPENSUBSONIC
+                try await checkStreaming()
+                report += "\nAVPlayer passed authenticated streaming, denial, retry and ranged seek"
+                #endif
+                result = report
             } catch {
                 result = "Swift smoke failed: \(error)"
             }
@@ -49,19 +54,19 @@ final class SmokeSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 }
 
-private struct SmokeFailure: Error, CustomStringConvertible {
+struct SmokeFailure: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }
 }
 
-private func check(_ condition: Bool, _ message: String) throws {
+func check(_ condition: Bool, _ message: String) throws {
     if !condition { throw SmokeFailure(message) }
 }
 
 // Two seconds of silent mono PCM. The test exercises the real AVPlayer clock
 // without requiring a network service, a media library or audible output.
-private func silentWave() -> Data {
-    let size: UInt32 = 2 * 44_100 * 2
+func silentWave(seconds: UInt32 = 2) -> Data {
+    let size = seconds * 44_100 * 2
     var data = Data("RIFF".utf8)
     func append<T: FixedWidthInteger>(_ value: T) {
         withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
