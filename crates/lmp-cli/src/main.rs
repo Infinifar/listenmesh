@@ -45,6 +45,7 @@ const USAGE: &str = "Usage:
   lmp serve-node <bind-addr> <catalog-dir> <node> <tls-name> <certificate.der>
                  [--metrics-addr <addr>] [--join-token-file <path>] [--max-rooms <count>]
                  [--udp-recv-buffer <bytes>] [--udp-recv-sockets <count>]
+                 [--wss-bind <addr> ... --wss-origin <origin> --wss-cert <chain.pem> --wss-key <key.pem>]
                  [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
   lmp rebalance <catalog-dir> <nodes-file>
   lmp route <routing-file> <room>
@@ -130,6 +131,13 @@ enum ServerMode {
     Node,
 }
 
+struct WssOptions {
+    addresses: Vec<SocketAddr>,
+    origin: String,
+    certificate: PathBuf,
+    key: PathBuf,
+}
+
 #[derive(Default)]
 struct ServerOptions {
     metrics_addr: Option<SocketAddr>,
@@ -140,6 +148,7 @@ struct ServerOptions {
     udp_recv_sockets: Option<NonZeroU8>,
     policy: WriteBehindConfig,
     ws_only: bool,
+    wss: Option<WssOptions>,
 }
 
 fn server_options(
@@ -148,6 +157,10 @@ fn server_options(
 ) -> AppResult<ServerOptions> {
     let mut options = ServerOptions::default();
     let mut has_checkpoint_option = false;
+    let mut addresses = Vec::new();
+    let mut origin = None;
+    let mut certificate = None;
+    let mut key = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--metrics-addr" => {
@@ -160,7 +173,8 @@ fn server_options(
                 return Err("serve-node uses its catalog directory for state".into());
             }
             "--state-dir" => options.state_dir = Some(option_value(&mut args, &arg)?.into()),
-            "--max-rooms" | "--udp-recv-buffer" | "--udp-recv-sockets"
+            "--max-rooms" | "--udp-recv-buffer" | "--udp-recv-sockets" | "--wss-bind"
+            | "--wss-origin" | "--wss-cert" | "--wss-key"
                 if mode != ServerMode::Node =>
             {
                 return Err(format!("{arg} requires serve-node").into());
@@ -171,6 +185,15 @@ fn server_options(
             }
             "--udp-recv-sockets" => {
                 options.udp_recv_sockets = Some(option_value(&mut args, &arg)?.parse()?)
+            }
+            "--wss-bind" => addresses.push(option_value(&mut args, &arg)?.parse()?),
+            "--wss-origin" if origin.is_none() => origin = Some(option_value(&mut args, &arg)?),
+            "--wss-cert" if certificate.is_none() => {
+                certificate = Some(option_value(&mut args, &arg)?.into())
+            }
+            "--wss-key" if key.is_none() => key = Some(option_value(&mut args, &arg)?.into()),
+            "--wss-origin" | "--wss-cert" | "--wss-key" => {
+                return Err(format!("duplicate {arg}").into());
             }
             "--ws-only" if mode == ServerMode::WebRoom => options.ws_only = true,
             "--ws-only" => return Err("--ws-only requires serve-web".into()),
@@ -185,6 +208,18 @@ fn server_options(
             }
             _ => return Err(format!("unexpected server argument {arg}").into()),
         }
+    }
+    match (origin, certificate, key) {
+        (None, None, None) if addresses.is_empty() => {}
+        (Some(origin), Some(certificate), Some(key)) if !addresses.is_empty() => {
+            options.wss = Some(WssOptions {
+                addresses,
+                origin,
+                certificate,
+                key,
+            });
+        }
+        _ => return Err("WSS requires --wss-bind, --wss-origin, --wss-cert and --wss-key".into()),
     }
     // --state-dir can appear after either checkpoint option.
     if mode == ServerMode::NativeRoom && has_checkpoint_option && options.state_dir.is_none() {
@@ -219,9 +254,10 @@ fn option_value(args: &mut impl Iterator<Item = String>, name: &str) -> AppResul
     match input.as_str() {
         "--metrics-addr" | "--join-token-file" | "--state-dir" | "--max-rooms"
         | "--udp-recv-buffer" | "--udp-recv-sockets" | "--ws-only" | "--checkpoint-revs"
-        | "--checkpoint-ms" | "--audio" | "--wav" | "--reclaim-host" | "--output-device"
-        | "--output-offset-ms" | "--output-buffer-ms" | "--track" | "--seek-after"
-        | "--pause-after" | "--resume-after" | "--seconds" => Err(format!("missing {name}").into()),
+        | "--wss-bind" | "--wss-origin" | "--wss-cert" | "--wss-key" | "--checkpoint-ms"
+        | "--audio" | "--wav" | "--reclaim-host" | "--output-device" | "--output-offset-ms"
+        | "--output-buffer-ms" | "--track" | "--seek-after" | "--pause-after"
+        | "--resume-after" | "--seconds" => Err(format!("missing {name}").into()),
         _ => Ok(input),
     }
 }

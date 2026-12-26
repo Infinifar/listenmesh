@@ -24,8 +24,20 @@ epoch and above the previous revision ceiling.
 `quic::serve_node` takes a catalog lease and a per-node database. Refer to the
 [CLI cluster workflow](../lmp-cli/README.md#serve-a-sharded-cluster) and
 [ADR-0012](../../docs/adr/0012-native-room-shards.md) for placement and migration.
-Cold-room admissions use a per-source budget. Room-local failures increment
-`listenmesh_room_actor_failures_total` and leave other actors serving.
+For mobile SDKs and web players, pass a `quic::web::NodeListener` to
+`quic::serve_node_with_wss`. Each TCP entry uses the same
+[WSS handshake](../../docs/protocol.md#browser-bindings) as the single-room
+server. The node dispatches the URL's room ID and the native route extension
+through the same hash ring. They share the room's authority, admission limits,
+drift metrics, checkpoint and restart notice.
+
+The node bounds in-flight handshakes across all ports and transports at 128.
+The `listenmesh_node_handshake_refusals_total` counter reports connections
+refused at this limit, labeled by `transport` (`quic` or `wss`).
+Each room has 16 pending join slots in addition to its membership limit.
+Cold-room admissions use a per-source budget. A full queue can drop a new
+connection before the application close frame is sent. Room-local failures
+increment `listenmesh_room_actor_failures_total` and leave other actors serving.
 
 The reference server limits admissions per validated source IP and identity.
 Verified resumes have a separate per-IP allowance. See

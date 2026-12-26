@@ -55,6 +55,11 @@ transports share the room timeline, queue and membership. During a planned
 restart of that listener, use the same port and state directory. A browser
 document in the room can reconnect with its existing member ID and secret.
 
+For multi-room WSS, use [serve-node](../crates/lmp-cli/README.md) and
+the [optional listener discovery policy](../docs/room-discovery.md).
+Applications can restrict failover to the same owner and a short list
+of trusted origins. The single-address demo needs no discovery service.
+
 ## Loopback verification
 
 The browser test launches Chromium, generates an isolated TLS identity and

@@ -169,6 +169,40 @@ nodes and provide it to the client.
 ./target/debug/lmp join-cluster ./cluster/routing.conf demo listenmesh.test ./pins --audio ./sample.wav
 ```
 
+### Share rooms with mobile and web clients
+
+To let SDK clients and native players join the same rooms, start each node
+with a TCP entry point alongside its UDP listener. For example, start
+`alpha` with the following command in place of the earlier one. Provision a
+trusted PEM certificate chain and private key for the public WSS hostname
+and a private 32-byte binary token shared by the cluster's clients and nodes.
+
+```sh
+./target/debug/lmp serve-node 127.0.0.1:4433 ./cluster alpha listenmesh.test ./pins/alpha.der \
+  --wss-bind 127.0.0.1:8443 --wss-bind 127.0.0.1:9443 \
+  --wss-origin https://player.example --wss-cert ./chain.pem --wss-key ./key.pem \
+  --join-token-file ./join.bin
+```
+
+The positional DER file still exports the native pin. The PEM files are
+inputs for WSS. Set the exact page or SDK Origin without a trailing slash.
+The four `--wss-*` options enable WSS together. Repeat `--wss-bind` for
+additional TCP addresses, or use port zero for a test listener. Startup
+prints `wss=ip:port,ip:port` in argument order. The join token is optional.
+Omitting it permits fresh joins from anyone who can speak the protocol.
+Origin validation alone cannot authenticate a native app.
+
+Look up the owner with `lmp route` and distribute its trusted WSS endpoints
+alongside the UDP routing table. Each endpoint on that owner serves all
+its rooms. For `demo`, the SDK requests `/rooms/64656d6f` with subprotocol
+`lmp.v0`. Credentials travel inside the encrypted membership handshake.
+Keep them out of URLs and logs. All ports share a single room limit, rate
+limits and storage. They can offer alternate paths to the same node.
+Changing the owner still requires a coordinated rebalance. The single-room
+`serve-web` command continues to support WebTransport and WSS.
+
+### Move rooms between nodes
+
 Stop all nodes before applying an updated `nodes.txt` with `rebalance`.
 Rebalance copies the saved rooms to a new generation and publishes
 `routing.conf` atomically. Keep the published generation and distribute the new

@@ -38,7 +38,7 @@ pub mod web;
 
 use durability::Durability;
 use link::Link;
-pub use node::{NodeConfig, serve_node};
+pub use node::{NodeConfig, serve_node, serve_node_with_wss};
 
 const MAX_PENDING_HANDSHAKES: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -279,9 +279,7 @@ async fn serve_room(
                 } else {
                     match incoming {
                         JoiningPeer::Incoming(incoming) => incoming.refuse(),
-                        JoiningPeer::Routed(peer) => peer.connection.close(
-                            VarInt::from_u32(ADMISSION_RATE_LIMITED_CLOSE_CODE), b"room is busy",
-                        ),
+                        JoiningPeer::Routed(peer) => peer.reject(ADMISSION_RATE_LIMITED_CLOSE_CODE, b"room is busy"),
                         JoiningPeer::Browser(peer) => peer.refuse(),
                     }
                 }
@@ -322,7 +320,7 @@ async fn serve_room(
             }
         }
         // WSS application closes are written by the connection worker.
-        if matches!(ingress, RoomIngress::Browser(_)) {
+        if !matches!(ingress, RoomIngress::Socket(_)) {
             let _ = timeout(RESTART_CLOSE_TIMEOUT, async {
                 while workers.join_next().await.is_some() {}
             })
@@ -725,12 +723,17 @@ fn spawn_connection(
     match incoming {
         JoiningPeer::Incoming(incoming) => workers.spawn(async move {
             if let Ok(Some(peer)) = timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await {
-                run_native_connection(peer, sender, clock, restarting).await;
+                run_native_connection(peer.hello, peer.streams, sender, clock, restarting).await;
             }
         }),
-        JoiningPeer::Routed(peer) => {
-            workers.spawn(run_native_connection(peer, sender, clock, restarting))
-        }
+        JoiningPeer::Routed(peer) => match peer.streams {
+            Streams::Native(streams) => workers.spawn(run_native_connection(
+                peer.hello, streams, sender, clock, restarting,
+            )),
+            Streams::Browser(socket) => {
+                workers.spawn(socket.run(peer.hello, sender, clock, restarting))
+            }
+        },
         JoiningPeer::Browser(peer) => {
             workers.spawn(web::run_connection(peer, sender, clock, restarting))
         }
@@ -738,29 +741,18 @@ fn spawn_connection(
 }
 
 async fn run_native_connection(
-    peer: Handshake,
+    hello: PeerHello,
+    streams: NativeStreams,
     sender: mpsc::Sender<Event>,
     clock: MonotonicClock,
     restarting: Arc<AtomicBool>,
 ) {
     let task = tokio::task::id();
-    let Handshake {
+    let NativeStreams {
         connection,
         send,
         recv,
-        client_id,
-        source,
-        envelope,
-        admission,
-        ..
-    } = peer;
-    let hello = PeerHello {
-        link: Link::Native(connection.clone()),
-        client_id,
-        source,
-        envelope,
-        admission,
-    };
+    } = streams;
     let Some((control_budget, draining)) = admit_peer(hello, &sender, task).await else {
         return;
     };
@@ -822,25 +814,51 @@ async fn admit_peer(
     None
 }
 
-struct Handshake {
+struct NativeStreams {
     connection: Connection,
     send: SendStream,
     recv: RecvStream,
-    client_id: ClientId,
-    source: IpAddr,
-    envelope: ClientEnvelope,
-    admission: Option<Admission>,
+}
+
+enum Streams {
+    Native(NativeStreams),
+    Browser(Box<web::Accepted>),
+}
+
+// Keep the single-room native listener's worker specialized to QUIC.
+struct Handshake<S = Streams> {
+    hello: PeerHello,
+    streams: S,
     room: Option<RoomId>,
 }
 
-async fn reject_pending(recv: &mut mpsc::Receiver<Handshake>, code: u32, reason: &[u8]) {
-    recv.close();
-    while let Some(peer) = recv.recv().await {
-        peer.connection.close(VarInt::from_u32(code), reason);
+impl Handshake {
+    fn reject(self, code: u32, reason: &'static [u8]) {
+        self.hello.link.close(code, reason);
+        if let Streams::Browser(socket) = self.streams {
+            socket.reject();
+        }
     }
 }
 
-async fn handshake(incoming: Incoming) -> Option<Handshake> {
+impl From<Handshake<NativeStreams>> for Handshake {
+    fn from(peer: Handshake<NativeStreams>) -> Self {
+        Self {
+            hello: peer.hello,
+            streams: Streams::Native(peer.streams),
+            room: peer.room,
+        }
+    }
+}
+
+async fn reject_pending(recv: &mut mpsc::Receiver<Handshake>, code: u32, reason: &'static [u8]) {
+    recv.close();
+    while let Some(peer) = recv.recv().await {
+        peer.reject(code, reason);
+    }
+}
+
+async fn handshake(incoming: Incoming) -> Option<Handshake<NativeStreams>> {
     let source = incoming.remote_address().ip().to_canonical();
     let connection = incoming.await.ok()?;
     if !has_lmp_alpn(&connection) || connection.max_datagram_size().is_none() {
@@ -903,13 +921,18 @@ async fn handshake(incoming: Incoming) -> Option<Handshake> {
     };
 
     Some(Handshake {
-        connection,
-        send,
-        recv,
-        client_id: hello.client_id,
-        source,
-        envelope,
-        admission,
+        hello: PeerHello {
+            link: Link::Native(connection.clone()),
+            client_id: hello.client_id,
+            source,
+            envelope,
+            admission,
+        },
+        streams: NativeStreams {
+            connection,
+            send,
+            recv,
+        },
         room,
     })
 }

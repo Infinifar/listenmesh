@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import "./web_discovery_cases.mjs";
 import { applyPlaybackUpdate } from "../web/client.mjs";
 import { clientFrame, probeDatagram, serverFrame } from "../web/protocol.mjs";
 

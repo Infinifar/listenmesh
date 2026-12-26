@@ -49,6 +49,10 @@ use crate::limits::{Budget, CONTROL_TRAFFIC, PROBE_TRAFFIC};
 use crate::room::{Admission, Room, RoomConfig};
 use crate::storage::{RoomStore, WriteBehindConfig};
 
+mod node;
+pub use node::NodeListener;
+pub(super) use node::{Accepted, Rejected};
+
 const CLOCK_DATAGRAM: &str = "x.lmp.clock.datagram";
 const CLOCK_STREAM: &str = "x.lmp.clock.stream";
 const WEB_MEMBERSHIP: &str = "x.lmp.web-membership";
@@ -115,6 +119,22 @@ async fn bind_udp_on_tcp_port<T>(
     }
 }
 
+fn socket_tls(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> io::Result<rustls::ServerConfig> {
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(io::Error::other)?
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .map_err(io::Error::other)?;
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tls)
+}
+
 impl Listener {
     /// Binds TLS WebSocket and, unless disabled, HTTP/3 WebTransport.
     /// # Errors
@@ -125,7 +145,8 @@ impl Listener {
         key: PrivateKeyDer<'static>,
     ) -> io::Result<Self> {
         let room = config.room;
-        if !(1..=512).contains(&room.0.len()) || config.origin == "null" {
+        if !(1..=lmp_quic::MAX_ROUTED_ROOM_BYTES).contains(&room.0.len()) || config.origin == "null"
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid browser room or origin",
@@ -138,15 +159,7 @@ impl Listener {
             write!(path, "{byte:02x}").map_err(io::Error::other)?;
         }
         let mut tcp = TcpListener::bind(config.address).await?;
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(io::Error::other)?;
-        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls = socket_tls(chain, key)?;
         let quic = if config.websocket_only {
             None
         } else {
@@ -374,60 +387,107 @@ async fn connect(incoming: Incoming) -> Option<Connected> {
                 close: None,
             })
         }
-        Candidate::Socket(tcp, addr, acceptor) => {
-            use tokio_tungstenite::tungstenite::handshake::server::{
-                ErrorResponse, Request, Response,
-            };
-            tcp.set_nodelay(true).ok()?;
-            let tls = acceptor.accept(tcp).await.ok()?;
-            let validate = |request: &Request, mut response: Response| {
-                if request.uri().path() != incoming.config.path || request.uri().query().is_some() {
-                    let mut error = ErrorResponse::new(None);
-                    *error.status_mut() = StatusCode::NOT_FOUND;
-                    return Err(error);
-                }
-                if !allowed_origin(request.headers(), &incoming.config.origin) {
-                    let mut error = ErrorResponse::new(None);
-                    *error.status_mut() = StatusCode::FORBIDDEN;
-                    return Err(error);
-                }
-                let supported = request
-                    .headers()
-                    .get_all(header::SEC_WEBSOCKET_PROTOCOL)
-                    .iter()
-                    .any(|value| {
-                        value.to_str().is_ok_and(|list| {
-                            list.split(',').any(|name| name.trim() == SOCKET_PROTOCOL)
-                        })
-                    });
-                if !supported {
-                    return Err(ErrorResponse::new(None));
-                }
-                response.headers_mut().insert(
-                    header::SEC_WEBSOCKET_PROTOCOL,
-                    HeaderValue::from_static(SOCKET_PROTOCOL),
-                );
-                Ok(response)
-            };
-            let limits = WebSocketConfig::default()
-                .max_message_size(Some(MAX_MESSAGE_SIZE))
-                .max_frame_size(Some(MAX_MESSAGE_SIZE));
-            let socket =
-                tokio_tungstenite::accept_hdr_async_with_config(tls, validate, Some(limits))
-                    .await
-                    .ok()?;
-            let (write, read) = socket.split();
-            let (link, close) = SocketLink::new();
-            Some(Connected {
-                link: Link::Socket(link.clone()),
-                read: Reader::Socket(read, link),
-                write: Writer::Socket(write),
-                source: addr.ip().to_canonical(),
-                probe: ProbeTransport::Stream,
-                close: Some(close),
-            })
+        Candidate::Socket(tcp, addr, acceptor) => socket(
+            tcp,
+            addr,
+            acceptor,
+            &incoming.config.origin,
+            Some(&incoming.config.path),
+        )
+        .await
+        .map(|(_, connected)| connected),
+    }
+}
+
+fn room_from_path(path: &str) -> Option<RoomId> {
+    fn digit(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
         }
     }
+
+    let (pairs, tail) = path.strip_prefix("/rooms/")?.as_bytes().as_chunks::<2>();
+    if !tail.is_empty() || !(1..=lmp_quic::MAX_ROUTED_ROOM_BYTES).contains(&pairs.len()) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(pairs.len());
+    for &[high, low] in pairs {
+        bytes.push(digit(high)? << 4 | digit(low)?);
+    }
+    Some(RoomId(String::from_utf8(bytes).ok()?))
+}
+
+async fn socket(
+    tcp: TcpStream,
+    addr: SocketAddr,
+    acceptor: TlsAcceptor,
+    origin: &HeaderValue,
+    expected_path: Option<&str>,
+) -> Option<(RoomId, Connected)> {
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    tcp.set_nodelay(true).ok()?;
+    let tls = acceptor.accept(tcp).await.ok()?;
+    let mut room = None;
+    let validate = |request: &Request, mut response: Response| {
+        let uri = request.uri();
+        room = room_from_path(uri.path());
+        if room.is_none()
+            || expected_path.is_some_and(|path| uri.path() != path)
+            || uri.query().is_some()
+            || uri.authority().is_some()
+        {
+            let mut error = ErrorResponse::new(None);
+            *error.status_mut() = StatusCode::NOT_FOUND;
+            return Err(error);
+        }
+        if !allowed_origin(request.headers(), origin) {
+            let mut error = ErrorResponse::new(None);
+            *error.status_mut() = StatusCode::FORBIDDEN;
+            return Err(error);
+        }
+        let supported = request
+            .headers()
+            .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+            .iter()
+            .any(|value| {
+                value
+                    .to_str()
+                    .is_ok_and(|list| list.split(',').any(|name| name.trim() == SOCKET_PROTOCOL))
+            });
+        if !supported {
+            let mut error = ErrorResponse::new(None);
+            *error.status_mut() = StatusCode::BAD_REQUEST;
+            return Err(error);
+        }
+        response.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(SOCKET_PROTOCOL),
+        );
+        Ok(response)
+    };
+    let limits = WebSocketConfig::default()
+        .read_buffer_size(4096)
+        .write_buffer_size(0)
+        .max_message_size(Some(MAX_MESSAGE_SIZE))
+        .max_frame_size(Some(MAX_MESSAGE_SIZE));
+    let socket = tokio_tungstenite::accept_hdr_async_with_config(tls, validate, Some(limits))
+        .await
+        .ok()?;
+    let (write, read) = socket.split();
+    let (link, close) = SocketLink::new();
+    Some((
+        room?,
+        Connected {
+            link: Link::Socket(link.clone()),
+            read: Reader::Socket(read, link),
+            write: Writer::Socket(write),
+            source: addr.ip().to_canonical(),
+            probe: ProbeTransport::Stream,
+            close: Some(close),
+        },
+    ))
 }
 
 async fn hello(connected: &mut Connected) -> Option<(PeerHello, MembershipSecret)> {
@@ -486,19 +546,31 @@ pub(super) async fn run_connection(
     clock: MonotonicClock,
     restarting: Arc<AtomicBool>,
 ) {
-    let admission = async {
-        let mut connected = connect(incoming).await?;
-        let Some((hello, secret)) = hello(&mut connected).await else {
-            connected.link.close(1, b"invalid LMP browser join");
-            flush_close(&mut connected.write, connected.close).await;
-            return None;
-        };
-        Some((connected, hello, secret))
+    let admission = async { authenticate(connect(incoming).await?).await };
+    if let Ok(Some((connected, hello, secret))) = timeout(HANDSHAKE_TIMEOUT, admission).await {
+        run_joined(connected, hello, secret, sender, clock, restarting).await;
+    }
+}
+
+async fn authenticate(
+    mut connected: Connected,
+) -> Option<(Connected, PeerHello, MembershipSecret)> {
+    let Some((hello, secret)) = hello(&mut connected).await else {
+        connected.link.close(1, b"invalid LMP browser join");
+        flush_close(&mut connected.write, connected.close).await;
+        return None;
     };
-    let Ok(Some((mut connected, hello, secret))) = timeout(HANDSHAKE_TIMEOUT, admission).await
-    else {
-        return;
-    };
+    Some((connected, hello, secret))
+}
+
+async fn run_joined(
+    mut connected: Connected,
+    hello: PeerHello,
+    secret: MembershipSecret,
+    sender: mpsc::Sender<Event>,
+    clock: MonotonicClock,
+    restarting: Arc<AtomicBool>,
+) {
     let task = tokio::task::id();
     let Some((budget, draining)) = admit_peer(hello, &sender, task).await else {
         flush_close(&mut connected.write, connected.close).await;

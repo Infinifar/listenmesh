@@ -71,6 +71,24 @@ async fn commands_report_the_first_invalid_option() -> Result<(), Box<dyn Error>
             "invalid digit found in string",
         ),
         (NODE, "--max-rooms", "missing --max-rooms"),
+        (NATIVE, "--wss-bind bad", "--wss-bind requires serve-node"),
+        (WEB, "--wss-key key.pem", "--wss-key requires serve-node"),
+        (NODE, "--wss-origin --wss-key", "missing --wss-origin"),
+        (
+            NODE,
+            "--wss-key first --wss-key second",
+            "duplicate --wss-key",
+        ),
+        (
+            NODE,
+            "--wss-bind 127.0.0.1:0",
+            "WSS requires --wss-bind, --wss-origin, --wss-cert and --wss-key",
+        ),
+        (
+            NODE,
+            "--wss-origin https://example --wss-key key --wss-cert cert",
+            "WSS requires --wss-bind, --wss-origin, --wss-cert and --wss-key",
+        ),
         (
             NODE,
             "--max-rooms --checkpoint-revs 3",
