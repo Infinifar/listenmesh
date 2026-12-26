@@ -60,7 +60,8 @@ def prepare_ios(sdk, output):
     package = (sdk / "swift/ios").resolve()
     manifest = package / "Package.swift"
     framework = package / "ListenMeshFFI.xcframework/Info.plist"
-    if not manifest.is_file() or not framework.is_file():
+    binary = package / "ListenMesh.xcframework/Info.plist"
+    if not manifest.is_file() or not (framework.is_file() or binary.is_file()):
         raise FileNotFoundError(f"Build the iOS Swift package in {sdk} with sdk/build.py --ios")
     if output.is_relative_to(package) or output.is_relative_to(IOS_SMOKE):
         raise ValueError("Prepare the smoke project outside its template and the iOS Swift package")
@@ -142,6 +143,9 @@ def ios(sdk, work):
     try:
         run(*build, "-destination", f"platform=iOS Simulator,id={simulator}", "build", timeout=360)
         app = derived_data / "Build/Products/Debug-iphonesimulator" / f"{IOS_SCHEME}.app"
+        if (project / "ListenMesh/ListenMesh.xcframework").is_dir():
+            if not (app / "Frameworks/ListenMesh.framework/ListenMesh").is_file():
+                raise ValueError("The app did not embed the binary ListenMesh framework")
         with (app / "Info.plist").open("rb") as info:
             bundle_id = plistlib.load(info)["CFBundleIdentifier"]
         simctl("bootstatus", simulator, "-b")

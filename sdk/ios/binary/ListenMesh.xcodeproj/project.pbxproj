@@ -1,0 +1,114 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		B00000000000000000000001 = {isa = PBXBuildFile; fileRef = B00000000000000000000005; };
+		B00000000000000000000002 = {isa = PBXBuildFile; fileRef = B00000000000000000000006; };
+		B00000000000000000000003 = {isa = PBXBuildFile; fileRef = B00000000000000000000007; };
+		B00000000000000000000004 = {isa = PBXBuildFile; fileRef = B00000000000000000000008; settings = {ATTRIBUTES = (Public, ); }; };
+		B00000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListenMesh.swift; sourceTree = "<group>"; };
+		B00000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AVRoomPlayer.swift; sourceTree = "<group>"; };
+		B00000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebSocketRoom.swift; sourceTree = "<group>"; };
+		B00000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ListenMesh.h; sourceTree = "<group>"; };
+		B00000000000000000000009 = {isa = PBXFileReference; explicitFileType = wrapper.framework; path = ListenMesh.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		B0000000000000000000000A = {
+			isa = PBXGroup;
+			children = (B00000000000000000000005, B00000000000000000000006, B00000000000000000000007, B00000000000000000000008, B0000000000000000000000B);
+			sourceTree = "<group>";
+		};
+		B0000000000000000000000B = {
+			isa = PBXGroup;
+			children = (B00000000000000000000009);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		B0000000000000000000000C = {
+			isa = PBXHeadersBuildPhase;
+			buildActionMask = 2147483647;
+			files = (B00000000000000000000004);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B0000000000000000000000D = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (B00000000000000000000001, B00000000000000000000002, B00000000000000000000003);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B0000000000000000000000E = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B0000000000000000000000F = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B00000000000000000000012;
+			buildPhases = (B0000000000000000000000C, B0000000000000000000000D, B0000000000000000000000E);
+			buildRules = ();
+			dependencies = ();
+			name = ListenMesh;
+			productName = ListenMesh;
+			productReference = B00000000000000000000009;
+			productType = "com.apple.product-type.framework";
+		};
+		B00000000000000000000010 = {
+			isa = PBXProject;
+			buildConfigurationList = B00000000000000000000011;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			knownRegions = (en, Base);
+			mainGroup = B0000000000000000000000A;
+			productRefGroup = B0000000000000000000000B;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (B0000000000000000000000F);
+		};
+		B00000000000000000000011 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (B00000000000000000000013);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B00000000000000000000012 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (B00000000000000000000014);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B00000000000000000000013 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		B00000000000000000000014 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				BUILD_LIBRARY_FOR_DISTRIBUTION = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEFINES_MODULE = YES;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				GENERATE_INFOPLIST_FILE = YES;
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				OTHER_LDFLAGS = ("$(inherited)", "-liconv", "$(SRCROOT)/liblmp_ffi.a");
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.infinifar.listenmesh;
+				PRODUCT_NAME = ListenMesh;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_INSTALL_OBJC_HEADER = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+	};
+	rootObject = B00000000000000000000010;
+}

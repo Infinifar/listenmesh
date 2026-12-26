@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      ios_source_tag:
+        description: Existing release tag to package with the current iOS tooling (blank uses this ref)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -135,16 +140,49 @@ jobs:
     name: iOS SDK application
     # The XCFramework contains an ARM64 simulator slice.
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 40
+    env:
+      SDK_SOURCE: ${{ inputs.ios_source_tag && 'target/ios-source' || '.' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: inputs.ios_source_tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.ios_source_tag }}
+          path: target/ios-source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.PINNED_TOOLCHAIN }}
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
       - run: python3 -B sdk/build.py --ios
-      - run: python3 -B sdk/smoke.py ios
+        working-directory: ${{ env.SDK_SOURCE }}
+      - name: Build the Swift and Rust binary package
+        run: python3 -B sdk/ios/package.py --source-root "$SDK_SOURCE"
+      - name: Test a clean install of the binary package
+        run: |
+          installed="$RUNNER_TEMP/installed-sdk"
+          mkdir -p "$installed/swift/ios"
+          unzip -q target/listenmesh-ios-dist/listenmesh-ios.zip -d "$installed/swift/ios"
+          python3 -B sdk/smoke.py ios --sdk-dir "$installed"
+      - name: Test the generated source package
+        run: python3 -B sdk/smoke.py ios --sdk-dir "$SDK_SOURCE/target/listenmesh-sdk"
+      - name: Record tested source and archive checksum
+        run: |
+          git -C "$SDK_SOURCE" rev-parse HEAD > target/listenmesh-ios-dist/revision
+          cd target/listenmesh-ios-dist
+          shasum -a 256 listenmesh-ios.zip > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: listenmesh-ios
+          path: target/listenmesh-ios-dist/
+          if-no-files-found: error
 
   doc:
     name: rustdoc
