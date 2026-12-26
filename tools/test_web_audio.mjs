@@ -97,6 +97,10 @@ test("a seek inside a hole cannot use a later range as proof of readiness", () =
 });
 
 function remoteFixture(t, error = assert.fail) {
+    // Keep now and localAt on the same tick even if the runner is preempted.
+    let now = 10_000;
+    t.mock.method(performance, "now", () => now);
+    const advanceTime = ms => { now += ms; };
     const players = [];
     const previous = globalThis.Audio;
     t.after(() => { if (previous) globalThis.Audio = previous; else delete globalThis.Audio; });
@@ -136,7 +140,7 @@ function remoteFixture(t, error = assert.fail) {
     t.after(() => player.close());
     const update = () => client.dispatchEvent(new Event("update"));
     players[0].dispatchEvent(new Event("canplay"));
-    return { players, requests, client, player, update, ready, ended, first, track };
+    return { players, requests, client, player, update, advanceTime, ready, ended, first, track };
 }
 
 test("a stale prefetch is cancelled and only the new queue head can report or advance", async t => {
@@ -210,9 +214,7 @@ test("an unconfirmed end can advance again after reconnecting to the same entry"
 
 test("a declined automatic skip is retried without flooding the room", async t => {
     const error = t.mock.fn();
-    const { players: [media], client, update, ended } = remoteFixture(t, error);
-    let now = 10_000;
-    t.mock.method(performance, "now", () => now);
+    const { players: [media], client, update, advanceTime, ended } = remoteFixture(t, error);
     client.snapshot.state = 1;
     client.snapshot.timeline = { rev: 2n, position: 0n, rate: 1_000_000 };
     update();
@@ -222,14 +224,14 @@ test("a declined automatic skip is retried without flooding the room", async t =
     await new Promise(resolve => setImmediate(resolve));
     update();
     assert.equal(ended.mock.callCount(), 1);
-    now += 3_000;
+    advanceTime(3_000);
     ended.mock.mockImplementationOnce(async () => { throw new Error("Send failed"); });
     update();
     await new Promise(resolve => setImmediate(resolve));
     update();
     assert.equal(ended.mock.callCount(), 2);
     assert.equal(error.mock.callCount(), 1);
-    now += 3_000;
+    advanceTime(3_000);
     update();
     update();
     assert.equal(ended.mock.callCount(), 3);
