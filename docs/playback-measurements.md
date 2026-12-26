@@ -70,6 +70,31 @@ These observations measure software recovery. Cellular handover, incoming
 calls, physical screen locking, speaker and Bluetooth latency, and iOS 14
 runtime behavior remain untested.
 
+## AVPlayer and SwiftPM
+
+[The iOS job for `1e31929`](https://github.com/Infinifar/listenmesh/actions/runs/52002917238/job/160787146733)
+used Xcode 16.4, Swift 6.1.2 and an iPhone XS Max simulator on iOS 18.5.
+Both the binary and generated source packages passed streaming with a
+simulated library, denial, retry, range seek, natural end, replay, preload
+and interruption tests. The cancellation test retains the old item while
+the server withholds headers.
+
+A separate [version rehearsal](mobile-distribution.md#version-upgrade-rehearsals)
+connected the consumer to a live loopback WSS room. Each install resumed
+at the preceding pause position. The test cut its transport once per
+install. The candidate also received 4014 and 4015 before the application
+retried a trusted endpoint. The positions below are in media time. They
+do not measure the wall time taken by a reconnection.
+
+| Install | Start ms | At cut ms | Resumed ms | Paused ms |
+|---|---:|---:|---:|---:|
+| 0.1.3 | 0 | 483 | 1,286 | 1,824 |
+| 0.1.4 development build | 1,824 | 2,318 | 4,470 | 5,007 |
+| 0.1.3 rollback | 5,007 | 5,486 | 6,237 | 6,799 |
+
+These simulator tests ran independently of the Android pair. They do
+not demonstrate simultaneous Android and iOS playback in one room.
+
 ## Verify the saved runs
 
 The original recordings and logs are external to this repository. The

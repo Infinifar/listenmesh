@@ -11,6 +11,9 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Added
 
+- [QUIC, WSS and mixed load tests](docs/capacity-validation.md) for up to
+  100,000 connections on one node, with Linux resource sampling and
+  a separate multi-room restart drill.
 - Android and iOS connectors expose wrong-node and room-storage errors.
   [Choose a trusted route](sdk/room-client.md#recover-from-a-routing-error-014-preview)
   to resume the membership without replaying commands.

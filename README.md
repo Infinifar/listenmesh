@@ -64,11 +64,16 @@ and resume after an interruption. These features require a development
 build. See the [two-account fixture](docs/navidrome-fixture.md) and
 [playback measurements](docs/playback-measurements.md).
 
-A room owner can serve several WSS listeners. [Browser discovery](docs/room-discovery.md)
-can select another trusted listener automatically. Mobile apps decide
-which [trusted endpoint to retry](sdk/room-client.md#recover-from-a-routing-error-014-preview).
+A room owner can serve several WSS listeners and restrict admission
+to [individual rooms](crates/lmp-cli/README.md#share-rooms-with-mobile-and-web-clients).
+[Browser discovery](docs/room-discovery.md) can select another trusted listener automatically.
+Mobile apps decide which [trusted endpoint to retry](sdk/room-client.md#recover-from-a-routing-error-014-preview).
 [Maven and SwiftPM previews](docs/mobile-distribution.md) let integrators
 rehearse upgrades before publishing packages.
+
+The [single-node report](docs/capacity-validation.md) covers 100,000
+simulated QUIC, WSS and mixed connections in separate runs, including
+latency by room and a smaller restart test.
 
 See the [protocol draft](docs/protocol.md) for the wire format and the
 [roadmap](docs/roadmap.md) for test results and outstanding acceptance work.
