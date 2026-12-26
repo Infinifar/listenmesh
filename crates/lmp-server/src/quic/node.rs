@@ -10,7 +10,7 @@ use lmp_core::clock::MonotonicClock;
 use lmp_core::message::RoomId;
 use lmp_core::time::HostTime;
 use lmp_quic::{
-    ADMISSION_RATE_LIMITED_CLOSE_CODE, MembershipProof, RESTART_CLOSE_CODE,
+    ADMISSION_RATE_LIMITED_CLOSE_CODE, MembershipProof, MembershipSecret, RESTART_CLOSE_CODE,
     RESUME_EXPIRED_CLOSE_CODE, ROOM_UNAVAILABLE_CLOSE_CODE, WRONG_NODE_CLOSE_CODE,
 };
 use quinn::{Endpoint, VarInt};
@@ -69,7 +69,7 @@ pub async fn serve_node(
     config: NodeConfig,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), QuicServerError> {
-    serve_node_inner(endpoint, node, config, None, shutdown).await
+    serve_node_inner(endpoint, node, config, None, None, shutdown).await
 }
 
 /// Accepts QUIC and WSS peers through one dispatcher, catalog lease and set
@@ -84,7 +84,39 @@ pub async fn serve_node_with_wss(
     wss: web::NodeListener,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), QuicServerError> {
-    serve_node_inner(endpoint, node, config, Some(wss), shutdown).await
+    serve_node_inner(endpoint, node, config, Some(wss), None, shutdown).await
+}
+
+/// Serve only the listed rooms. Each room's token replaces the default
+/// fresh-join token for all listeners. An empty map denies every room.
+/// Restart with a new map to change admission. Existing resume proofs stay
+/// valid for listed rooms until their normal expiry.
+/// # Errors
+/// Returns an error if node storage or shutdown fails.
+pub async fn serve_node_with_room_tokens(
+    endpoint: Endpoint,
+    node: ShardNode,
+    config: NodeConfig,
+    wss: Option<web::NodeListener>,
+    tokens: HashMap<RoomId, MembershipSecret>,
+    shutdown: impl Future<Output = io::Result<()>>,
+) -> Result<(), QuicServerError> {
+    serve_node_inner(endpoint, node, config, wss, Some(tokens), shutdown).await
+}
+
+struct NodePolicy {
+    defaults: NodeConfig,
+    tokens: Option<HashMap<RoomId, MembershipSecret>>,
+}
+
+impl NodePolicy {
+    fn for_room(&self, room: &RoomId) -> Option<NodeConfig> {
+        let mut config = self.defaults;
+        if let Some(tokens) = &self.tokens {
+            config.room.join_token = Some(*tokens.get(room)?);
+        }
+        Some(config)
+    }
 }
 
 async fn serve_node_inner(
@@ -92,6 +124,7 @@ async fn serve_node_inner(
     node: ShardNode,
     config: NodeConfig,
     wss: Option<web::NodeListener>,
+    tokens: Option<HashMap<RoomId, MembershipSecret>>,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), QuicServerError> {
     let id = node.id.clone();
@@ -101,7 +134,10 @@ async fn serve_node_inner(
         endpoint,
         &id,
         &topology,
-        config,
+        NodePolicy {
+            defaults: config,
+            tokens,
+        },
         &worker.writer,
         wss,
         shutdown,
@@ -115,7 +151,7 @@ async fn dispatch_rooms(
     endpoint: Endpoint,
     node: &str,
     topology: &Topology,
-    config: NodeConfig,
+    policy: NodePolicy,
     writer: &Writer,
     mut wss: Option<web::NodeListener>,
     shutdown: impl Future<Output = io::Result<()>>,
@@ -162,6 +198,12 @@ async fn dispatch_rooms(
                 let Some(Ok(Some(mut peer))) = result else { continue };
                 let Some(room) = peer.room.take() else {
                     peer.reject(1, b"missing LMP room route");
+                    continue;
+                };
+                // Resolve the same admission policy before revealing ownership,
+                // accepting a resume or creating an actor for either transport.
+                let Some(config) = policy.for_room(&room) else {
+                    peer.reject(1, b"invalid LMP connection");
                     continue;
                 };
                 let owner = topology.owner(&room).0 == node;
@@ -312,4 +354,38 @@ impl Handshake {
 
 fn busy(peer: Handshake) {
     peer.reject(ADMISSION_RATE_LIMITED_CLOSE_CODE, b"room or node is busy");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashMap, MembershipSecret, NodeConfig, NodePolicy, RoomId};
+
+    #[test]
+    fn scoped_admission_never_falls_back_to_shared_token() {
+        let room = RoomId("listed".into());
+        let shared = MembershipSecret::new([1; 32]);
+        let scoped = MembershipSecret::new([2; 32]);
+        let mut defaults = NodeConfig::default();
+        defaults.room.join_token = Some(shared);
+        let mut policy = NodePolicy {
+            defaults,
+            tokens: Some(HashMap::new()),
+        };
+        assert!(policy.for_room(&room).is_none());
+        policy.tokens = Some(HashMap::from([(room.clone(), scoped)]));
+        assert!(policy.for_room(&RoomId("other".into())).is_none());
+        assert!(
+            policy
+                .for_room(&room)
+                .and_then(|c| c.room.join_token)
+                .is_some_and(|token| token.matches(&scoped))
+        );
+        policy.tokens = None;
+        assert!(
+            policy
+                .for_room(&room)
+                .and_then(|c| c.room.join_token)
+                .is_some_and(|token| token.matches(&shared))
+        );
+    }
 }

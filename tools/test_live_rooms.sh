@@ -16,6 +16,8 @@ done
 
 LMP_RECOVERY_CLI="$bin/lmp" cargo test --locked -p lmp-ffi --test web_interop \
   recovery::sigint_restart -- --ignored --exact --nocapture
+LMP_RECOVERY_CLI="$bin/lmp" cargo test --locked -p lmp-ffi --test web_interop \
+  recovery::scoped_room_tokens -- --ignored --exact --nocapture
 
 # Keep real TLS, the coordinator, the /proc sampler and the worker report in
 # one check. Mixed mode exercises a host of each transport in separate rooms.

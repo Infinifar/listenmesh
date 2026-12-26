@@ -38,7 +38,7 @@ pub mod web;
 
 use durability::Durability;
 use link::Link;
-pub use node::{NodeConfig, serve_node, serve_node_with_wss};
+pub use node::{NodeConfig, serve_node, serve_node_with_room_tokens, serve_node_with_wss};
 
 const MAX_PENDING_HANDSHAKES: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);

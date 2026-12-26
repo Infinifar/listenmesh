@@ -31,6 +31,13 @@ server. The node dispatches the URL's room ID and the native route extension
 through the same hash ring. They share the room's authority, admission limits,
 drift metrics, checkpoint and restart notice.
 
+Use `quic::serve_node_with_room_tokens` for room-specific admission.
+Pass an exact map of room IDs to distinct tokens and optionally a WSS
+listener. It replaces the default join token. An empty map denies all
+rooms. See the [CLI example](../lmp-cli/README.md#share-rooms-with-mobile-and-web-clients)
+for startup and rotation. The live `recovery::scoped_room_tokens` test
+exercises both transports, room removal and membership after rotation.
+
 The node bounds in-flight handshakes across all ports and transports at 128.
 The `listenmesh_node_handshake_refusals_total` counter reports connections
 refused at this limit, labeled by `transport` (`quic` or `wss`).

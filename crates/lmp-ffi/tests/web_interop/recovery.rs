@@ -40,6 +40,7 @@ impl Service {
         root: &Path,
         udp: SocketAddr,
         tcp: [SocketAddr; 2],
+        admission: &[&str],
     ) -> TestResult<(Self, [Endpoint; 2])> {
         let cli =
             fs::canonicalize(std::env::var_os("LMP_RECOVERY_CLI").ok_or("set LMP_RECOVERY_CLI")?)?;
@@ -60,13 +61,12 @@ impl Service {
                     "room.pem",
                     "--wss-key",
                     "key.pem",
-                    "--join-token-file",
-                    "token",
                     "--checkpoint-ms",
                     "60000",
                     "--checkpoint-revs",
                     "4096",
                 ])
+                .args(admission)
                 .stdout(File::create(&log)?)
                 .spawn()?,
         );
@@ -303,9 +303,7 @@ async fn sigint_restart() -> TestResult {
     timeout(Duration::from_secs(60), drill()).await?
 }
 
-async fn drill() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
+fn prepare_catalog(root: &Path) -> TestResult<SocketAddr> {
     let udp = std::net::UdpSocket::bind(LOOPBACK)?.local_addr()?;
     let topology = Topology::parse(&format!("alpha {udp}"))?;
     rebalance(&root.join("catalog"), &topology)?;
@@ -336,8 +334,102 @@ async fn drill() -> TestResult {
             .status()?
             .success()
     );
+    Ok(udp)
+}
+
+#[tokio::test]
+#[ignore = "requires LMP_RECOVERY_CLI and OpenSSL on Linux"]
+async fn scoped_room_tokens() -> TestResult {
+    timeout(Duration::from_secs(30), verify_scope()).await?
+}
+
+async fn verify_scope() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let udp = prepare_catalog(root)?;
+    let sockets = [LOOPBACK.parse()?; 2];
+    let a = RoomId("friends".into());
+    let b = RoomId("family".into());
+    let id = ClientId([1; 16]);
+    let other = [8_u8; 32];
+    fs::write(root.join("a"), TOKEN)?;
+    fs::write(root.join("b"), other)?;
+    let (service, wss) = Service::start(
+        root,
+        udp,
+        sockets,
+        &[
+            "--room-token-file",
+            &a.0,
+            "a",
+            "--room-token-file",
+            &b.0,
+            "b",
+        ],
+    )
+    .await?;
+    let pin = CertificateDer::from(fs::read(root.join("native.der"))?);
+    let endpoint = lmp_quic::client_endpoint(LOOPBACK.parse()?, pin)?;
+    let mut first = Peer::new(&a, id)?;
+    first.until(&wss[0], |_| true).await?;
+    // The first room's token must fail before creating a second room.
+    for denied in [&b, &RoomId("unlisted".into())] {
+        let mut peer = Peer::new(denied, id)?;
+        assert_eq!(peer.drive(&wss[1], |_| Ok(true)).await?, Some(1002));
+    }
+    let mut second = Peer::with_token(&b, id, Some(other.to_vec()))?;
+    second.until(&wss[1], |_| true).await?;
+    // Check an active actor too, over both transports.
+    let mut denied = Peer::with_token(&a, ClientId([2; 16]), Some(other.to_vec()))?;
+    assert_eq!(denied.drive(&wss[1], |_| Ok(true)).await?, Some(1002));
+    let native = |key| {
+        QuicSession::connect_session_with_token(
+            &endpoint,
+            udp,
+            NAME,
+            Session::new(b.clone(), ClientId([3; 16])),
+            Some(MembershipSecret::new(key)),
+        )
+    };
+    assert!(native(TOKEN).await.is_err());
+    let member = native(other).await?;
+    let joined = member.snapshot().ok_or("missing native membership")?;
+    assert_eq!(joined.room, b);
+    assert_eq!(joined.members.len(), 2);
+    assert_eq!(joined.host, Some(id));
+    drop(member);
+    tokio::try_join!(
+        service.stop(),
+        first.restart_notice(),
+        second.restart_notice()
+    )?;
+
+    // Excluding an existing room must also deny valid resumes, even though
+    // the old catalog still has its checkpoint. Rotate the listed room's token.
+    fs::write(root.join("b"), [9_u8; 32])?;
+    let (next, entries) =
+        Service::start(root, udp, sockets, &["--room-token-file", &b.0, "b"]).await?;
+    assert_eq!(first.drive(&entries[1], |_| Ok(true)).await?, Some(1002));
+    second.until(&entries[0], |_| true).await?;
+    assert_eq!(
+        second.client.snapshot()?.ok_or("lost membership")?.host,
+        Some(id)
+    );
+    let mut expired = Peer::with_token(&b, ClientId([4; 16]), Some(other.to_vec()))?;
+    assert_eq!(expired.drive(&entries[0], |_| Ok(true)).await?, Some(1002));
+    let mut guest = Peer::with_token(&b, ClientId([4; 16]), Some(vec![9; 32]))?;
+    guest.until(&entries[1], |_| true).await?;
+    next.stop().await?;
+    Ok(())
+}
+
+async fn drill() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let udp = prepare_catalog(root)?;
     fs::write(root.join("token"), TOKEN)?;
-    let (service, wss) = Service::start(root, udp, [LOOPBACK.parse()?; 2]).await?;
+    let admission = &["--join-token-file", "token"];
+    let (service, wss) = Service::start(root, udp, [LOOPBACK.parse()?; 2], admission).await?;
     let pin = CertificateDer::from(fs::read(root.join("native.der"))?);
     let endpoint = lmp_quic::client_endpoint(LOOPBACK.parse()?, pin)?;
     let mut rooms = Vec::new();
@@ -371,7 +463,8 @@ async fn drill() -> TestResult {
     // Rotate only the fresh-join token. None of the 12 clients receives the
     // new value: losing a resume secret cannot silently pass as a fresh join.
     fs::write(root.join("token"), [9; 32])?;
-    let (next, entries) = Service::start(root, udp, [wss[0].address, wss[1].address]).await?;
+    let (next, entries) =
+        Service::start(root, udp, [wss[0].address, wss[1].address], admission).await?;
     assert_eq!(entries[0].address, wss[0].address);
     assert_eq!(entries[1].address, wss[1].address);
     let listening = start.elapsed();

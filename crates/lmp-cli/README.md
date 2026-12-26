@@ -175,22 +175,41 @@ To let SDK clients and native players join the same rooms, start each node
 with a TCP entry point alongside its UDP listener. For example, start
 `alpha` with the following command in place of the earlier one. Provision a
 trusted PEM certificate chain and private key for the public WSS hostname
-and a private 32-byte binary token shared by the cluster's clients and nodes.
+and distinct private 32-byte binary tokens for two rooms, `demo` and `friends`.
 
 ```sh
 ./target/debug/lmp serve-node 127.0.0.1:4433 ./cluster alpha listenmesh.test ./pins/alpha.der \
   --wss-bind 127.0.0.1:8443 --wss-bind 127.0.0.1:9443 \
   --wss-origin https://player.example --wss-cert ./chain.pem --wss-key ./key.pem \
-  --join-token-file ./join.bin
+  --room-token-file demo ./demo.bin --room-token-file friends ./friends.bin
 ```
 
 The positional DER file still exports the native pin. The PEM files are
 inputs for WSS. Set the exact page or SDK Origin without a trailing slash.
 The four `--wss-*` options enable WSS together. Repeat `--wss-bind` for
 additional TCP addresses, or use port zero for a test listener. Startup
-prints `wss=ip:port,ip:port` in argument order. The join token is optional.
-Omitting it permits fresh joins from anyone who can speak the protocol.
-Origin validation alone cannot authenticate a native app.
+prints `wss=ip:port,ip:port` in argument order.
+
+Choose the same fresh-join policy on every node, including for rooms
+assigned to other owners. The policy applies to QUIC and all WSS ports.
+
+- For private rooms, repeat `--room-token-file <room> <path>` once per
+  permitted room. With any such option present, unlisted rooms refuse
+  both joins and resumes. Room names are exact UTF-8 IDs. Supply separate
+  32-byte random files. The CLI rejects repeated rooms, reused token bytes
+  and combining this mode with `--join-token-file`. Give each client only
+  its own room's file and use the usual `--join-token-file` on the client.
+- The legacy `--join-token-file <path>` on the **node** lets anyone with
+  the shared token join every room that node serves.
+- Omitting both options opens all rooms to fresh joins. Check generated
+  startup commands for an accidentally empty list. Origin validation alone
+  cannot authenticate a native app.
+
+The node reads these files at startup. Restart to change the list or
+rotate tokens. Rotation preserves valid membership proofs in listed rooms.
+Removing a room denies access but leaves its state on disk. Re-enabling it
+can restore unexpired memberships. To start with a new membership set,
+use a new room ID and a new token.
 
 Look up the owner with `lmp route` and distribute its trusted WSS endpoints
 alongside the UDP routing table. Each endpoint on that owner serves all

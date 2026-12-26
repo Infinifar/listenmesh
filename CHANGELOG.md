@@ -24,7 +24,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   version-pinned consumer examples and upgrade and rollback checks.
 - A single leased node can serve multiple WSS listeners and native QUIC
   rooms. Browser clients can [select and retry trusted listeners](docs/room-discovery.md)
-  for the same room owner.
+  for the same room owner. The node can restrict admission to
+  [listed rooms with individual tokens](crates/lmp-cli/README.md#share-rooms-with-mobile-and-web-clients).
 
 ### Changed
 

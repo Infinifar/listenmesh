@@ -30,6 +30,16 @@ const NODE: &[&str] = &[
 async fn commands_report_the_first_invalid_option() -> Result<(), Box<dyn Error>> {
     let cases = [
         (
+            NODE,
+            "--room-token-file a first.bin --room-token-file b second.bin",
+            "each --room-token-file must contain a distinct token",
+        ),
+        (
+            NODE,
+            "--room-token-file a short.bin",
+            "join token file must contain exactly 32 bytes",
+        ),
+        (
             NATIVE,
             "--udp-recv-sockets 2 --max-rooms 3",
             "--udp-recv-sockets requires serve-node",
@@ -102,6 +112,57 @@ async fn commands_report_the_first_invalid_option() -> Result<(), Box<dyn Error>
         ),
         (
             NATIVE,
+            "--room-token-file a file",
+            "--room-token-file requires serve-node",
+        ),
+        (
+            WEB,
+            "--room-token-file",
+            "--room-token-file requires serve-node",
+        ),
+        (
+            JOIN,
+            "--room-token-file a file",
+            "unknown option --room-token-file",
+        ),
+        (
+            NODE,
+            "--join-token-file --room-token-file a file",
+            "missing --join-token-file",
+        ),
+        (NODE, "--room-token-file", "missing --room-token-file"),
+        (
+            NODE,
+            "--room-token-file --max-rooms 2",
+            "missing --room-token-file",
+        ),
+        (
+            NODE,
+            "--room-token-file a",
+            "missing path for --room-token-file",
+        ),
+        (
+            NODE,
+            "--room-token-file a --room-token-file b file",
+            "missing path for --room-token-file",
+        ),
+        (
+            NODE,
+            "--room-token-file a first --room-token-file a second --unknown",
+            "duplicate --room-token-file for the same room",
+        ),
+        (
+            NODE,
+            "--join-token-file global --room-token-file a file --ws-only",
+            "--room-token-file and --join-token-file are mutually exclusive",
+        ),
+        (
+            NODE,
+            "--room-token-file a file --join-token-file global --unknown",
+            "--room-token-file and --join-token-file are mutually exclusive",
+        ),
+        (
+            NATIVE,
             "--checkpoint-ms 1000",
             "checkpoint options require --state-dir",
         ),
@@ -119,6 +180,9 @@ async fn commands_report_the_first_invalid_option() -> Result<(), Box<dyn Error>
         ),
     ];
     let work = tempfile::tempdir()?;
+    std::fs::write(work.path().join("first.bin"), [7; 32])?;
+    std::fs::write(work.path().join("second.bin"), [7; 32])?;
+    std::fs::write(work.path().join("short.bin"), [7; 31])?;
     for (command, flags, message) in cases {
         let output = timeout(
             Duration::from_secs(10),

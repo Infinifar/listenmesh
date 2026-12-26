@@ -1,5 +1,6 @@
 //! CLI entry points for operating sharded QUIC and WSS listeners.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
@@ -7,13 +8,15 @@ use std::path::{Path, PathBuf};
 
 use lmp_core::message::RoomId;
 use lmp_quic::MAX_ROUTED_ROOM_BYTES;
-use lmp_server::quic::{NodeConfig, serve_node, serve_node_with_wss, web::NodeListener};
+use lmp_server::quic::{
+    NodeConfig, serve_node, serve_node_with_room_tokens, serve_node_with_wss, web::NodeListener,
+};
 use lmp_server::room::RoomConfig;
 use lmp_server::sharding::{ShardNode, Topology, rebalance};
 
 use super::{
     AppResult, ServerMode, export_certificate, export_metrics, load_identity, read_join_token,
-    server_options, server_shutdown, value,
+    read_token_file, server_options, server_shutdown, value,
 };
 
 pub(crate) fn routed_room(name: String) -> AppResult<RoomId> {
@@ -67,6 +70,14 @@ pub(crate) async fn node_command(mut args: impl Iterator<Item = String>) -> AppR
     let options = server_options(ServerMode::Node, args)?;
     let shutdown = server_shutdown()?;
     let join_token = read_join_token(options.join_token_file.as_deref()).await?;
+    let mut tokens = HashMap::new();
+    for (room, path) in options.room_token_files {
+        let token = read_token_file(&path).await?;
+        if tokens.values().any(|other| token.matches(other)) {
+            return Err("each --room-token-file must contain a distinct token".into());
+        }
+        tokens.insert(room, token);
+    }
     let (wss, wss_status) = if let Some(wss) = options.wss {
         let (chain, key) =
             tokio::task::spawn_blocking(move || super::browser::read_tls(wss.certificate, wss.key))
@@ -134,7 +145,9 @@ pub(crate) async fn node_command(mut args: impl Iterator<Item = String>) -> AppR
     if let Some(max_rooms) = options.max_rooms {
         config.max_rooms = max_rooms;
     }
-    if let Some(listener) = wss {
+    if !tokens.is_empty() {
+        serve_node_with_room_tokens(endpoint, node, config, wss, tokens, shutdown).await?;
+    } else if let Some(listener) = wss {
         serve_node_with_wss(endpoint, node, config, listener, shutdown).await?;
     } else {
         serve_node(endpoint, node, config, shutdown).await?;
