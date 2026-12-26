@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from capacity_report import COLUMNS, measure
+from capacity_report import COLUMNS, WSS_COLUMNS, measure
 
 
 START = 1_000
@@ -21,12 +21,15 @@ class CapacityReportTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
 
-    def samples(self, first, last, *, total=None, shifted_ms=0, start_ns=START * 10**9, run_id=None, members=200):
+    def samples(self, first, last, *, total=None, shifted_ms=0, start_ns=START * 10**9, run_id=None,
+                members=200, web=()):
         path = self.directory / f"worker-{first}.csv"
         with path.open("w", encoding="utf-8", newline="") as output:
             writer = csv.writer(output)
             columns = COLUMNS if total is None else [*COLUMNS, "total_rooms", "scheduled_unix_ns"]
-            writer.writerow(columns if run_id is None else [*columns, "run_id"])
+            if run_id is not None:
+                columns = [*columns, "run_id"]
+            writer.writerow([*columns, *WSS_COLUMNS] if web else columns)
             for room in range(first, last):
                 for cycle in range(2):
                     row = ["127.0.0.1:7443", "a" * 64, start_ns, INTERVAL, members, room, cycle, 1_000]
@@ -35,8 +38,37 @@ class CapacityReportTest(unittest.TestCase):
                         row.extend([total, start_ns + offset * 10**6])
                     if run_id is not None:
                         row.append(run_id)
-                    writer.writerow(row)
+                    writer.writerow([*row, *web])
         return path
+
+    def test_web_reports_bind_mode_listener_certificate_and_counts(self):
+        endpoint = ("127.0.0.1:9443", "b" * 64)
+        for mode, web in (("wss", 200), ("mixed", 100)):
+            path = self.samples(0, ROOMS, total=ROOMS, run_id=9, web=(mode, *endpoint, web))
+            with redirect_stdout(io.StringIO()) as report:
+                self.assertTrue(measure([path], 0, ROOMS, 200, 2, START,
+                                        total_rooms=ROOMS, run_id=9, transport=mode, expected_wss=endpoint))
+            self.assertIn(f"transport={mode} wss_connected={web * ROOMS} quic_connected={(200-web) * ROOMS}",
+                          report.getvalue())
+            self.assertIn("receipts=2000", report.getvalue())
+            with self.assertRaisesRegex(ValueError, "transport"):
+                measure([path], 0, ROOMS, 200, 2, START, transport="quic")
+            with self.assertRaisesRegex(ValueError, "WSS node or pin"):
+                measure([path], 0, ROOMS, 200, 2, START, expected_wss=(endpoint[0], "c" * 64))
+
+    def test_rejects_invalid_web_membership_and_endpoint(self):
+        for mode, count, endpoint in (("wss", 100, "127.0.0.1:9443"), ("mixed", 99, "127.0.0.1:9443"),
+                                      ("wss", 200, "192.0.2.1:9443"), ("mixed", 100, "127.0.0.1:0")):
+            with self.subTest(mode=mode, count=count, endpoint=endpoint), self.assertRaises(ValueError):
+                path = self.samples(0, ROOMS, web=(mode, endpoint, "b" * 64, count))
+                measure([path], 0, ROOMS, 200, 2, START)
+
+    def test_does_not_pool_different_web_runs_or_legacy_quic(self):
+        host = "127.0.0.1:9443"
+        first = self.samples(0, 2, web=("mixed", host, "b" * 64, 100))
+        for other in ((), ("mixed", host, "c" * 64, 100), ("wss", host, "b" * 64, 200)):
+            with self.assertRaisesRegex(ValueError, "transport"):
+                measure([first, self.samples(2, ROOMS, web=other)], 0, ROOMS, 200, 2, START)
 
     def test_accepts_uneven_partitions_of_the_same_schedule(self):
         paths = [self.samples(0, 2, total=ROOMS), self.samples(2, ROOMS, total=ROOMS)]

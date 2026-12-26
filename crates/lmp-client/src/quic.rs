@@ -620,9 +620,8 @@ impl QuicSession {
 
         let delay = self
             .session
-            .next_probe_at()
+            .next_poll_at()
             .into_iter()
-            .chain(self.session.next_playback_at())
             .chain([silent_at])
             .min()
             .map(|deadline| Duration::from_nanos(deadline.saturating_sub(self.clock.now_ns())));

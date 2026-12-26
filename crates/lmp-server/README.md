@@ -43,4 +43,33 @@ The reference server limits admissions per validated source IP and identity.
 Verified resumes have a separate per-IP allowance. See
 [the threat model](../../docs/threat-model.md#threats) for budgets and coverage.
 
+## Rehearse a planned restart
+
+On Linux with OpenSSL and `kill` installed, run the following from the workspace
+root. The drill launches a temporary CLI node with its own catalog, TLS
+identity, token and loopback sockets. It sends SIGINT only to that child.
+
+```sh
+cargo build --locked -p lmp-cli
+LMP_RECOVERY_CLI="$PWD/target/debug/lmp" cargo test --locked -p lmp-ffi --test web_interop \
+  recovery::sigint_restart -- --ignored --exact --nocapture
+```
+
+Four rooms each have one WSS host, a WSS guest and a native QUIC guest.
+Two rooms keep playing and two stay paused. After the first process exits,
+the drill rotates the fresh-join token without updating any client. Both WSS
+peers switch ports. All twelve clients must resume their previous memberships.
+A fresh join using the original token must fail in every room.
+
+Per-room output checks member IDs, host authority, queue identity and revision,
+unchanged timeline, epoch and revision advancement and the number of WSS
+playback commands and suggestions. The signal-to-recovery interval includes
+the client's normal restart backoff and 150 ms of observation after the last
+join in that room. Positions come from SDK playback targets and the native
+client's room clock. Paused playheads must match exactly. Running playheads
+must lie within 250 ms of the pre-signal position plus elapsed time on the
+same Linux boot. These results measure loopback protocol recovery with
+simulated players. They do not measure physical audio output or a failover
+to another node.
+
 Licensed under either of MIT or Apache-2.0 at your option.

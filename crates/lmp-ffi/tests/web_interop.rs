@@ -25,6 +25,10 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, http::header, protocol::CloseFrame},
 };
 
+#[cfg(target_os = "linux")]
+#[path = "web_interop/recovery.rs"]
+mod recovery;
+
 const ORIGIN: &str = "https://player.example";
 const TOKEN: [u8; 32] = [7; 32];
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -103,6 +107,7 @@ struct Peer {
     client: RoomClient,
     connection: u64,
     socket: Option<Socket>,
+    controls: usize,
     actions: mpsc::UnboundedReceiver<Operation>,
     player: watch::Receiver<Option<PlaybackTarget>>,
 }
@@ -129,7 +134,31 @@ impl Peer {
             player,
             connection: 0,
             socket: None,
+            controls: 0,
         })
+    }
+
+    async fn restart_notice(&mut self) -> TestResult {
+        let mut socket = self.socket.take().ok_or("missing room socket")?;
+        let mut announced = false;
+        loop {
+            match socket.next().await.ok_or("missing restart close")?? {
+                Message::Binary(bytes) => {
+                    let envelope = lmp_core::codec::decode::<ServerMessage>(&bytes)?;
+                    announced |= matches!(envelope.body, ServerMessage::ServerRestarting(_));
+                    self.client.receive(self.connection, bytes.to_vec())?;
+                }
+                Message::Close(Some(frame)) => {
+                    assert_eq!(u16::from(frame.code), 1012);
+                    break;
+                }
+                _ => return Err("unexpected restart frame".into()),
+            }
+        }
+        assert!(announced);
+        assert_eq!(self.client.status()?, RoomStatus::Reconnecting);
+        assert!(matches!(self.actions.try_recv(), Ok(Operation::Close)));
+        Ok(())
     }
 
     async fn until(
@@ -161,6 +190,12 @@ impl Peer {
                     }
                     Operation::Send(id, frame) => {
                         assert_eq!(id, self.connection);
+                        if matches!(
+                            lmp_core::codec::decode::<ClientMessage>(&frame)?.body,
+                            ClientMessage::Intent(_) | ClientMessage::Suggest(_)
+                        ) {
+                            self.controls += 1;
+                        }
                         let socket = self.socket.as_mut().ok_or("send before connect")?;
                         socket.send(Message::Binary(frame.into())).await?;
                     }
@@ -293,9 +328,9 @@ async fn denied_admission_stops_but_expired_membership_rejoins_with_token() -> T
     .await
 }
 
-fn connector(tls: &rcgen::CertifiedKey) -> TestResult<TlsConnector> {
+fn connector(certificate: rustls::pki_types::CertificateDer<'static>) -> TestResult<TlsConnector> {
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(tls.cert.der().clone())?;
+    roots.add(certificate)?;
     let client = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -321,7 +356,7 @@ async fn with_room(run: impl AsyncFnOnce(Endpoint, RoomId) -> TestResult) -> Tes
     .await?;
     let endpoint = Endpoint {
         address: listener.local_addr()?,
-        connector: connector(&tls)?,
+        connector: connector(tls.cert.der().clone())?,
     };
     let directory = tempfile::tempdir()?;
     let (stop, stopped) = oneshot::channel();
@@ -364,7 +399,7 @@ impl Node {
         let listener =
             NodeListener::bind(&[bind, bind], ORIGIN, vec![certificate.clone()], key()).await?;
         let addresses = listener.local_addrs()?;
-        let connector = connector(tls)?;
+        let connector = connector(certificate.clone())?;
         assert_eq!(addresses.len(), 2);
         assert_ne!(addresses[0], addresses[1]);
         let wss = [addresses[0], addresses[1]].map(|address| Endpoint {
@@ -502,25 +537,7 @@ async fn shared_node() -> TestResult {
     assert_eq!(overflow.drive(second, |_| Ok(true)).await?, Some(4012));
 
     node.shutdown().await?;
-    let mut socket = host.socket.take().ok_or("missing host socket")?;
-    let mut announced = false;
-    loop {
-        match socket.next().await.ok_or("missing restart close")?? {
-            Message::Binary(bytes) => {
-                let envelope = lmp_core::codec::decode::<ServerMessage>(&bytes)?;
-                announced |= matches!(envelope.body, ServerMessage::ServerRestarting(_));
-                host.client.receive(host.connection, bytes.to_vec())?;
-            }
-            Message::Close(Some(frame)) => {
-                assert_eq!(u16::from(frame.code), 1012);
-                break;
-            }
-            _ => return Err("unexpected restart frame".into()),
-        }
-    }
-    assert!(announced);
-    assert_eq!(host.client.status()?, RoomStatus::Reconnecting);
-    assert!(matches!(host.actions.try_recv(), Ok(Operation::Close)));
+    host.restart_notice().await?;
     // The new TCP listeners have different addresses. Resume through a
     // different entry and recover the queue that originated over QUIC.
     let next = Node::start(directory.path(), &tls).await?;

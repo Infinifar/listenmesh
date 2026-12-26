@@ -112,6 +112,43 @@ processes and reports the failing process's exit code and log. A generator that
 finishes with a local P99 over the limit still contributes its complete CSV to
 the pooled calculation.
 
+The coordinator caps live runs at **100,000 clients across all workers and
+room groups**. Use `--max-connections` for a smaller limit. Larger plans are
+available only with `--dry-run`. Each worker also enforces a 100,000-client
+ceiling independently. When starting workers manually, check the combined
+count before launching them.
+
+Use `--transport quic` (default), `--transport wss` for all WebSockets, or
+`--transport mixed` to put equal numbers of QUIC and WSS clients **in each
+room**. Mixed rooms require even membership, including each `--room-group`.
+Even-numbered rooms use a WSS host and odd-numbered rooms use a QUIC host.
+Latency measures delivery and acceptance of the shared timeline through
+the last member. There is no audio decoding or physical playback in this test.
+
+```sh
+python3.11 -B crates/lmp-conformance/capacity_local.py --output "$work/mixed" \
+  --transport mixed --rooms 2 --members 4 --workers 1 --sources 4 \
+  --max-connections 8 --rounds 3 --round-ms 1000
+```
+
+The WSS modes require OpenSSL with `req -addext` support. The coordinator
+creates a one-day test certificate and discovers the node's ephemeral TCP
+port from `wss=` in the startup line. Workers verify TLS using `wss.der`
+and `capacity.listenmesh.test` on the same IPv4 loopback host as QUIC.
+The allowed origin is `https://player.example`. The coordinator supplies
+the same random 32-byte admission secret to both transports. Keep the output
+directory private and exclude the catalog, `join.token` and `wss-key.pem`
+from published results.
+
+A manually started WSS worker needs `--transport wss` or `--transport mixed`,
+`--wss-address 127.0.0.1:PORT` and `--wss-cert-der PATH` in addition to the
+usual node address, TLS name, DER and token paths. All source IPs must be
+loopback addresses. The coordinator distributes connections across `--sources`
+addresses per worker to avoid TCP port exhaustion. Each WebSocket needs a
+file descriptor at both ends. Check per-process limits before increasing
+the run size and allow time for admission and orderly disconnects with
+`--timeout`.
+
 Use `--stagger` to fill generators one at a time, or `--parallel-workers N` to
 admit them in groups of up to N. Each group reports full membership before
 the next starts. All admitted clients stay connected until the common start.
@@ -218,16 +255,16 @@ taskset -c "$capacity_cpus" python3.11 -B crates/lmp-conformance/capacity_local.
   --sources 64 --parallel-joins 1 --parallel-rooms 8 --udp-recv-sockets 8 --timeout 360
 ```
 
-For M4, give each load generator a disjoint range of the 5,000 room numbers
-using `--first-room` and the positional room count. Pass `--total-rooms 5000`
-to every generator. The room numbers start at zero, and each generator uses
-those global room numbers to schedule intents evenly across each round. The
+For distributed runs within the live limit, give each load generator a disjoint
+range using `--first-room` and the positional room count. Pass the total count
+with `--total-rooms` to every generator. Room numbers start at zero. Each
+generator uses global room numbers to schedule intents evenly across a round. The
 intent and disconnect slots are the same for any partition of the generators.
-Use 200 members per room, the same node address and
-certificate, and the same `--start-at` Unix second from synchronized generator
-clocks. Allow enough lead time to join all members. Distribute the generators
-across source IPs and keep
-their combined `--parallel-joins` at or below the node's 128 pending handshakes.
+Use the planned membership, the same node address and certificate, and the
+same `--start-at` Unix second from synchronized generator clocks. Allow enough
+lead time to join all members. Distribute the generators across source IPs
+and keep their combined `--parallel-joins` at or below the node's 128 pending
+handshakes.
 With `--start-at`, workers use the agreed start time as the room namespace.
 A standalone run uses a fresh namespace and starts after its own joins complete.
 
@@ -250,7 +287,7 @@ budget. Omit the option to use normal route selection with one endpoint. Use
 `--loopback-sources` on its own for a local IPv4 loopback test.
 
 ```sh
-python3 -B crates/lmp-conformance/capacity_report.py --start-at "$start" --total-rooms 5000 --round-ms 10000 \
+python3 -B crates/lmp-conformance/capacity_report.py --start-at "$start" --rooms 500 --total-rooms 500 --round-ms 10000 \
   results/worker-*.csv
 ```
 
@@ -263,6 +300,9 @@ zero. For a complete 500-room distributed run, pass both `--rooms 500` and
 least 200 members per room and three complete rounds. For historical CSVs,
 use the room range and membership from that run.
 Use `--round-ms` to require the planned interval and `--run-id` to require the
-ID supplied to `--wait-for-start`.
+ID supplied to `--wait-for-start`. WSS samples also record transport, listener,
+certificate SHA-256 and WSS membership per room. The verifier rejects
+inconsistent transports, identities and room mixes. Supply `--transport`
+to require a specific mode. Legacy CSVs are treated as QUIC.
 
 Licensed under either of MIT or Apache-2.0 at your option.

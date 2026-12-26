@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 import csv
+from ipaddress import IPv4Address
 from pathlib import Path
 from string import hexdigits
 
@@ -14,6 +15,7 @@ COLUMNS = [
 ]
 GLOBAL_COLUMNS = [*COLUMNS, "total_rooms", "scheduled_unix_ns"]
 COORDINATED_COLUMNS = [*GLOBAL_COLUMNS, "run_id"]
+WSS_COLUMNS = ["transport", "wss_node", "wss_certificate_sha256", "wss_members"]
 TARGET_NS = 50_000_000
 MAX_U32 = (1 << 32) - 1
 
@@ -24,8 +26,30 @@ def latency_summary(values):
     return ordered[count - count // 100 - 1], ordered[-1]
 
 
+def loopback_host(address):
+    host, _, port = address.partition(":")
+    if not IPv4Address(host).is_loopback or not port.isdecimal() or not 0 < int(port) <= 65535:
+        raise ValueError("expected an IPv4 loopback address with a port")
+    return host
+
+
+def sample_transport(row, count, at):
+    if "transport" not in row:
+        return "quic", None, 0
+    mode = row["transport"]
+    web = int(row["wss_members"])
+    if mode not in ("wss", "mixed") or (web if mode == "wss" else 2 * web) != count:
+        raise ValueError(f"unexpected WSS membership at {at}")
+    node, pin = row["wss_node"], row["wss_certificate_sha256"]
+    if (loopback_host(node) != loopback_host(row["node"])
+            or len(pin) != 64 or any(c not in hexdigits for c in pin)):
+        raise ValueError(f"invalid WSS node or pin at {at}")
+    return mode, (node, pin), web
+
+
 def measure(paths, first_room, rooms, members, rounds, start_at, *,
-            total_rooms=None, round_ms=None, run_id=None, expected_members=None):
+            total_rooms=None, round_ms=None, run_id=None, expected_members=None,
+            transport=None, expected_wss=None):
     end_room = first_room + rooms
     if total_rooms is not None and not end_room <= total_rooms <= MAX_U32:
         raise ValueError("requested range or total room count is invalid")
@@ -35,13 +59,17 @@ def measure(paths, first_room, rooms, members, rounds, start_at, *,
         raise ValueError("requested run ID is invalid")
     schedule = None
     member_counts = {}
+    wss_counts = {}
     observations = {}
     for path in paths:
         with path.open(encoding="utf-8", newline="") as source:
             reader = csv.DictReader(source)
-            coordinated = reader.fieldnames == COORDINATED_COLUMNS
-            global_schedule = coordinated or reader.fieldnames == GLOBAL_COLUMNS
-            if not global_schedule and reader.fieldnames != COLUMNS:
+            columns = reader.fieldnames or []
+            if columns[-len(WSS_COLUMNS):] == WSS_COLUMNS:
+                columns = columns[:-len(WSS_COLUMNS)]
+            coordinated = columns == COORDINATED_COLUMNS
+            global_schedule = coordinated or columns == GLOBAL_COLUMNS
+            if not global_schedule and columns != COLUMNS:
                 raise ValueError(f"unexpected columns in {path}")
             if total_rooms is not None and not global_schedule:
                 raise ValueError(f"missing global schedule in {path}")
@@ -83,11 +111,17 @@ def measure(paths, first_room, rooms, members, rounds, start_at, *,
                     offset_ms = cycle * interval + room * interval // planned_rooms
                     if int(row["scheduled_unix_ns"]) != start + offset_ms * 1_000_000:
                         raise ValueError(f"incorrect scheduled issue time at {at}")
-                current_schedule = (node, pin, start, interval, planned_rooms, sample_run)
+                mode, endpoint, web = sample_transport(row, count, at)
+                if transport is not None and mode != transport:
+                    raise ValueError(f"sample differs from requested transport at {at}")
+                if expected_wss is not None and endpoint != expected_wss:
+                    raise ValueError(f"unexpected WSS node or pin at {at}")
+                wss_counts[room] = web
+                current_schedule = (node, pin, start, interval, planned_rooms, sample_run, mode, endpoint)
                 if schedule is None:
                     schedule = current_schedule
                 if schedule != current_schedule or member_counts.setdefault(room, count) != count:
-                    raise ValueError(f"node, run, schedule or room size differs at {at}")
+                    raise ValueError(f"node, transport, run, schedule or room size differs at {at}")
                 key = (room, cycle)
                 if key in observations:
                     raise ValueError(f"duplicate room and round at {at}")
@@ -97,9 +131,11 @@ def measure(paths, first_room, rooms, members, rounds, start_at, *,
     if len(observations) != expected:
         raise ValueError(f"received {len(observations)} of {expected} required room samples")
     p99, maximum = latency_summary(observations.values())
+    connected, wss = sum(member_counts.values()), sum(wss_counts.values())
     print(
         f"rooms={rooms} min_members_per_room={min(member_counts.values())} "
-        f"connected={sum(member_counts.values())} intents={expected} "
+        f"connected={connected} intents={expected} receipts={connected * rounds} "
+        f"transport={mode} wss_connected={wss} quic_connected={connected - wss} "
         f"p99_ms={p99 / 1_000_000:.3f} max_ms={maximum / 1_000_000:.3f} "
         f"p99_below_50_ms={str(p99 < TARGET_NS).lower()}"
     )
@@ -119,6 +155,7 @@ def measure(paths, first_room, rooms, members, rounds, start_at, *,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("samples", type=Path, nargs="+")
+    parser.add_argument("--transport", choices=("quic", "wss", "mixed"), help="required transport mix")
     parser.add_argument("--first-room", type=int, default=0)
     parser.add_argument("--rooms", type=int, default=5_000)
     parser.add_argument("--total-rooms", type=int, help="require the global schedule for this many rooms")
@@ -133,7 +170,7 @@ def main():
     try:
         passed = measure(
             args.samples, args.first_room, args.rooms, args.members, args.rounds, args.start_at,
-            total_rooms=args.total_rooms, round_ms=args.round_ms, run_id=args.run_id,
+            total_rooms=args.total_rooms, round_ms=args.round_ms, run_id=args.run_id, transport=args.transport,
         )
     except (TypeError, ValueError, OSError, csv.Error) as error:
         parser.error(str(error))

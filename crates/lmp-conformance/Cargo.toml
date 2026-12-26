@@ -13,6 +13,7 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+futures-util.workspace = true
 lmp-client = { workspace = true, features = ["quic"] }
 lmp-core.workspace = true
 lmp-quic.workspace = true
@@ -20,7 +21,9 @@ getrandom.workspace = true
 quinn.workspace = true
 ring.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "process"] }
+tokio = { workspace = true, features = ["io-util", "net", "process"] }
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 
 [dev-dependencies]
 lmp-server.workspace = true

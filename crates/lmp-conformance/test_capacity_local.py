@@ -3,11 +3,15 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 from textwrap import dedent
 import unittest
+
+
+from capacity_local import wss_address
 
 
 RUNNER = Path(__file__).with_name("capacity_local.py")
@@ -43,7 +47,14 @@ class CapacityLocalTest(unittest.TestCase):
             signal.alarm(12)
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
             output = Path(sys.argv[3]).parent
-            print(f'listening={sys.argv[2]} udp_recv_sockets=1', flush=True)
+            wss = ""
+            if "--wss-bind" in sys.argv:
+                options = dict(zip(sys.argv[7::2], sys.argv[8::2], strict=True))
+                assert options["--wss-bind"] == "127.0.0.1:0"
+                assert options["--wss-origin"] == "https://player.example"
+                assert Path(options["--wss-cert"]).is_file() and Path(options["--wss-key"]).is_file()
+                wss = " wss=127.0.0.1:9443"
+            print(f'listening={sys.argv[2]} udp_recv_sockets=1{wss}', flush=True)
             """) + after_listening)
 
     def worker(self, after_start, before_ready=""):
@@ -62,8 +73,11 @@ class CapacityLocalTest(unittest.TestCase):
             run_id = options['--wait-for-start']
             """)
         ready = dedent("""\
+            web = ""
+            if options.get("--transport") == "mixed":
+                web = f" transport=mixed wss_connected={rooms * members // 2}"
             print(f'ready rooms={rooms} members_per_room={members} '
-                  f'connected={rooms * members} run_id={run_id}', flush=True)
+                  f'connected={rooms * members} run_id={run_id}{web}', flush=True)
             start = int(sys.stdin.readline()) * 1_000_000_000
             samples.with_suffix('.started').touch()
             """)
@@ -87,6 +101,52 @@ class CapacityLocalTest(unittest.TestCase):
                  for room in range(worker["first_room"], worker["first_room"] + worker["rooms"])]
         self.assertEqual(rooms, list(range(5000)))
         self.assertFalse(self.output.exists())
+
+    def test_wss_listener_must_be_loopback_with_a_concrete_port(self):
+        self.assertEqual(wss_address("listening=127.0.0.1:7443 wss=127.0.0.1:9443,127.0.0.1:9444"),
+                         "127.0.0.1:9443")
+        for line in ("", "wss=127.0.0.1:0", "wss=127.0.0.1:9443,192.0.2.1:9444", "wss=127.0.0.1:65536"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                wss_address(line)
+
+    def test_transport_counts_and_live_cap_apply_to_the_whole_plan(self):
+        for mode, web in (("quic", 0), ("mixed", 50_000), ("wss", 100_000)):
+            with self.subTest(mode=mode):
+                groups = ("--room-group", "400:200:4", "--room-group", "200:100:3", "--transport", mode)
+                dry = self.run_capacity("--dry-run", *groups)
+                self.assertEqual(dry.returncode, 0, dry.stderr)
+                plan = json.loads(dry.stdout)
+                self.assertEqual((plan["wss_connections"], plan["quic_connections"]), (web, 100_000 - web))
+                live = self.run_capacity(*groups, "--room-group", "1:2:1", "--max-connections", "100002",
+                                         "--node", "/bin/false", "--worker", "/bin/false")
+                self.assertEqual(live.returncode, 2, live.stderr)
+                self.assertIn("limit of 100000", live.stderr)
+        odd = self.run_capacity("--dry-run", "--transport", "mixed", "--room-group", "2:3:1")
+        self.assertEqual(odd.returncode, 2)
+        self.assertIn("even number", odd.stderr)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL required to create a private test identity")
+    def test_mixed_run_correlates_mock_node_and_worker_with_private_test_identity(self):
+        worker = self.worker(dedent("""            import hashlib
+            assert options["--wss-address"] == "127.0.0.1:9443"
+            assert sys.argv.count("--source-ip") == 4
+            pin = hashlib.sha256(Path(options["--wss-cert-der"]).read_bytes()).hexdigest()
+            with samples.open("w", encoding="utf-8", newline="") as output:
+                writer = csv.writer(output)
+                writer.writerow(("node", "certificate_sha256", "start_unix_ns", "round_ms", "members",
+                                 "room", "round", "latency_ns", "total_rooms", "scheduled_unix_ns", "run_id",
+                                 "transport", "wss_node", "wss_certificate_sha256", "wss_members"))
+                writer.writerow((sys.argv[2], "ab" * 32, start, options["--round-ms"], members, 0, 0,
+                                 1000, 1, start, run_id, "mixed", options["--wss-address"], pin, members // 2))
+            """))
+        run = self.run_capacity("--node", self.node(), "--worker", worker, "--rooms", "1", "--members", "8",
+                                "--rounds", "1", "--sources", "4", "--transport", "mixed", "--timeout", "5")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("transport=mixed wss_connected=4 quic_connected=4", run.stdout)
+        self.assertEqual((self.output / "wss-key.pem").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.output / "join.token").stat().st_size, 32)
+        self.assert_children_reaped(("node", "worker-1"))
 
     def test_dry_run_records_the_worker_receive_buffer(self):
         run = self.run_capacity("--dry-run", "--rooms", "5", "--worker-udp-recv-buffer", "4194304")
