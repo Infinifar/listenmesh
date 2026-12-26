@@ -67,8 +67,8 @@ public final class OpenSubsonicAccount {
         let item = AVPlayerItem(asset: asset)
         // AVAssetResourceLoader holds its delegate weakly. The item owns the
         // lifetime of the session, which retains the delegate until invalidated.
-        objc_setAssociatedObject(item, Unmanaged.passUnretained(loader).toOpaque(),
-                                 SongSession(session), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        objc_setAssociatedObject(item, SongSession.key, SongSession(session, loader, io),
+                                 .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         return item
     }
 
@@ -87,10 +87,36 @@ public final class OpenSubsonicAccount {
     }
 }
 
+@available(iOS 14, macOS 11, *)
 private final class SongSession {
-    let session: URLSession
-    init(_ session: URLSession) { self.session = session }
-    deinit { session.invalidateAndCancel() }
+    private final class Key: Sendable {}
+    private static let identity = Key()
+    static var key: UnsafeRawPointer { UnsafeRawPointer(Unmanaged.passUnretained(identity).toOpaque()) }
+    private let session: URLSession
+    private let loader: SongLoader
+    private let io: DispatchQueue
+
+    init(_ session: URLSession, _ loader: SongLoader, _ io: DispatchQueue) {
+        self.session = session
+        self.loader = loader
+        self.io = io
+    }
+
+    func cancel() {
+        // A queued resource request must never create tasks on an invalid session.
+        io.async { [loader, session] in loader.stop(session) }
+    }
+
+    deinit { cancel() }
+}
+
+@available(iOS 14, macOS 11, *)
+extension AVPlayerItem {
+    // AVFoundation may keep a detached item alive while waiting for headers.
+    // Only close transfers that this SDK owns. Leave app-supplied items alone.
+    func cancelListenMeshStream() {
+        (objc_getAssociatedObject(self, SongSession.key) as? SongSession)?.cancel()
+    }
 }
 
 @available(iOS 14, macOS 11, *)
@@ -173,6 +199,19 @@ private final class SongLoader: NSObject, AVAssetResourceLoaderDelegate, URLSess
         self.account = account
         self.id = id
         self.url = url
+    }
+
+    func stop(_ active: URLSession) {
+        guard session === active else { return }
+        session = nil
+        lookup = nil
+        let pending = waiting + reads.values.map { $0.request }
+        waiting.removeAll()
+        reads.removeAll()
+        active.invalidateAndCancel()
+        for request in pending where !request.isCancelled && !request.isFinished {
+            request.finishLoading(with: URLError(.cancelled))
+        }
     }
 
     func resourceLoader(_ loader: AVAssetResourceLoader,

@@ -63,7 +63,7 @@ public final class AVRoomPlayer: PlayerAdapter {
         preload = nil
         invalidate()
         player.pause()
-        player.replaceCurrentItem(with: nil)
+        replaceItem(nil)
         return token
     }
 
@@ -91,6 +91,11 @@ public final class AVRoomPlayer: PlayerAdapter {
         return true
     }
 
+    private func replaceItem(_ next: AVPlayerItem?) {
+        if let old = player.currentItem, old !== next { old.cancelListenMeshStream() }
+        player.replaceCurrentItem(with: next)
+    }
+
     private func invalidate() {
         operation &+= 1
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
@@ -107,7 +112,7 @@ public final class AVRoomPlayer: PlayerAdapter {
         preload = nil
         invalidate()
         player.pause()
-        player.replaceCurrentItem(with: nil)
+        replaceItem(nil)
         let serial = operation
         DispatchQueue.main.async { [weak self] in
             guard let self, self.operation == serial else { return }
@@ -160,7 +165,7 @@ public final class AVRoomPlayer: PlayerAdapter {
         guard let item = prepared ?? resolve(next.current.content) else { return fail(.unavailable) }
         needsSeek = true
         observe(item)
-        player.replaceCurrentItem(with: item)
+        replaceItem(item)
         render()
         prepareNext(next)
     }
@@ -174,7 +179,7 @@ public final class AVRoomPlayer: PlayerAdapter {
             invalidate()
             failure = nil
             player.pause()
-            player.replaceCurrentItem(with: nil)
+            replaceItem(nil)
             return
         }
         let changed = previous?.current != next.current

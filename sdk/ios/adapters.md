@@ -188,6 +188,11 @@ restart, retain the token until the user explicitly chooses to resume.
 For asynchronous audio-session activation, capture the token at the start
 of the attempt. A newer interruption invalidates it.
 
+When switching items, suspending or leaving, the adapter cancels any
+`OpenSubsonicAccount` transfers for the detached item, even if the app
+retains that item. Return a fresh item on each resolution. The app owns
+the lifecycle of its own custom network loaders.
+
 Suspension detaches the decoder, returns no sample and leaves the room's
 timeline running independently. Reactivation waits for the next SDK tick
 to resolve the latest entry and align to its current position. A paused

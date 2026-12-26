@@ -223,6 +223,9 @@ func checkStreaming() async throws {
         let observed = LibraryFixture.snapshot
         return observed.served.contains(.held) && observed.blocked > observed.cancelled
     }
+    // Keep a separate reference throughout to rule out deinit-only cancellation.
+    guard let held = player.currentItem else { throw SmokeFailure("Missing blocked item") }
+    defer { withExtendedLifetime(held) {} }
     let interruption = adapter.suspendPlayback()
     let cancelledBy = ProcessInfo.processInfo.systemUptime + 3
     while LibraryFixture.snapshot.blocked > LibraryFixture.snapshot.cancelled &&
@@ -230,8 +233,10 @@ func checkStreaming() async throws {
         try await Task.sleep(nanoseconds: 25_000_000)
     }
     let observed = LibraryFixture.snapshot
-    try check(observed.cancelled == observed.blocked && player.currentItem == nil &&
-              adapter.sample() == nil && adapter.failure == nil, "Active stream survived interruption")
+    try check(observed.cancelled == observed.blocked,
+              "Stream cancellation count \(observed.cancelled) of \(observed.blocked)")
+    try check(player.currentItem == nil && adapter.sample() == nil && adapter.failure == nil,
+              "Active playback survived interruption")
     try check(adapter.resumePlayback(after: interruption) && player.currentItem == nil,
               "Interrupted stream restarted before a fresh target")
     #endif

@@ -31,6 +31,9 @@ final class AVItemPreload {
         return item
     }
 
-    deinit { item?.asset.cancelLoading() }
+    deinit {
+        item?.cancelListenMeshStream()
+        item?.asset.cancelLoading()
+    }
 }
 #endif
