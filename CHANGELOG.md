@@ -9,6 +9,12 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ## [Unreleased]
 
+### Added
+
+- Media3 and AVPlayer can stream OpenSubsonic tracks using each local
+  account. New tests cover permissions, cancellation, range requests,
+  late joins and repeated tracks with a [Navidrome fixture](docs/navidrome-fixture.md).
+
 ### Changed
 
 - Mobile release checks record both the source and packaging commits,

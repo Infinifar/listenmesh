@@ -164,6 +164,7 @@ android-sdk:
     - export GRADLE_OPTS="${LISTENMESH_ANDROID_GRADLE_OPTS:-}"
     - cargo ndk --version
     - python3.11 -B sdk/android/test_smoke.py
+    - python3.11 -B sdk/android/test_room_music.py
     - |
       SDK_SOURCE=.
       if [[ -n "${ANDROID_SOURCE_TAG:-}" ]]; then

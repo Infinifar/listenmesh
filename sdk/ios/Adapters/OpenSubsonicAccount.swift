@@ -244,13 +244,15 @@ private final class SongLoader: NSObject, AVAssetResourceLoaderDelegate, URLSess
             info.contentType = audio.identifier
             info.contentLength = length
             info.isByteRangeAccessSupported = true
-            // An initial information probe may also contain a two-byte data
-            // request. AVFoundation issues a separate request for playback.
-            completionHandler(.cancel)
-            finish(task)
-        } else {
-            completionHandler(.allow)
+            // A combined metadata and range probe is still a data request.
+            // Finishing it with no bytes can leave AVPlayer waiting at zero.
+            if read.request.dataRequest == nil {
+                completionHandler(.cancel)
+                finish(task)
+                return
+            }
         }
+        completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask task: URLSessionDataTask, didReceive data: Data) {

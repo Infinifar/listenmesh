@@ -86,7 +86,7 @@ def add_sdk_sources(sdk, sources):
 
     shutil.copy2(bindings, sources / "kotlin")
     # Compile the shipped adapter sources, including any SDK packaging mistakes.
-    for name in ("RoomConnection", "Media3RoomPlayer", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
+    for name in ("RoomConnection", "Media3RoomPlayer", "OpenSubsonicMedia3", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
         shutil.copy2(kotlin / f"android/{name}.kt", sources / "kotlin")
     shutil.copytree(libraries, sources / "jniLibs")
 

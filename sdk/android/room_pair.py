@@ -6,6 +6,8 @@ import subprocess
 import sys
 from time import monotonic, sleep
 
+from room_music import music_server
+
 
 def certificate(work):
     # The SDK consumer pins the temporary public certificate. Never copy the key.
@@ -17,10 +19,20 @@ def certificate(work):
 
 
 def exercise(cli, devices, apk, package, work, output, env, background):
+    # Repeat with the original guest hosting. Only let the other player
+    # join once the host is already rendering the incomplete first stream.
+    late = output / "late"
+    late.mkdir(exist_ok=True)
+    guest = session(cli, devices, apk, package, work, output, env, background)
+    if session(cli, devices, apk, package, work, late, env, background, guest) == guest:
+        raise ValueError("The players did not exchange host and guest roles")
+
+
+def session(cli, devices, apk, package, work, output, env, background, solo=None):
     token = work / "token"
     token.write_bytes(bytes([7]) * 32)
     command = [cli, "serve-web", "127.0.0.1:0", "pair/β", "https://player.example",
-               work / "room.pem", work / "key.pem", "--state-dir", work / "room-state",
+               work / "room.pem", work / "key.pem", "--state-dir", work / ("late-state" if solo else "room-state"),
                "--join-token-file", token, "--ws-only"]
     log = output / "pair-server.log"
     with background(command, log, env) as process:
@@ -34,27 +46,38 @@ def exercise(cli, devices, apk, package, work, output, env, background):
                 raise ValueError(f"Room fixture failed to start. See {log}")
             sleep(0.1)
 
-        def run(adb):
-            return run_device(adb, apk, package, port, output, env)
+        with music_server(env.get("NAVIDROME_BIN")) as (music_port, catalog):
+            def run(adb):
+                if solo is not None and adb != solo and not catalog.first_play.wait(35):
+                    raise ValueError("Host did not start playback before late join")
+                return run_device(adb, apk, package, port, output, env, music_port, adb == solo)
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            first, second = pool.map(run, devices)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first, second = pool.map(run, devices)
+            catalog.verify()
+            backend = "Navidrome" if catalog.upstream else "Fixture"
+            print(f"{backend} dual-account streams, withheld tails, byte range and access checks passed")
         if {first[0], second[0]} != {"host", "guest"} or abs(first[1] - second[1]) > 250:
             raise ValueError(f"Room roles or paused positions disagree: {first}, {second}")
-        print(f"Paired WSS playback and seek passed, MediaPlayer {first}, ExoPlayer {second} (ms)")
+        mode = "late join" if solo else "joint start"
+        print(f"Paired WSS playback and seek passed, MediaPlayer {first}, ExoPlayer {second} (ms), "
+              f"{mode}, natural end and repeated track", flush=True)
+        return devices[0] if first[0] == "guest" else devices[1]
 
 
-def run_device(adb, apk, package, port, output, env):
+def run_device(adb, apk, package, port, output, env, music_port, solo=False):
     log = output / f"pair-{adb[-1]}.log"
     with log.open("w", encoding="utf-8") as stream:
         def device(*args, timeout=90):
             subprocess.run([*adb, *args], env=env, stdout=stream, stderr=subprocess.STDOUT,
                            check=True, timeout=timeout)
 
+        forwards = {"19443": port, "19444": music_port}
         device("install", "--abi", "x86_64", apk)
         try:
-            device("reverse", "tcp:19443", f"tcp:{port}")
-            device("shell", "am", "instrument", "-w", "-e", "pair", "true",
+            for local, remote in forwards.items():
+                device("reverse", f"tcp:{local}", f"tcp:{remote}")
+            device("shell", "am", "instrument", "-w", "-e", "pair", "solo" if solo else "true",
                    f"{package}/.SdkInstrumentation")
             report = log.read_text(encoding="utf-8")
             completed = re.search(r"INSTRUMENTATION_RESULT: pair=(host|guest) (\d+)", report)
@@ -62,9 +85,9 @@ def run_device(adb, apk, package, port, output, env):
                 raise ValueError(f"Room pair verification failed on {adb[-1]}:\n{report}")
             return completed[1], int(completed[2])
         finally:
-            # A dead emulator can fail both cleanup commands. Keep the original
-            # instrumentation failure and still attempt the second operation.
-            for args, timeout in [(("reverse", "--remove", "tcp:19443"), 15), (("uninstall", package), 30)]:
+            # Try every cleanup operation even when a device goes offline.
+            cleanup = [(("reverse", "--remove", f"tcp:{local}"), 15) for local in forwards]
+            for args, timeout in [*cleanup, (("uninstall", package), 30)]:
                 try:
                     device(*args, timeout=timeout)
                 except (OSError, subprocess.SubprocessError) as error:

@@ -5,14 +5,73 @@ import android.net.Uri
 import android.os.SystemClock
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.ExoPlayer
 import io.github.infinifar.listenmesh.*
 import io.github.infinifar.listenmesh.example.Media3RoomPlayer
+import io.github.infinifar.listenmesh.example.OpenSubsonicAccount
+import io.github.infinifar.listenmesh.example.OpenSubsonicMedia3
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+private fun checkMedia3Streams() {
+    FixtureServer().use { server ->
+        val music = OpenSubsonicAccount(server.url, "test", "test-key")
+        OpenSubsonicMedia3(music).use { streams ->
+            fun spec(id: String): DataSpec {
+                val item = checkNotNull(streams.mediaItem(music.reference(id)))
+                return DataSpec.Builder().setUri(checkNotNull(item.localConfiguration).uri)
+                    .setPosition(8).setLength(4).build()
+            }
+            val source = streams.createDataSource()
+            fun rejects(spec: DataSpec) {
+                try {
+                    check(runCatching { source.open(spec) }.exceptionOrNull() is IOException)
+                } finally {
+                    source.close()
+                }
+            }
+            rejects(DataSpec.Builder().setUri("https://foreign.example/track").build())
+            check(server.requests.get() == 0)
+            rejects(spec("redirect"))
+            check(server.requests.get() == 1)
+            rejects(spec("wrong"))
+            rejects(spec("denied"))
+            try {
+                // This server ignores Range and sends no length. Do not expose the prefix or tail.
+                check(source.open(spec("two")) == 4L)
+                val bytes = ByteArray(16)
+                var used = 0
+                while (used < 4) {
+                    val count = source.read(bytes, used, bytes.size - used)
+                    check(count > 0)
+                    used += count
+                }
+                check(used == 4 && String(bytes, 0, used, Charsets.US_ASCII) == "WAVE")
+                check(source.read(bytes, 0, 1) == -1)
+            } finally {
+                source.close()
+            }
+            val worker = Executors.newSingleThreadExecutor()
+            try {
+                val pending = worker.submit { rejects(spec("blocked")) }
+                check(server.awaitingHeaders.await(5, TimeUnit.SECONDS))
+                streams.close()
+                pending.get(3, TimeUnit.SECONDS)
+                rejects(spec("two"))
+            } finally {
+                worker.shutdownNow()
+            }
+        }
+    }
+}
+
 internal fun runMedia3Smoke(app: Instrumentation) {
+    checkMedia3Streams()
     // Two seconds of silent PCM give the real decoder a seekable local source.
     val file = File.createTempFile("listenmesh-", ".wav", app.targetContext.cacheDir)
     val bytes = 2 * 44_100 * 2
@@ -31,6 +90,7 @@ internal fun runMedia3Smoke(app: Instrumentation) {
     lateinit var adapter: Media3RoomPlayer
     var resolutions = 0
     var errors = 0
+    var restored = false
     fun await(label: String, condition: () -> Boolean) {
         val deadline = SystemClock.elapsedRealtime() + 8_000
         while (SystemClock.elapsedRealtime() < deadline) {
@@ -47,7 +107,8 @@ internal fun runMedia3Smoke(app: Instrumentation) {
             player.repeatMode = Player.REPEAT_MODE_ONE
             adapter = Media3RoomPlayer(player, { errors++ }) { content ->
                 resolutions++
-                if (content == song) MediaItem.fromUri(Uri.fromFile(file)) else null
+                if (content == song || (restored && content == song.copy(provider = "local:other")))
+                    MediaItem.fromUri(Uri.fromFile(file)) else null
             }
             adapter.apply(suspended)
             adapter.apply(suspended.copy(seek = false))
@@ -84,7 +145,32 @@ internal fun runMedia3Smoke(app: Instrumentation) {
             adapter.apply(rejected)
         }
         await("unavailable song") { errors == 1 && resolutions == 3 && adapter.sample() == null }
-        app.runOnMainSync { adapter.apply(null) }
+        val allowed = first.copy(content = song.copy(provider = "local:other"))
+        app.runOnMainSync {
+            restored = true
+            adapter.apply(suspended.copy(generation = 8uL, current = allowed, positionMs = 900uL))
+            check(resolutions == 3 && adapter.retry() && !adapter.retry())
+        }
+        await("explicit retry at latest position") {
+            val sample = adapter.sample()
+            sample?.ready == true && sample.positionMs in 850uL..950uL &&
+                sample.generation == 8uL && resolutions == 4 && errors == 1
+        }
+        app.runOnMainSync {
+            // Re-evaluate the same entry if a fingerprint appears. Never carry
+            // audio or readiness from an earlier, less restrictive reference.
+            fun rejectFingerprint() {
+                val signed = allowed.content.copy(fingerprint = Fingerprint("example", byteArrayOf(1, 2)))
+                adapter.apply(suspended.copy(generation = 9uL, current = allowed.copy(content = signed)))
+            }
+            rejectFingerprint()
+            rejectFingerprint()
+        }
+        await("changed fingerprint") { errors == 2 && resolutions == 5 && adapter.sample() == null }
+        app.runOnMainSync {
+            adapter.apply(null)
+            check(!adapter.retry())
+        }
         await("stop") { adapter.sample() == null && player.mediaItemCount == 0 && !player.playWhenReady }
     } finally {
         app.runOnMainSync {

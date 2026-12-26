@@ -1,21 +1,23 @@
 package io.github.infinifar.listenmesh.verification
 
 import android.app.Instrumentation
-import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
-import androidx.media3.common.MediaItem
+import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import io.github.infinifar.listenmesh.*
 import io.github.infinifar.listenmesh.example.*
 import java.io.Closeable
-import java.io.File
+import java.io.IOException
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import okhttp3.FormBody
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import kotlin.math.abs
 
 // The host generates a fresh certificate for the listener forwarded over ADB.
@@ -32,7 +34,7 @@ private fun fixtureHttp(app: Instrumentation): OkHttpClient {
     val trust = factory.trustManagers.single() as X509TrustManager
     val tls = SSLContext.getInstance("TLS")
     tls.init(null, arrayOf(trust), null)
-    return OkHttpClient.Builder().sslSocketFactory(tls.socketFactory, trust).build()
+    return OkHttpClient.Builder().sslSocketFactory(tls.socketFactory, trust).followRedirects(false).build()
 }
 
 private class ObservedPlayer(val player: PlayerAdapter) : PlayerAdapter {
@@ -46,17 +48,50 @@ private class ObservedPlayer(val player: PlayerAdapter) : PlayerAdapter {
     }
 }
 
-// Run on two different emulators against one live reference server. Both
-// players resolve the same synthetic song independently on their own device.
-internal fun runRoomPair(app: Instrumentation, holdStreamTail: Boolean = false): String {
+private const val MUSIC = "http://127.0.0.1:19444/music"
+
+private fun checkAccess(factory: OpenSubsonicMedia3, account: OpenSubsonicAccount, id: String, allowed: Boolean) {
+    val content = account.reference(id)
+    check(factory.mediaItem(content.copy(provider = "opensubsonic:elsewhere")) == null)
+    val uri = checkNotNull(factory.mediaItem(content)?.localConfiguration).uri
+    check(uri.query == null && uri.scheme == "listenmesh-track")
+    val source = factory.createDataSource()
+    try {
+        val spec = DataSpec.Builder().setUri(uri).setPosition(8).setLength(4).build()
+        val result = runCatching { source.open(spec) }
+        if (!allowed) {
+            check(result.exceptionOrNull() is IOException) { "Unauthorized track opened" }
+            return
+        }
+        check(result.getOrThrow() == 4L)
+        val buffer = ByteArray(4)
+        var offset = 0
+        while (offset < buffer.size) {
+            val count = source.read(buffer, offset, buffer.size - offset)
+            check(count > 0)
+            offset += count
+        }
+        check(buffer.contentEquals("WAVE".toByteArray()) && source.read(buffer, 0, 1) == -1)
+    } finally {
+        source.close()
+    }
+}
+
+// Both emulators reach the same host fixture via adb reverse. The fixture
+// holds back the stream tail until each decoder reports actual playback.
+internal fun runRoomPair(app: Instrumentation, solo: Boolean): String {
     val http = fixtureHttp(app)
     val media3 = Build.VERSION.SDK_INT >= 35
     val dir = app.targetContext.cacheDir
-    val file = File(dir, "room-pair.wav")
-    FixtureServer().use { server ->
-        if (!holdStreamTail) server.finishStream.countDown()
-        if (media3) file.writeBytes(server.wave(440))
-        val account = OpenSubsonicAccount(server.url, "test", "test-key")
+    val key = if (media3) "test-exo" else "test-media"
+    val account = OpenSubsonicAccount(MUSIC, "test", key)
+    OpenSubsonicMedia3(account).use { streams ->
+        if (media3) {
+            checkAccess(streams, account, "private", true)
+            val other = OpenSubsonicAccount(MUSIC, "test", "test-media")
+            OpenSubsonicMedia3(other).use { checkAccess(it, other, "private", false) }
+            checkAccess(streams, account, "forbidden", false)
+        }
         val track = account.reference("one")
         val next = account.reference("two")
         val invitation = roomInviteLink("pair/β", "fixture", "test")
@@ -68,11 +103,10 @@ internal fun runRoomPair(app: Instrumentation, holdStreamTail: Boolean = false):
         lateinit var connection: RoomConnection
         app.runOnMainSync {
             val player = if (media3) {
-                val engine = ExoPlayer.Builder(app.targetContext).build()
+                val engine = ExoPlayer.Builder(app.targetContext)
+                    .setMediaSourceFactory(DefaultMediaSourceFactory(streams)).build()
                 exo = engine
-                Media3RoomPlayer(engine, reportError) {
-                    if (it == track) MediaItem.fromUri(Uri.fromFile(file)) else null
-                }
+                Media3RoomPlayer(engine, reportError, streams::mediaItem)
             } else RoomPlayer(dir, account, reportError)
             observed = ObservedPlayer(player)
             connection = RoomConnection("wss://127.0.0.1:19443", "https://player.example", name,
@@ -82,9 +116,12 @@ internal fun runRoomPair(app: Instrumentation, holdStreamTail: Boolean = false):
         try {
             val deadline = SystemClock.elapsedRealtime() + 40_000
             var stage = "join"
-            var position: Long? = null
+            var pausedAt = -1L
+            var firstNext = 0uL
+            var repeated = 0uL
             var role = ""
             while (SystemClock.elapsedRealtime() < deadline) {
+                var notifyPlayback = false
                 app.runOnMainSync {
                     val client = connection.client
                     val state = client.snapshot() ?: return@runOnMainSync
@@ -101,7 +138,7 @@ internal fun runRoomPair(app: Instrumentation, holdStreamTail: Boolean = false):
                         return entry.content == next && entry.addedBy != null && entry.addedBy != state.host
                     }
                     when (stage) {
-                        "join" -> if (state.members.size == 2) {
+                        "join" -> if (state.members.size == 2 || (solo && host)) {
                             role = if (host) "host" else "guest"
                             if (host) client.suggest(track)
                             stage = "prepare"
@@ -112,11 +149,8 @@ internal fun runRoomPair(app: Instrumentation, holdStreamTail: Boolean = false):
                             stage = "play"
                         }
                         "play" -> if (playing && ms in 1200..8000) {
-                            if (!media3 && holdStreamTail) {
-                                // Confirm real OpenSubsonic playback before the server sends EOF.
-                                check(server.streams.get() > 0 && sample?.bufferedUntil == null)
-                                server.finishStream.countDown()
-                            }
+                            if (!media3) check(sample?.bufferedUntil == null)
+                            notifyPlayback = true
                             if (host) {
                                 // Keep the local observation even if the guest confirms after 8 s.
                                 stage = "wait for guest"
@@ -135,21 +169,54 @@ internal fun runRoomPair(app: Instrumentation, holdStreamTail: Boolean = false):
                         }
                         "pause" -> if (target?.state == PlaybackState.PAUSED && sample?.ready == true &&
                             sample.generation == target.generation && ms >= 10_000 &&
-                            abs(ms - target.positionMs.toLong()) <= 250) position = ms
+                            abs(ms - target.positionMs.toLong()) <= 250) {
+                            pausedAt = ms
+                            // Remember both entry IDs. The same song twice must be played twice.
+                            firstNext = state.queue[1].entryId
+                            repeated = state.queue[2].entryId
+                            check(firstNext != repeated && guestConfirmed(1) && guestConfirmed(2))
+                            if (!host) client.suggest(next)
+                            stage = if (host) "confirm pause" else "natural end"
+                        }
+                        "confirm pause" -> if (guestConfirmed(3)) {
+                            client.seek(46_000uL)
+                            stage = "resume at tail"
+                        }
+                        // Seeking while paused preserves the paused state. Wait for the
+                        // decoder and the room to agree on the new position before play.
+                        "resume at tail" -> if (target?.state == PlaybackState.PAUSED &&
+                            target.positionMs == 46_000uL && sample?.ready == true &&
+                            sample.generation == target.generation && client.canControl()) {
+                            client.play()
+                            stage = "natural end"
+                        }
+                        "natural end" -> if (playing && target.current.content == next && ms > 100) {
+                            check(target.current.entryId == firstNext) { "Skipped first repeat" }
+                            stage = "repeat"
+                        }
+                        "repeat" -> if (playing && target.current.entryId != firstNext && ms > 100) {
+                            check(target.current.entryId == repeated && target.current.content == next)
+                            stage = "done"
+                        }
                     }
                 }
                 check(failure == null) { "Pair failed at $stage: $failure" }
-                position?.let { return "$role $it" }
+                if (notifyPlayback) {
+                    val request = Request.Builder().url("$MUSIC/playing")
+                        .post(FormBody.Builder().add("apiKey", key).build()).build()
+                    http.newCall(request).execute().use { check(it.code == 204) }
+                }
+                if (stage == "done") return "$role $pausedAt"
                 SystemClock.sleep(25)
             }
             error("Room pair timed out at $stage ($role)")
         } finally {
+            streams.close()
             app.runOnMainSync {
                 connection.close()
                 (observed.player as Closeable).close()
                 exo?.release()
             }
-            file.delete()
         }
     }
 }

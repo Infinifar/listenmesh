@@ -18,8 +18,8 @@ func joinRoom(player: AVPlayer, localTracks: [String: URL],
         return AVPlayerItem(url: url)
     }
     let id = try clientIdFromBytes(bytes: Data((0..<16).map { _ in UInt8.random(in: 0...255) }))
-    let room = try WebSocketRoom(server: "wss://room.example:4433",
-                                 origin: "https://player.example",
+    let room = try WebSocketRoom(server: "wss://rooms.example.org:4433",
+                                 origin: "https://player.example.org",
                                  room: "demo", clientId: id, player: adapter,
                                  onError: onError)
     try room.start()
@@ -63,13 +63,13 @@ cannot identify the server or prove access to the same recording.
 @MainActor
 func joinLibrary(player: AVPlayer, localKey: String, invitation: String,
                  onError: @escaping (Error) -> Void) throws -> (WebSocketRoom, AVRoomPlayer) {
-    let music = try OpenSubsonicAccount(server: "https://music.example/music",
+    let music = try OpenSubsonicAccount(server: "https://music.example.com/navidrome",
                                         library: "home", apiKey: localKey)
     let roomName = try roomFromInvite(link: invitation, service: "east", library: "home")
     let adapter = AVRoomPlayer(player: player) { music.item(for: $0) }
     let id = try clientIdFromBytes(bytes: Data((0..<16).map { _ in UInt8.random(in: 0...255) }))
-    let room = try WebSocketRoom(server: "wss://room.example:4433",
-                                 origin: "https://player.example", room: roomName,
+    let room = try WebSocketRoom(server: "wss://rooms.example.org:4433",
+                                 origin: "https://player.example.org", room: roomName,
                                  clientId: id, player: adapter, onError: onError)
     try room.start()
     return (room, adapter)
@@ -85,8 +85,8 @@ the queue automatically. Retain the account in the app if it can add songs.
 The resolver rejects foreign aliases and unsupported fingerprints locally.
 It verifies the exact song ID via `getSong` before requesting raw audio.
 An AVFoundation resource loader issues authenticated byte-range requests
-on demand. Keys and song IDs travel only in POST bodies to the configured
-music server. It refuses redirects and uses an ephemeral session without
+on demand. The room receives the track ID and library alias. Only the configured
+music server receives the key in a POST body. It refuses redirects and uses an ephemeral session without
 cookies or persistent caching. Leave `protocolClasses` at its default unless
 all supplied handlers are trusted to see the key.
 

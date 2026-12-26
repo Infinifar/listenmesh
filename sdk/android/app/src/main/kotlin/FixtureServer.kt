@@ -21,6 +21,7 @@ internal class FixtureServer : Closeable {
     private val thirdRequests = AtomicInteger()
     val requests = AtomicInteger()
     val finishStream = CountDownLatch(1)
+    val awaitingHeaders = CountDownLatch(1)
 
     init {
         executor.submit {
@@ -41,11 +42,33 @@ internal class FixtureServer : Closeable {
         check(length in 1..512)
         val body = CharArray(length) { input.read().toChar() }.concatToString().split('&').toSet()
         val id = body.single { it.startsWith("id=") }.substringAfter('=')
-        check(id in setOf("one", "two", "three"))
+        check(id in setOf("one", "two", "three", "blocked", "wrong", "denied", "redirect"))
         val stream = line == "POST /music/rest/stream.view HTTP/1.1"
         check(stream || line == "POST /music/rest/getSong.view HTTP/1.1")
         val fields = setOf("apiKey=test-key", "c=ListenMesh", "v=1.16.1", "f=json", "id=$id")
         check(body == if (stream) fields + "format=raw" else fields)
+        val out = peer.getOutputStream()
+        if (id == "redirect") {
+            out.write(("HTTP/1.1 307 Redirect\r\nLocation: $url/rest/other.view\r\n" +
+                "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
+            return
+        }
+        if (stream && id == "blocked") {
+            awaitingHeaders.countDown()
+            check(finishStream.await(12, TimeUnit.SECONDS))
+            return
+        }
+        if (stream && id == "wrong") {
+            out.write(("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\n" +
+                "Content-Range: bytes 0-3/1024\r\nContent-Length: 4\r\nConnection: close\r\n\r\nRIFF").toByteArray())
+            return
+        }
+        if (stream && id == "denied") {
+            val body = """{"subsonic-response":{"status":"failed","error":{"code":70}}}"""
+            out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                "Content-Length: ${body.length}\r\nConnection: close\r\n\r\n$body").toByteArray())
+            return
+        }
         if (id == "three" && thirdRequests.incrementAndGet() == 1) {
             peer.getOutputStream().write("HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
             return
@@ -55,7 +78,6 @@ internal class FixtureServer : Closeable {
             streams.incrementAndGet()
             wave(if (id == "one") 440 else 660)
         } else """{"subsonic-response":{"status":"ok","song":{"id":"$id"}}}""".toByteArray()
-        val out = peer.getOutputStream()
         val size = if (stream && id == "two") "" else "Content-Length: ${bytes.size}\r\n"
         out.write(("HTTP/1.1 200 OK\r\nContent-Type: $type\r\n${size}Connection: close\r\n\r\n").toByteArray())
         if (stream && id == "one") {

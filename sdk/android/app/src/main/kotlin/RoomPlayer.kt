@@ -56,6 +56,7 @@ class RoomPlayer private constructor(
 
     private inner class Slot(val entry: QueueEntry) : Closeable {
         val source = StreamingSource(cache)
+        val transfer = account.Transfer(entry.content)
         val media = MediaPlayer()
         var prepared = false
         var seeking = false
@@ -67,7 +68,7 @@ class RoomPlayer private constructor(
         var released = false
         val job = workers.submit {
             try {
-                account.stream(entry.content) { input, length ->
+                transfer.stream { input, length ->
                     source.receive(input, length) { handler.post { prepare() } }
                 }
             } catch (_: Exception) {
@@ -164,6 +165,7 @@ class RoomPlayer private constructor(
             if (released) return
             released = true
             prepared = false
+            transfer.cancel()
             job.cancel(true)
             source.close() // Unblock MediaDataSource.readAt before release waits on the decoder.
             media.release()

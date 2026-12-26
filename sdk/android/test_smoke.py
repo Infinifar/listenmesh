@@ -32,10 +32,10 @@ class RoomPairTest(unittest.TestCase):
 
         with TemporaryDirectory() as temp, patch.object(subprocess, "run", run), patch("sys.stderr"):
             with self.assertRaises(subprocess.CalledProcessError) as error:
-                room_pair.run_device(["adb", "device"], "app.apk", "app", "42", Path(temp), {})
+                room_pair.run_device(["adb", "device"], "app.apk", "app", "42", Path(temp), {}, 8080)
             self.assertEqual(error.exception.returncode, 9)
             self.assertIn("decoder failed", (Path(temp) / "pair-device.log").read_text())
-            self.assertEqual(operations, ["install", "reverse", "shell", "reverse", "uninstall"])
+            self.assertEqual(operations, ["install", "reverse", "reverse", "shell", "reverse", "reverse", "uninstall"])
 
 
 def elf(machine, alignment, relro_size=None):
@@ -83,6 +83,10 @@ class AarTest(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "RoomConnection"):
             self.verify(omit="example/RoomConnection")
 
+    def test_rejects_missing_media3_source(self):
+        with self.assertRaisesRegex(KeyError, "OpenSubsonicMedia3"):
+            self.verify(omit="example/OpenSubsonicMedia3")
+
     def test_rejects_smoke_app_kotlin_module(self):
         with self.assertRaisesRegex(ValueError, "Kotlin module"):
             self.verify(module="listenmesh-android-smoke")
@@ -121,7 +125,7 @@ class ApkAlignmentTest(unittest.TestCase):
         bindings.touch()
         adapters = self.sdk / "kotlin/android"
         adapters.mkdir()
-        for name in ("RoomConnection", "Media3RoomPlayer", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
+        for name in ("RoomConnection", "Media3RoomPlayer", "OpenSubsonicMedia3", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
             shutil.copy2(smoke.APP / f"src/main/kotlin/{name}.kt", adapters)
         for abi in smoke.ABIS:
             library = self.sdk / "kotlin/jniLibs" / abi / "liblmp_ffi.so"

@@ -92,6 +92,7 @@ jobs:
       - run: python3 -B tools/test_stage_mobile_sdk.py
       - run: python3 -B tools/test_verify_mobile_sdk.py
       - run: python3 -B sdk/ios/test_package.py
+      - run: python3 -B sdk/android/test_room_music.py
       - run: node --test tools/test_web_protocol.mjs tools/test_web_audio.mjs
       - name: Check wire changes against the protocol specification
         if: github.event_name != 'workflow_dispatch'

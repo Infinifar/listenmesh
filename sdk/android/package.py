@@ -14,7 +14,8 @@ from smoke import ABIS, ROOT, verify_elf_alignment
 
 
 LIBRARY = Path(__file__).with_name("library")
-ADAPTERS = ("RoomConnection", "Media3RoomPlayer", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource")
+ADAPTERS = ("RoomConnection", "Media3RoomPlayer", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource",
+            "OpenSubsonicMedia3")
 LICENSES = ("LICENSE-APACHE", "LICENSE-MIT")
 
 

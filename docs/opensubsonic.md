@@ -4,6 +4,39 @@ The room selects a track and shares its playback timeline. Each player contacts
 the music server using its own account. The room server needs no music server
 credentials, media proxy, plugin or access to the files.
 
+## Pair an Android player and an iPhone
+
+The [Media3](../sdk/android/media3.md#stream-from-opensubsonic) and
+[AVPlayer](../sdk/ios/adapters.md#stream-from-navidrome-or-opensubsonic)
+examples use the development SDK. The original v0.1.3 binaries support
+app-supplied resolvers. Install a recent build of each SDK for the new
+authenticated stream loaders.
+
+1. Start a [WSS listener](../web/README.md) with room `demo`. Configure
+   the trusted room service alias `east` on both devices with the same
+   authority and allowed Origin. For a protected room distribute the
+   admission token privately. Keep it separate from the music keys.
+2. Assign `home` to the same trusted catalog on each player. Sign in as
+   two ordinary users with access to the first track. Test that a second
+   track restricted to one user remains unavailable to the other. Ask
+   the listener to select a trusted library if the mapping is unknown.
+3. Connect the Android app, share the invitation from the Kotlin sample,
+   queue a song from the local catalog and play it. Open the invitation
+   with the Swift sample while playback is in progress. The iPhone should
+   start near the current room position using its own music account.
+4. Seek with the host, pause and resume. Add a second song twice. Let
+   the first song end naturally. Both phones should follow each queue
+   entry once, including the repeated ID. Leave and repeat in a fresh
+   room with the iPhone joining first.
+5. Record SDK versions, player and OS, queue entry IDs, readiness,
+   command order, playback positions and any recovery delay from both
+   participants. Keep raw socket frames, signed URLs, keys and token
+   files out of the report. Measure audible skew separately.
+
+The [automated Android pair](navidrome-fixture.md#two-players-in-a-live-room)
+and the iOS simulator check different parts of this scenario. Only a
+shared session exercises Android and iOS together.
+
 ## Try it with Navidrome
 
 Use the [browser demo](../web/README.md) and `lmp serve-web` from this checkout.

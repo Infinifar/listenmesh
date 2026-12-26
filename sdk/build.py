@@ -114,7 +114,7 @@ def build_sdk(output, android, ios=False):
     if android:
         adapters = output / "kotlin/android"
         adapters.mkdir()
-        for name in ("RoomConnection", "Media3RoomPlayer", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
+        for name in ("RoomConnection", "Media3RoomPlayer", "OpenSubsonicMedia3", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
             shutil.copy2(ROOT / f"sdk/android/app/src/main/kotlin/{name}.kt", adapters)
         cargo(
             "ndk", "-t", "arm64-v8a", "-t", "x86_64", "-p", "23",

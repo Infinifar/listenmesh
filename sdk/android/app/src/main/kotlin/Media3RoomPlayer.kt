@@ -24,6 +24,8 @@ class Media3RoomPlayer(
 ) : PlayerAdapter, Closeable {
     private val handler = Handler(player.applicationLooper)
     private var current: QueueEntry? = null
+    private var latest: PlaybackTarget? = null
+    private var attempt = 0L
     private var generation = 0uL
     private var playing = false
     private var failed = false
@@ -44,26 +46,41 @@ class Media3RoomPlayer(
         failed = true
         runCatching { stop() }
         // App code may call RoomClient, so deliver errors outside its callback.
-        val entry = current
-        handler.post { if (!closed && current === entry && failed) onError("Cannot play this track") }
+        val id = attempt
+        handler.post { if (!closed && attempt == id && failed) onError("Cannot play this track") }
+    }
+
+    /** Resolve a failed entry once at its latest room position after access is restored. */
+    fun retry(): Boolean {
+        check(Looper.myLooper() == handler.looper)
+        val target = latest ?: return false
+        if (closed || !failed) return false
+        current = null
+        apply(target)
+        return !failed
     }
 
     override fun apply(target: PlaybackTarget?) {
         if (closed) return
+        latest = target
         try {
             if (target == null) {
                 current = null
+                failed = false
                 stop()
                 return
             }
             val previous = current
             val entry = target.current
             val replace = previous == null || previous.entryId != entry.entryId ||
-                previous.content.provider != entry.content.provider || previous.content.id != entry.content.id
+                previous.content.provider != entry.content.provider || previous.content.id != entry.content.id ||
+                previous.content.fingerprint?.algorithm != entry.content.fingerprint?.algorithm ||
+                !previous.content.fingerprint?.value.contentEquals(entry.content.fingerprint?.value)
             val align = target.seek && generation != target.generation
             generation = target.generation
             playing = target.state == PlaybackState.PLAYING && target.rate != 0u
             if (replace) {
+                attempt++
                 current = entry
                 failed = false
                 stop()

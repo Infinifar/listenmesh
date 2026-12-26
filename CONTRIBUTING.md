@@ -84,7 +84,10 @@ at that same commit. Leave the source overrides empty. The GitLab pipeline
 runs on branches. Pushing only a tag does not start it.
 
 To package an **older** release, choose a single packaging commit for
-both jobs and check out that commit locally. Set `tag` to the existing
+both jobs and check out that commit locally. The consumer tests must match
+the target SDK's API. For v0.1.3, use a branch at the [PR #29 merge](https://github.com/Infinifar/listenmesh/commit/f0b6b0b8db7607a631d82acdc5a6cf8dd2ef10a9)
+on both remotes. Later Android tests require the new Media3 stream factory.
+Set `tag` to the existing
 GitHub release tag. Mirror the tag into the GitLab test repository before
 starting the jobs. For example, with GitHub as `origin` and GitLab as
 `gitlab-rocky`, run the following commands without force-pushing.

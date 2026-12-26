@@ -1,7 +1,7 @@
 # Android playback with OpenSubsonic and Navidrome
 
 Use [RoomConnection](connection.md) to handle the WebSocket and timer with
-this MediaPlayer adapter. For an app using ExoPlayer, see [Media3](media3.md).
+this MediaPlayer adapter. For ExoPlayer, see [Media3 streaming](media3.md#stream-from-opensubsonic).
 The examples below also cover custom connections.
 ListenMesh carries the queue, playback state and room time. Each phone gets
 the audio directly from the music server using its own account.
@@ -148,9 +148,21 @@ python3 -B sdk/android/smoke.py --room-server target/debug/lmp
 ```
 
 The paired check runs MediaPlayer and ExoPlayer on separate emulators.
+Each uses a different test account on the [same fixture catalog](room_music.py)
+over an ADB loopback connection. A private song and a forbidden song check
+account permissions. A range read checks the WAV signature. The server
+withholds the final 512 KiB until both players advance beyond 1.2 seconds.
+Run the same check with `--aar` to verify the minified app.
 The guest suggests a queue entry after starting playback and another
 after the shared seek. The host waits for each confirmation before
-advancing the test. Omit `--room-server` for single-device checks only.
+advancing the test. After comparing paused positions, the host seeks near
+the end. Both players must render two successive entries of the same song
+in the correct order. They then switch roles in a fresh room. The previous
+host now joins after the new host has started playback.
+
+Set `NAVIDROME_BIN` to run these same checks against an
+[isolated Navidrome instance](../../docs/navidrome-fixture.md). Omit
+`--room-server` for single-device checks only.
 
 [PlayerSmoke.kt](app/src/main/kotlin/PlayerSmoke.kt) starts a loopback HTTP
 fixture with synthetic WAV tracks. It exercises both control paths, checks the form fields, verifies

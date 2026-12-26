@@ -10,6 +10,7 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
     @MainActor static var streams = 0
     @MainActor static var prefixServed = false
     @MainActor static var rangedSeek = false
+    @MainActor static var lastRange = "none"
     @MainActor static var blocked = 0
     @MainActor static var cancelled = 0
     @MainActor static var failure: String?
@@ -76,6 +77,7 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
               let range = request.value(forHTTPHeaderField: "Range"), range.hasPrefix("bytes=") else {
             return reject("Unexpected stream or unauthorized lookup")
         }
+        Self.lastRange = range
         let interval = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
         let total = Self.wave.count
         guard interval.count == 2, let start = Int(interval[0]), (0..<total).contains(start) else {
@@ -144,7 +146,9 @@ func checkStreaming() async throws {
             try await Task.sleep(nanoseconds: 25_000_000)
         }
         throw SmokeFailure("Timeout during \(name), requests \(LibraryFixture.lookups)/\(LibraryFixture.streams), " +
-                           "blocked \(LibraryFixture.blocked), time \(player.currentTime().seconds), " +
+                           "range \(LibraryFixture.lastRange), blocked \(LibraryFixture.blocked), " +
+                           "status \(player.currentItem?.status.rawValue ?? -1)/\(player.timeControlStatus.rawValue), " +
+                           "time \(player.currentTime().seconds), " +
                            "failure \(String(describing: adapter.failure))")
     }
     try await wait("denied access", 1, 0) { _ in adapter.failure == .itemFailed }

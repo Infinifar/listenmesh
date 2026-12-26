@@ -46,6 +46,8 @@ locally configured service and music library aliases.
 - **Music apps** — See the [OpenSubsonic adapter](web/opensubsonic.mjs),
   [Rust track mapping](docs/opensubsonic.md#rust-room-integration) and
   [two-user Navidrome walkthrough](docs/opensubsonic.md#try-it-with-navidrome).
+  See the [Android and iOS pairing guide](docs/opensubsonic.md#pair-an-android-player-and-an-iphone)
+  for the development SDK.
 - **Mobile** — [Download the precompiled SDKs and checksums](sdk/README.md#install-a-mobile-sdk).
   [Configure Gradle](sdk/README.md#android-aar) for Android API 23+ or
   [add the binary Swift package](sdk/README.md#ios-swift-package) in Xcode
