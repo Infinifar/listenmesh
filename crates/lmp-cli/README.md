@@ -181,7 +181,7 @@ and distinct private 32-byte binary tokens for two rooms, `demo` and `friends`.
 ./target/debug/lmp serve-node 127.0.0.1:4433 ./cluster alpha listenmesh.test ./pins/alpha.der \
   --wss-bind 127.0.0.1:8443 --wss-bind 127.0.0.1:9443 \
   --wss-origin https://player.example --wss-cert ./chain.pem --wss-key ./key.pem \
-  --room-token-file demo ./demo.bin --room-token-file friends ./friends.bin
+  --require-room-tokens --room-token-file demo ./demo.bin --room-token-file friends ./friends.bin
 ```
 
 The positional DER file still exports the native pin. The PEM files are
@@ -192,18 +192,26 @@ prints `wss=ip:port,ip:port` in argument order.
 
 Choose the same fresh-join policy on every node, including for rooms
 assigned to other owners. The policy applies to QUIC and all WSS ports.
+Only a node that can check a token may tell its holder that another node
+owns that room. A missing list entry on the wrong node stops discovery
+with an admission error. Replicating the list puts all nodes in one trust
+domain. Use separate catalogs and listener groups if they cannot share
+room secrets.
 
 - For private rooms, repeat `--room-token-file <room> <path>` once per
   permitted room. With any such option present, unlisted rooms refuse
-  both joins and resumes. Room names are exact UTF-8 IDs. Supply separate
-  32-byte random files. The CLI rejects repeated rooms, reused token bytes
+  both joins and resumes. Keep `--require-room-tokens` in the fixed
+  part of deployment scripts so an empty generated list stops startup.
+  For a literal option name or `--` as an ID, insert `--` before it,
+  for example `--room-token-file -- --state-dir ./private.bin`.
+  Room names are exact UTF-8 IDs. Supply separate 32-byte random files.
+  The CLI rejects repeated rooms, reused token bytes
   and combining this mode with `--join-token-file`. Give each client only
   its own room's file and use the usual `--join-token-file` on the client.
 - The legacy `--join-token-file <path>` on the **node** lets anyone with
   the shared token join every room that node serves.
-- Omitting both options opens all rooms to fresh joins. Check generated
-  startup commands for an accidentally empty list. Origin validation alone
-  cannot authenticate a native app.
+- Omitting all token options opens all rooms to fresh joins. Origin
+  validation alone cannot authenticate a native app.
 
 The node reads these files at startup. Restart to change the list or
 rotate tokens. Rotation preserves valid membership proofs in listed rooms.

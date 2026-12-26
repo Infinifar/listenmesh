@@ -44,7 +44,7 @@ const USAGE: &str = "Usage:
             [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
   lmp serve-node <bind-addr> <catalog-dir> <node> <tls-name> <certificate.der>
                  [--metrics-addr <addr>] [--max-rooms <count>]
-                 [--join-token-file <path> | --room-token-file <room> <path> ...]
+                 [--join-token-file <path> | [--require-room-tokens] --room-token-file <room> <path> ...]
                  [--udp-recv-buffer <bytes>] [--udp-recv-sockets <count>]
                  [--wss-bind <addr> ... --wss-origin <origin> --wss-cert <chain.pem> --wss-key <key.pem>]
                  [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
@@ -69,6 +69,7 @@ The first client becomes host. --track starts a local track in an empty queue.
 --output-buffer-ms requests an audio callback buffer duration.
 A join token file contains exactly 32 raw bytes.
 Repeat --room-token-file once per room to set distinct join tokens on a node.
+--require-room-tokens refuses to start a node without an explicit room list.
 --state-dir persists the room and TLS identity across server restarts.
 --checkpoint-revs bounds crash loss in revisions (default 16).
 --checkpoint-ms sets the write-behind interval (default 1000).
@@ -162,6 +163,7 @@ fn server_options(
 
     const TOKEN_CONFLICT: &str = "--room-token-file and --join-token-file are mutually exclusive";
 
+    let mut require_room_tokens = false;
     let mut options = ServerOptions::default();
     let mut has_checkpoint_option = false;
     let mut addresses = Vec::new();
@@ -174,6 +176,11 @@ fn server_options(
                 options.metrics_addr = Some(option_value(&mut args, &arg)?.parse()?)
             }
             "--join-token-file" => {
+                if require_room_tokens {
+                    return Err(
+                        "--require-room-tokens and --join-token-file are mutually exclusive".into(),
+                    );
+                }
                 if !options.room_token_files.is_empty() {
                     return Err(TOKEN_CONFLICT.into());
                 }
@@ -183,17 +190,37 @@ fn server_options(
                 return Err("serve-node uses its catalog directory for state".into());
             }
             "--state-dir" => options.state_dir = Some(option_value(&mut args, &arg)?.into()),
-            "--max-rooms" | "--udp-recv-buffer" | "--udp-recv-sockets" | "--wss-bind"
-            | "--wss-origin" | "--wss-cert" | "--wss-key" | "--room-token-file"
+            "--max-rooms"
+            | "--udp-recv-buffer"
+            | "--udp-recv-sockets"
+            | "--wss-bind"
+            | "--wss-origin"
+            | "--wss-cert"
+            | "--wss-key"
+            | "--room-token-file"
+            | "--require-room-tokens"
                 if mode != ServerMode::Node =>
             {
                 return Err(format!("{arg} requires serve-node").into());
+            }
+            "--require-room-tokens" => {
+                if options.join_token_file.is_some() {
+                    return Err(
+                        "--require-room-tokens and --join-token-file are mutually exclusive".into(),
+                    );
+                }
+                require_room_tokens = true;
             }
             "--room-token-file" => {
                 if options.join_token_file.is_some() {
                     return Err(TOKEN_CONFLICT.into());
                 }
-                let room = cluster::routed_room(option_value(&mut args, &arg)?)?;
+                let name = option_value(&mut args, &arg)?;
+                let room = cluster::routed_room(if name == "--" {
+                    value(&mut args, "literal room ID")?
+                } else {
+                    name
+                })?;
                 let Entry::Vacant(entry) = options.room_token_files.entry(room) else {
                     return Err("duplicate --room-token-file for the same room".into());
                 };
@@ -228,6 +255,9 @@ fn server_options(
             }
             _ => return Err(format!("unexpected server argument {arg}").into()),
         }
+    }
+    if require_room_tokens && options.room_token_files.is_empty() {
+        return Err("--require-room-tokens requires at least one --room-token-file".into());
     }
     match (origin, certificate, key) {
         (None, None, None) if addresses.is_empty() => {}
@@ -272,12 +302,32 @@ fn option_value(args: &mut impl Iterator<Item = String>, name: &str) -> AppResul
     // Only exact option names are reserved. Negative offsets and paths such as
     // --demo.wav are valid values. Use ./--audio for a file named --audio.
     match input.as_str() {
-        "--metrics-addr" | "--join-token-file" | "--room-token-file" | "--state-dir"
-        | "--max-rooms" | "--udp-recv-buffer" | "--udp-recv-sockets" | "--ws-only"
-        | "--checkpoint-revs" | "--wss-bind" | "--wss-origin" | "--wss-cert" | "--wss-key"
-        | "--checkpoint-ms" | "--audio" | "--wav" | "--reclaim-host" | "--output-device"
-        | "--output-offset-ms" | "--output-buffer-ms" | "--track" | "--seek-after"
-        | "--pause-after" | "--resume-after" | "--seconds" => Err(format!("missing {name}").into()),
+        "--metrics-addr"
+        | "--join-token-file"
+        | "--room-token-file"
+        | "--require-room-tokens"
+        | "--state-dir"
+        | "--max-rooms"
+        | "--udp-recv-buffer"
+        | "--udp-recv-sockets"
+        | "--ws-only"
+        | "--checkpoint-revs"
+        | "--wss-bind"
+        | "--wss-origin"
+        | "--wss-cert"
+        | "--wss-key"
+        | "--checkpoint-ms"
+        | "--audio"
+        | "--wav"
+        | "--reclaim-host"
+        | "--output-device"
+        | "--output-offset-ms"
+        | "--output-buffer-ms"
+        | "--track"
+        | "--seek-after"
+        | "--pause-after"
+        | "--resume-after"
+        | "--seconds" => Err(format!("missing {name}").into()),
         _ => Ok(input),
     }
 }
@@ -376,10 +426,10 @@ async fn read_join_token(path: Option<&Path>) -> AppResult<Option<MembershipSecr
     let Some(path) = path else {
         return Ok(None);
     };
-    Ok(Some(read_token_file(path).await?))
+    Ok(Some(read_token_file(path, "--join-token-file").await?))
 }
 
-async fn read_token_file(path: &Path) -> AppResult<MembershipSecret> {
+async fn read_token_file(path: &Path, flag: &str) -> AppResult<MembershipSecret> {
     let mut bytes = Vec::with_capacity(33);
     tokio::fs::File::open(path)
         .await?
@@ -388,7 +438,7 @@ async fn read_token_file(path: &Path) -> AppResult<MembershipSecret> {
         .await?;
     let secret = bytes
         .try_into()
-        .map_err(|_| "join token file must contain exactly 32 bytes")?;
+        .map_err(|_| format!("{flag} requires a file containing exactly 32 bytes"))?;
     Ok(MembershipSecret::new(secret))
 }
 
@@ -1023,6 +1073,11 @@ mod tests {
                 "--room-token-file",
                 "二",
                 "--second.token",
+                "--require-room-tokens",
+                "--room-token-file",
+                "--",
+                "--state-dir",
+                "third.token",
             ]
             .map(str::to_owned)
             .into_iter(),
@@ -1034,6 +1089,7 @@ mod tests {
             std::collections::HashMap::from([
                 (super::RoomId("room one".into()), "first.token".into()),
                 (super::RoomId("二".into()), "--second.token".into()),
+                (super::RoomId("--state-dir".into()), "third.token".into()),
             ])
         );
         Ok(())

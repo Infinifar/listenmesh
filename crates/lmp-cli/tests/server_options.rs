@@ -31,13 +31,48 @@ async fn commands_report_the_first_invalid_option() -> Result<(), Box<dyn Error>
     let cases = [
         (
             NODE,
+            "--require-room-tokens",
+            "--require-room-tokens requires at least one --room-token-file",
+        ),
+        (
+            NATIVE,
+            "--require-room-tokens",
+            "--require-room-tokens requires serve-node",
+        ),
+        (
+            NODE,
+            "--require-room-tokens --join-token-file a",
+            "--require-room-tokens and --join-token-file are mutually exclusive",
+        ),
+        (
+            NODE,
+            "--join-token-file a --require-room-tokens",
+            "--require-room-tokens and --join-token-file are mutually exclusive",
+        ),
+        (
+            NODE,
+            "--room-token-file a empty.bin",
+            "--room-token-file requires a file containing exactly 32 bytes",
+        ),
+        (
+            NODE,
+            "--room-token-file a long.bin",
+            "--room-token-file requires a file containing exactly 32 bytes",
+        ),
+        (
+            NODE,
+            "--join-token-file empty.bin",
+            "--join-token-file requires a file containing exactly 32 bytes",
+        ),
+        (
+            NODE,
             "--room-token-file a first.bin --room-token-file b second.bin",
             "each --room-token-file must contain a distinct token",
         ),
         (
             NODE,
             "--room-token-file a short.bin",
-            "join token file must contain exactly 32 bytes",
+            "--room-token-file requires a file containing exactly 32 bytes",
         ),
         (
             NATIVE,
@@ -183,6 +218,8 @@ async fn commands_report_the_first_invalid_option() -> Result<(), Box<dyn Error>
     std::fs::write(work.path().join("first.bin"), [7; 32])?;
     std::fs::write(work.path().join("second.bin"), [7; 32])?;
     std::fs::write(work.path().join("short.bin"), [7; 31])?;
+    std::fs::write(work.path().join("empty.bin"), [])?;
+    std::fs::write(work.path().join("long.bin"), [7; 33])?;
     for (command, flags, message) in cases {
         let output = timeout(
             Duration::from_secs(10),

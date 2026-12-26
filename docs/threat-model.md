@@ -54,6 +54,10 @@ burst of 32 and a refill of 16 per second.
   [room token list](../crates/lmp-cli/README.md#share-rooms-with-mobile-and-web-clients).
   A single node-wide token grants fresh admission to every room the node serves.
   Rotation alone leaves existing members' resume credentials valid.
+  Correct wrong-owner responses for protected rooms require each node to
+  have the complete list. Exposure of one node can therefore disclose fresh
+  admission credentials for rooms on every node in the catalog. Separate
+  trust domains need separate catalogs and credentials.
 - A room without an admission token is open to peers who can reach it. Peers
   behind one NAT share source budgets. A leaked token and several independent
   identities can still affect admission capacity and reported telemetry.

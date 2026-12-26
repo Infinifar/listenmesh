@@ -72,7 +72,7 @@ pub(crate) async fn node_command(mut args: impl Iterator<Item = String>) -> AppR
     let join_token = read_join_token(options.join_token_file.as_deref()).await?;
     let mut tokens = HashMap::new();
     for (room, path) in options.room_token_files {
-        let token = read_token_file(&path).await?;
+        let token = read_token_file(&path, "--room-token-file").await?;
         if tokens.values().any(|other| token.matches(other)) {
             return Err("each --room-token-file must contain a distinct token".into());
         }
