@@ -134,3 +134,62 @@ requested, then retries with another key. The fixture withholds seconds
 15–30 of a 60-second track while AVPlayer plays the beginning and seeks
 to second 45. The checks run against both source and binary SDKs and
 require no live music service.
+
+## Prepare the next item
+
+The development SDK lets the app opt into speculative loading on the main
+actor. Set `adapter.preloadsNextItem = true` if the listener permits additional
+media requests. The default is off. A resolver must return a fresh item with
+its own asset for every request, even for two copies of the same song.
+
+The adapter probes one next asset for playability, tracks and duration.
+AVFoundation controls how many bytes it needs. The item stays off the player
+and never reports readiness. The adapter reuses it only when the room promotes
+that exact queue entry. A failed or unavailable probe gets another resolution
+attempt on promotion. Replacing the hint, leaving, interrupting playback or
+setting `adapter.preloadsNextItem = false` cancels speculative work. Disable
+preloading before switching accounts or revoking access. Recreate the
+membership with the new account before playing more content.
+
+## Resume after an interruption
+
+The host app owns `AVAudioSession` and decides if background playback is
+permitted. Keep one interruption token per adapter. Forward session events
+to the main actor. The following example assumes the app already mapped
+the notification type and `.shouldResume` option.
+
+```swift
+@MainActor
+final class PlaybackInterruption {
+    private var token: UUID?
+
+    func began(_ adapter: AVRoomPlayer) {
+        token = adapter.suspendPlayback()
+    }
+
+    func ended(_ adapter: AVRoomPlayer, mayResume: Bool) throws {
+        guard mayResume, let current = token else { return }
+        try AVAudioSession.sharedInstance().setActive(true)
+        if adapter.resumePlayback(after: current) { token = nil }
+    }
+}
+```
+
+Call `began` on an incoming call or before suspending playback by local
+policy. Locking the screen alone does not require suspension if the app has
+permission to keep playing. When an interruption ends, check both the
+system's recommendation and the listener's intent. If either disallows a
+restart, retain the token until the user explicitly chooses to resume.
+For asynchronous audio-session activation, capture the token at the start
+of the attempt. A newer interruption invalidates it.
+
+Suspension detaches the decoder, returns no sample and leaves the room's
+timeline running independently. Reactivation waits for the next SDK tick
+to resolve the latest entry and align to its current position. A paused
+room stays paused. A media failure still requires an explicit retry. Leave
+the room if the account changes while playback is interrupted.
+
+The simulator tests invoke these lifecycle hooks directly. They check
+pending network cancellation, repeated songs, late callbacks, overlapping
+interruptions and alignment to a newer position. Real telephony, background
+entitlements, Bluetooth routing and speaker latency require device tests.

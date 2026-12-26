@@ -69,7 +69,7 @@ async function launch(pin, { sink } = {}) {
     return browser;
 }
 
-async function tcpOnly(address) {
+async function createRelay(address, withUdp = false) {
     const active = new Map();
     const proxy = createTcpServer(socket => {
         const target = connect(Number(address.split(":")[1]), "127.0.0.1");
@@ -83,11 +83,24 @@ async function tcpOnly(address) {
         target.on("close", () => socket.destroy());
         socket.pipe(target).pipe(socket);
     });
+    let url, cutUdp;
+    for (let attempt = 0; ; attempt++) {
+        proxy.listen(0, "127.0.0.1");
+        await once(proxy, "listening");
+        url = `https://127.0.0.1:${proxy.address().port}`;
+        if (!withUdp) break;
+        try {
+            cutUdp = await relayUdp(address, url);
+            break;
+        } catch (error) {
+            // The kernel only checked TCP availability when it chose this port.
+            await new Promise(resolve => proxy.close(resolve));
+            if (error.code !== "EADDRINUSE" || attempt >= 15) throw error;
+        }
+    }
     listeners.push(proxy);
-    proxy.listen(0, "127.0.0.1");
-    await once(proxy, "listening");
     return {
-        url: `https://127.0.0.1:${proxy.address().port}`,
+        url, cutUdp,
         drop: () => active.forEach((_, socket) => socket.destroy()),
         block() {
             const blocked = [...active];
@@ -115,7 +128,12 @@ async function relayUdp(address, url) {
         }
     });
     socket.bind(Number(new URL(url).port), "127.0.0.1");
-    await once(socket, "listening");
+    try {
+        await once(socket, "listening");
+    } catch (error) {
+        socket.close();
+        throw error;
+    }
     listeners.push(socket);
     return () => { forwarding = false; };
 }
@@ -149,7 +167,7 @@ async function joinPeer(page, expected) {
 }
 
 async function rejectForeignOrigin(browser, origin, serverUrl, hash) {
-    const foreign = await tcpOnly(new URL(origin).host);
+    const foreign = await createRelay(new URL(origin).host);
     const page = await browser.newPage();
     try {
         await page.goto(foreign.url.replace(/^https:/, "http:"));
@@ -183,7 +201,7 @@ async function rejectForeignOrigin(browser, origin, serverUrl, hash) {
 
 async function negotiation(origin, pin, hash) {
     const dual = await serve(origin, "dual");
-    const relay = await tcpOnly(dual.address);
+    const relay = await createRelay(dual.address);
     const transportBrowser = await launch(pin);
     const socketBrowser = await launch(pin);
     const hostPeer = await preparePeer(transportBrowser, origin, dual.url, hash);
@@ -259,9 +277,9 @@ function playbackSample(page) {
 
 async function liveFallback(origin, pin, hash) {
     const server = await serve(origin, "live-fallback");
-    const hostRelay = await tcpOnly(server.address);
-    const guestRelay = await tcpOnly(server.address);
-    const cutUdp = await relayUdp(server.address, guestRelay.url);
+    const hostRelay = await createRelay(server.address);
+    const guestRelay = await createRelay(server.address, true);
+    const { cutUdp } = guestRelay;
     const browser = await launch(pin);
     const hostPeer = await preparePeer(browser, origin, hostRelay.url, hash);
     const guestPeer = await preparePeer(browser, origin, guestRelay.url, hash);
@@ -531,9 +549,8 @@ async function playback(origin, pin, hash) {
     let guestUrl = server.url;
     let cutUdp;
     if (audioFallback) {
-        hostUrl = (await tcpOnly(server.address)).url;
-        guestUrl = (await tcpOnly(server.address)).url;
-        cutUdp = await relayUdp(server.address, guestUrl);
+        hostUrl = (await createRelay(server.address)).url;
+        ({ url: guestUrl, cutUdp } = await createRelay(server.address, true));
     }
     const sink = `listenmesh_browser_${process.pid}`;
     modules.push(pulse("load-module", "module-null-sink", `sink_name=${sink}`, "rate=48000", "channels=2",

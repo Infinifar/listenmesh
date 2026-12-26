@@ -7,6 +7,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import io.github.infinifar.listenmesh.*
 import io.github.infinifar.listenmesh.example.Media3RoomPlayer
 import io.github.infinifar.listenmesh.example.OpenSubsonicAccount
@@ -70,7 +71,149 @@ private fun checkMedia3Streams() {
     }
 }
 
+private fun checkPreloading(app: Instrumentation) {
+    FixtureServer().use { server ->
+        val account = OpenSubsonicAccount(server.url, "test", "test-key")
+        val primary = OpenSubsonicMedia3(account)
+        val secondary = OpenSubsonicMedia3(account)
+        lateinit var first: ExoPlayer
+        lateinit var second: ExoPlayer
+        lateinit var adapter: Media3RoomPlayer
+        val head = QueueEntry(11uL, account.reference("two"), null)
+        val blocked = QueueEntry(12uL, account.reference("blocked"), null)
+        val repeat = head.copy(entryId = 13uL)
+        val restricted = QueueEntry(14uL, account.reference("one"), null)
+        val paused = PlaybackTarget(1uL, head, blocked, PlaybackState.PAUSED, 0uL, 0u, 0u, true)
+        val playing = paused.copy(generation = 2uL, next = repeat, state = PlaybackState.PLAYING,
+            nominalRate = 1_000_000u, rate = 1_000_000u, seek = false)
+        val cancelled = mutableListOf<ExoPlayer>()
+        val resolved = mutableListOf<String>()
+        var allowed = false
+        var errors = 0
+        fun await(label: String, condition: () -> Boolean) {
+            val deadline = SystemClock.elapsedRealtime() + 8_000
+            while (SystemClock.elapsedRealtime() < deadline) {
+                var done = false
+                app.runOnMainSync { done = condition() }
+                check(errors == 0) { "Unexpected playback failure during $label" }
+                if (done) return
+                SystemClock.sleep(20)
+            }
+            error("Timeout waiting for Media3 $label")
+        }
+
+        app.runOnMainSync {
+            fun engine(streams: OpenSubsonicMedia3) = ExoPlayer.Builder(app.targetContext)
+                .setMediaSourceFactory(DefaultMediaSourceFactory(streams)).build()
+            first = engine(primary)
+            second = engine(secondary)
+            check(runCatching {
+                Media3RoomPlayer.withPreloading(first, first, resolve = primary::mediaItem)
+            }.exceptionOrNull() is IllegalArgumentException)
+            adapter = Media3RoomPlayer.withPreloading(first, second, onError = { errors++ },
+                cancelLoad = {
+                    cancelled.add(it)
+                    (if (it === first) primary else secondary).cancelPending()
+                }) { content ->
+                resolved.add(content.id)
+                if (content.id == "one" && !allowed) null else primary.mediaItem(content)
+            }
+            adapter.apply(paused)
+        }
+        try {
+            check(server.awaitingHeaders.await(6, TimeUnit.SECONDS))
+            await("head ready while standby blocked") {
+                adapter.sample()?.ready == true && !second.playWhenReady && second.mediaItemCount == 1
+            }
+            app.runOnMainSync {
+                adapter.apply(paused.copy(next = repeat))
+                check(cancelled == listOf(second))
+            }
+            await("replacement before blocked response") {
+                second.playbackState == Player.STATE_READY && !second.playWhenReady &&
+                    adapter.activePlayer === first && resolved == listOf("two", "blocked", "two")
+            }
+            server.finishStream.countDown()
+            app.runOnMainSync {
+                adapter.apply(paused.copy(next = null))
+                check(second.mediaItemCount == 0 && cancelled == listOf(second, second))
+                adapter.apply(playing)
+            }
+            await("preloaded duplicate") {
+                first.isPlaying && second.playbackState == Player.STATE_READY && !second.playWhenReady
+            }
+            app.runOnMainSync {
+                adapter.setInterrupted(true)
+                adapter.apply(playing.copy(positionMs = 700uL))
+                check(adapter.sample() == null && !first.playWhenReady && second.mediaItemCount == 0)
+                adapter.setInterrupted(false)
+                check(!first.playWhenReady && adapter.sample() == null)
+                adapter.apply(paused.copy(generation = 3uL, positionMs = 900uL, next = repeat, seek = false))
+            }
+            await("room paused during focus loss") {
+                val sample = adapter.sample()
+                sample?.ready == true && sample.positionMs in 850uL..950uL && !first.playWhenReady &&
+                    second.playbackState == Player.STATE_READY && !second.playWhenReady
+            }
+            app.runOnMainSync {
+                adapter.apply(playing.copy(generation = 4uL, positionMs = 1_300uL, seek = true))
+            }
+            await("reconnect seek") {
+                val sample = adapter.sample()
+                sample?.generation == 4uL && sample.positionMs >= 1_250uL && first.isPlaying
+            }
+            await("natural end before room promotion") {
+                adapter.sample()?.ended == true && adapter.activePlayer === first && !second.playWhenReady
+            }
+            app.runOnMainSync {
+                val before = resolved.size
+                val promoted = paused.copy(generation = 5uL, current = repeat, next = restricted, positionMs = 200uL)
+                adapter.apply(promoted)
+                adapter.apply(promoted)
+                check(adapter.activePlayer === second && resolved.drop(before) == listOf("one"))
+                check(first.mediaItemCount == 0 && !first.playWhenReady)
+            }
+            await("authorized duplicate promotion") {
+                val sample = adapter.sample()
+                sample?.ready == true && sample.generation == 5uL && !sample.ended &&
+                    sample.positionMs in 150uL..250uL
+            }
+            app.runOnMainSync {
+                allowed = true
+                val promote = paused.copy(generation = 6uL, current = restricted, next = repeat)
+                adapter.apply(promote)
+                adapter.apply(promote)
+                check(resolved.count { it == "one" } == 2)
+            }
+            await("retry a failed preload on promotion") {
+                adapter.sample()?.ready == true && first.playbackState == Player.STATE_READY
+            }
+            app.runOnMainSync {
+                // A resolver failure posts an error. Replace that entry before
+                // the handler runs: the stale error must not reach the new head.
+                val foreign = head.copy(content = head.content.copy(provider = "opensubsonic:elsewhere"))
+                adapter.apply(paused.copy(generation = 7uL, current = foreign, next = null))
+                adapter.apply(paused.copy(generation = 8uL, current = repeat, next = null))
+            }
+            await("replacement ignores stale failure") {
+                val sample = adapter.sample()
+                sample?.ready == true && sample.generation == 8uL && !sample.ended
+            }
+        } finally {
+            app.runOnMainSync {
+                adapter.close()
+                check(listOf(first, second).all { !it.playWhenReady && it.mediaItemCount == 0 })
+                primary.close()
+                secondary.close()
+                first.release()
+                second.release()
+            }
+        }
+    }
+}
+
 internal fun runMedia3Smoke(app: Instrumentation) {
+    checkPreloading(app)
     checkMedia3Streams()
     // Two seconds of silent PCM give the real decoder a seekable local source.
     val file = File.createTempFile("listenmesh-", ".wav", app.targetContext.cacheDir)

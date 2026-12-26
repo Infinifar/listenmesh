@@ -18,6 +18,15 @@ public final class AVRoomPlayer: PlayerAdapter {
     public var onFailure: ((QueueEntry, Failure) -> Void)?
     public private(set) var failure: Failure?
 
+    /// Opt in to probing one next item. Supply an independent asset per
+    /// resolution. Turn this off to cancel a pending probe immediately.
+    public var preloadsNextItem = false {
+        didSet { if !preloadsNextItem { preload = nil } }
+    }
+
+    private var preload: AVItemPreload?
+    private var interruption: UUID?
+    private var awaitingTarget = false
     private var player: AVPlayer
     private let resolve: (Content) -> AVPlayerItem?
     private var target: PlaybackTarget?
@@ -44,12 +53,37 @@ public final class AVRoomPlayer: PlayerAdapter {
         MainActor.assumeIsolated { measurement() }
     }
 
+    /// Stop local output during a call or when the app loses playback
+    /// permission. The room continues independently. Keep the returned token
+    /// for the corresponding reactivation, replacing any earlier token.
+    public func suspendPlayback() -> UUID {
+        let token = UUID()
+        interruption = token
+        awaitingTarget = false
+        preload = nil
+        invalidate()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        return token
+    }
+
+    /// Call after the app has successfully reactivated its audio session.
+    /// Only a fresh target may restart playback, even for the same generation.
+    @discardableResult
+    public func resumePlayback(after token: UUID) -> Bool {
+        guard interruption == token else { return false }
+        interruption = nil
+        awaitingTarget = true
+        return true
+    }
+
     /// Resolve the failed entry again at its latest room position. Supply a
     /// new, dedicated AVPlayer if the engine itself failed. Returns true when
     /// a retry was started. Readiness is still reported through sample().
     @discardableResult
     public func retry(replacingPlayer replacement: AVPlayer? = nil) -> Bool {
-        guard failure != nil, let current = target, (replacement ?? player).status != .failed else {
+        guard interruption == nil, !awaitingTarget,
+              failure != nil, let current = target, (replacement ?? player).status != .failed else {
             return false
         }
         if let replacement { player = replacement }
@@ -70,6 +104,7 @@ public final class AVRoomPlayer: PlayerAdapter {
     private func fail(_ reason: Failure) {
         guard failure == nil, let entry = target?.current else { return }
         failure = reason
+        preload = nil
         invalidate()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -102,35 +137,58 @@ public final class AVRoomPlayer: PlayerAdapter {
         })
     }
 
+    private func prepareNext(_ next: PlaybackTarget) {
+        guard preloadsNextItem, failure == nil, let entry = next.next, entry != next.current else {
+            preload = nil
+            return
+        }
+        guard preload?.entry != entry else { return }
+        preload = nil
+        let candidate = resolve(entry.content)
+        // Never let cancellation affect an asset already used by the head.
+        let separate = candidate?.asset !== player.currentItem?.asset
+        preload = AVItemPreload(entry: entry, item: separate ? candidate : nil)
+    }
+
     private func load(_ next: PlaybackTarget) {
         invalidate()
         failure = nil
         player.pause()
         guard player.status != .failed else { return fail(.playerFailed) }
-        guard let item = resolve(next.current.content) else { return fail(.unavailable) }
+        let prepared = preload?.take(next.current)
+        preload = nil
+        guard let item = prepared ?? resolve(next.current.content) else { return fail(.unavailable) }
         needsSeek = true
         observe(item)
         player.replaceCurrentItem(with: item)
         render()
+        prepareNext(next)
     }
 
     private func accept(_ next: PlaybackTarget?) {
         let previous = target
         target = next
         guard let next else {
+            preload = nil
+            awaitingTarget = false
             invalidate()
             failure = nil
             player.pause()
             player.replaceCurrentItem(with: nil)
             return
         }
-        if previous?.current != next.current {
-            load(next)
-            return
-        }
+        let changed = previous?.current != next.current
+        if changed { failure = nil }
+        guard interruption == nil else { return }
+        let reload = changed || awaitingTarget
+        awaitingTarget = false
         // A play, pause or rate change can update the retry position, but
         // must never re-open a failed stream on each tick.
         guard failure == nil else { return }
+        if reload {
+            load(next)
+            return
+        }
         if previous?.generation != next.generation {
             let align = needsSeek || seeking || ended || next.seek
             invalidate()
@@ -138,12 +196,13 @@ public final class AVRoomPlayer: PlayerAdapter {
             if let item = player.currentItem { observe(item) }
         }
         render()
+        prepareNext(next)
     }
 
     // Both sample and apply run on every SDK tick. Check status before the
     // sample so a load failure cannot be interpreted as a natural end.
     private func checkedItem() -> AVPlayerItem? {
-        guard failure == nil, target != nil else { return nil }
+        guard interruption == nil, !awaitingTarget, failure == nil, target != nil else { return nil }
         if player.status == .failed {
             fail(.playerFailed)
             return nil

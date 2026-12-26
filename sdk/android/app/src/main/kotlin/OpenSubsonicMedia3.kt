@@ -32,13 +32,16 @@ class OpenSubsonicMedia3(private val account: OpenSubsonicAccount) : DataSource.
 
     override fun createDataSource(): DataSource = Source()
 
+    /** Cancel this engine's outstanding requests while keeping its factory reusable. */
+    fun cancelPending() {
+        val transfers = synchronized(active) { active.toList() }
+        transfers.forEach { it.cancel() }
+    }
+
     /** Cancel pending metadata and audio requests when a membership ends. */
     override fun close() {
-        val transfers = synchronized(active) {
-            closed = true
-            active.toList()
-        }
-        transfers.forEach { it.cancel() }
+        synchronized(active) { closed = true }
+        cancelPending()
     }
 
     private inner class Source : BaseDataSource(true) {

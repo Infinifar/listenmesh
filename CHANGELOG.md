@@ -14,6 +14,9 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 - Media3 and AVPlayer can stream OpenSubsonic tracks using each local
   account. New tests cover permissions, cancellation, range requests,
   late joins and repeated tracks with a [Navidrome fixture](docs/navidrome-fixture.md).
+- Media3 and AVPlayer now support optional next-track preparation and
+  explicit interruption recovery. The two-Android test drops the guest's
+  room connection and checks identity and position after reconnecting.
 
 ### Changed
 

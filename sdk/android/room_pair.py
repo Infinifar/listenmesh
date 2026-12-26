@@ -59,8 +59,10 @@ def session(cli, devices, apk, package, work, output, env, background, solo=None
             print(f"{backend} dual-account streams, withheld tails, byte range and access checks passed")
         if {first[0], second[0]} != {"host", "guest"} or abs(first[1] - second[1]) > 250:
             raise ValueError(f"Room roles or paused positions disagree: {first}, {second}")
+        if any((role == "guest") != (recovered > 0) for role, _, recovered in (first, second)):
+            raise ValueError(f"Guest failed to recover: {first}, {second}")
         mode = "late join" if solo else "joint start"
-        print(f"Paired WSS playback and seek passed, MediaPlayer {first}, ExoPlayer {second} (ms), "
+        print(f"Paired WSS playback and seek passed, MediaPlayer {first}, ExoPlayer {second} (role, paused ms, recovery ms), "
               f"{mode}, natural end and repeated track", flush=True)
         return devices[0] if first[0] == "guest" else devices[1]
 
@@ -80,10 +82,10 @@ def run_device(adb, apk, package, port, output, env, music_port, solo=False):
             device("shell", "am", "instrument", "-w", "-e", "pair", "solo" if solo else "true",
                    f"{package}/.SdkInstrumentation")
             report = log.read_text(encoding="utf-8")
-            completed = re.search(r"INSTRUMENTATION_RESULT: pair=(host|guest) (\d+)", report)
+            completed = re.search(r"INSTRUMENTATION_RESULT: pair=(host|guest) (\d+) (\d+)", report)
             if not completed or "INSTRUMENTATION_CODE: -1" not in report.splitlines():
                 raise ValueError(f"Room pair verification failed on {adb[-1]}:\n{report}")
-            return completed[1], int(completed[2])
+            return completed[1], int(completed[2]), int(completed[3])
         finally:
             # Try every cleanup operation even when a device goes offline.
             cleanup = [(("reverse", "--remove", f"tcp:{local}"), 15) for local in forwards]

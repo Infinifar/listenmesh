@@ -39,6 +39,11 @@ final class SmokeSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 try await checkStreaming()
                 report += "\nAVPlayer passed authenticated streaming, denial, retry and ranged seek"
                 #endif
+                #if LISTENMESH_AV_LIFECYCLE
+                checkpoint("preloading and interruption")
+                try await checkPlaybackLifecycle()
+                report += "\nAVPlayer passed preloading, cancellation and interruption recovery"
+                #endif
                 result = report
             } catch {
                 result = "Swift smoke failed: \(error)"
