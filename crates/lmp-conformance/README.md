@@ -306,3 +306,29 @@ inconsistent transports, identities and room mixes. Supply `--transport`
 to require a specific mode. Legacy CSVs are treated as QUIC.
 
 Licensed under either of MIT or Apache-2.0 at your option.
+
+### Optional Linux resource sampling
+
+Run the coordinator through `capacity_metrics.py collect` with the new
+output directory first. Pass the remaining `capacity_local.py` arguments
+after `--`. The coordinator still validates and caps the load. The sampler
+writes a sibling CSV and prints the JSON summary after the latency report.
+Use `summary` to repeat the analysis without launching any processes.
+
+```sh
+python3.11 -B crates/lmp-conformance/capacity_metrics.py collect target/observed \
+  --interval-ms 1000 -- --transport mixed --rooms 2 --members 4 \
+  --rounds 3 --round-ms 10000 --max-connections 8
+python3.11 -B crates/lmp-conformance/capacity_metrics.py summary target/observed
+```
+
+Keep `target/observed.metrics.csv` next to the run directory. Only the
+first and last samples **inside** the scheduled monotonic interval bound
+the CPU and counter deltas. Compare `sampled_s` with `scheduled_s` and
+allow at least two samples. The worker values sum all generators. Combined
+peak RSS uses simultaneous samples. UDP drops come from the participant
+socket inodes recorded after admission. The receive queue peak is the
+largest sampled value on a single node socket. Older address-filtered
+CSVs are labeled separately. TCP deltas cover all traffic in the network
+namespace, including unrelated activity. Admission retries come from
+each worker's readiness line, outside the measured latency interval.

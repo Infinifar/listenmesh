@@ -87,6 +87,7 @@ jobs:
       - run: python3 -B crates/lmp-conformance/validate.py
       - run: python3 -B crates/lmp-conformance/test_capacity_report.py
       - run: python3 -B crates/lmp-conformance/test_capacity_local.py
+      - run: python3 -B crates/lmp-conformance/test_capacity_metrics.py
       - run: python3 -B tools/test_m3_chaos.py
       - run: python3 -B tools/test_m2_check.py
       - run: python3 -B tools/test_stage_mobile_sdk.py

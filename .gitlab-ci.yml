@@ -30,6 +30,7 @@ linux-tests:
     - python3.11 -B crates/lmp-conformance/validate.py
     - python3.11 -B crates/lmp-conformance/test_capacity_report.py
     - python3.11 -B crates/lmp-conformance/test_capacity_local.py
+    - python3.11 -B crates/lmp-conformance/test_capacity_metrics.py
     - python3.11 -B tools/test_package_cli.py
     - python3.11 -B tools/test_prepare_release.py
     - python3.11 -B tools/test_stage_mobile_sdk.py
