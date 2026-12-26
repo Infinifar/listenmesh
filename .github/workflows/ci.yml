@@ -136,8 +136,15 @@ jobs:
           printf '%s  %s\n' 7cc140e76daf416a0424a5557f99afd7ca89ebd463ea1101261e3e01c33e75cd "$RUNNER_TEMP/kotlin.zip" | sha256sum --check
           unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
-          curl --fail --location --silent --show-error --retry 2 \
-            -o "$RUNNER_TEMP/jna.jar" https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar
+          jna=net/java/dev/jna/jna/5.18.1/jna-5.18.1.jar
+          # Some shared runners hit HTTP 429 on Maven Central. Both sources
+          # must deliver the same pinned bytes before any JVM can use them.
+          download_jna() {
+            curl --fail --location --proto '=https' --silent --show-error --retry 2 \
+              --max-time 60 -o "$RUNNER_TEMP/jna.jar" "$1/$jna"
+          }
+          download_jna https://repo.maven.apache.org/maven2 || \
+            download_jna https://maven-central.storage-download.googleapis.com/maven2
           printf '%s  %s\n' 260c4b1e22b1db9e110ee441c4f13ce115f841fa48c41d78750986214b395557 "$RUNNER_TEMP/jna.jar" | sha256sum --check
       - name: Build host SDKs and the iOS Swift package
         run: |

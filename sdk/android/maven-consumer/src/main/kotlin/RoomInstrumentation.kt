@@ -21,8 +21,8 @@ import javax.net.ssl.X509TrustManager
 import kotlin.math.abs
 import okhttp3.OkHttpClient
 
-// Only the test WSS connection uses this factory. Closing its actual TCP
-// socket exercises the SDK's normal failure callback and membership recovery.
+// Only the test WSS connection uses this factory. Injecting TCP EOF
+// exercises the SDK's normal failure callback and membership recovery.
 private class RoomSockets : SocketFactory() {
     @Volatile var latest: Socket? = null
     override fun createSocket() = Socket().also { latest = it }
@@ -109,8 +109,8 @@ class RoomInstrumentation : Instrumentation() {
             while (SystemClock.elapsedRealtime() < deadline) {
                 var interrupt: Socket? = null
                 onMain {
-                    check(failure == null) { "Failure during $stage: $failure" }
                     val client = room.client
+                    check(failure == null) { "Failure during $stage (${client.status()}, $statuses): $failure" }
                     if (client.status() != RoomStatus.JOINED) return@onMain
                     val state = client.snapshot() ?: return@onMain
                     check(state.host == room.clientId && state.members.size == 1)
@@ -141,6 +141,7 @@ class RoomInstrumentation : Instrumentation() {
                         "reconnect" -> if (RoomStatus.RECONNECTING in statuses &&
                             statuses.count { it == RoomStatus.JOINED } == 2 && sockets.latest !== cut &&
                             ready && engine.isPlaying && ms >= cutAt + 500 && client.canControl()) {
+                            check(checkNotNull(cut).isClosed) { "Old room socket survived reconnect" }
                             check(state.queue.single().content == track)
                             resumedAt = ms
                             client.pause()
@@ -152,7 +153,11 @@ class RoomInstrumentation : Instrumentation() {
                         }
                     }
                 }
-                interrupt?.close()
+                // Inject EOF on the read side. Closing both directions here
+                // can also reject a concurrent clock probe before the SDK's
+                // disconnect callback, especially in the original 0.1.3 AAR.
+                // OkHttp must tear down the old socket and open a new one.
+                interrupt?.shutdownInput()
                 if (pausedAt > 0) {
                     check(saved.edit().putInt("step", step + 1).putLong("paused", pausedAt).commit())
                     return "$version $step $previous $cutAt $resumedAt $pausedAt"
