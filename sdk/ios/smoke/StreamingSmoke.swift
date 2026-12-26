@@ -7,7 +7,11 @@ import ListenMesh
 // AVPlayer with synthetic Navidrome responses, including incomplete reads.
 private final class LibraryFixture: URLProtocol, @unchecked Sendable {
     private static let queue = DispatchQueue(label: "org.listenmesh.fixture")
+    // Bind each response to the request path so late callbacks from one
+    // item cannot accidentally exercise the next item's test case.
+    enum Mode: String, Hashable { case music, unsatisfiable, shifted, truncated, whole, held }
     struct Observations {
+        var served = Set<Mode>()
         var lookups = 0
         var streams = 0
         var prefixServed = false
@@ -20,6 +24,7 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
     private static var observations = Observations()
     static var snapshot: Observations { queue.sync { observations } }
     private static let wave = silentWave(seconds: 60)
+    private static let shortWave = silentWave(seconds: 4)
     private var stopped = false
     private var waiting = false
 
@@ -60,6 +65,7 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
     private func serve() {
         guard !stopped else { return }
         guard let url = request.url, url.scheme == "https", url.host == "music.invalid",
+              let base = url.path.split(separator: "/").first, let mode = Mode(rawValue: String(base)),
               url.query == nil, url.user == nil, url.password == nil, request.httpMethod == "POST",
               request.value(forHTTPHeaderField: "Content-Type") == "application/x-www-form-urlencoded",
               let fields = form()?.components(separatedBy: "&"), fields.contains("id=song-42"),
@@ -67,7 +73,7 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
             return reject("Unexpected music request or credential encoding")
         }
         let denied = fields.contains("apiKey=expired")
-        if url.path == "/music/rest/getSong.view" {
+        if url.path == "/\(mode.rawValue)/rest/getSong.view" {
             Self.observations.lookups += 1
             let result = denied ? #"{"status":"failed","error":{"code":70}}"#
                                 : #"{"status":"ok","song":{"id":"song-42","suffix":"wav"}}"#
@@ -76,18 +82,43 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
             return
         }
         Self.observations.streams += 1
-        guard url.path == "/music/rest/stream.view", !denied, fields.contains("format=raw"),
+        guard url.path == "/\(mode.rawValue)/rest/stream.view", !denied, fields.contains("format=raw"),
               let range = request.value(forHTTPHeaderField: "Range"), range.hasPrefix("bytes=") else {
             return reject("Unexpected stream or unauthorized lookup")
         }
         Self.observations.lastRange = range
         let interval = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
-        let total = Self.wave.count
+        let wave = mode == .music ? Self.wave : Self.shortWave
+        let total = wave.count
         guard interval.count == 2, let start = Int(interval[0]), (0..<total).contains(start) else {
             return reject("Invalid byte range")
         }
         let last = min(total - 1, Int(interval[1]) ?? (total - 1))
         guard last >= start else { return reject("Inverted byte range") }
+        var headers = [
+            "Content-Type": "audio/x-wav", "Content-Length": String(last - start + 1),
+            "Content-Range": "bytes \(start)-\(last)/\(total)", "Accept-Ranges": "bytes",
+        ]
+        Self.observations.served.insert(mode)
+        switch mode {
+        case .unsatisfiable:
+            return reply(url, 416, ["Content-Range": "bytes */\(total)", "Content-Length": "0"], Data())
+        case .shifted:
+            // Valid WAV bytes but the response claims a different interval.
+            headers["Content-Range"] = "bytes \(start + 1)-\(last + 1)/\(total + 1)"
+            return reply(url, 206, headers, wave.subdata(in: start..<(last + 1)))
+        case .truncated:
+            // Correct range headers, then EOF before completing the request.
+            return reply(url, 206, headers, wave.subdata(in: start..<min(last, start + 8)))
+        case .whole:
+            return reply(url, 200, ["Content-Type": "audio/x-wav", "Content-Length": String(total)], wave)
+        case .held:
+            waiting = true
+            Self.observations.blocked += 1
+            return
+        case .music:
+            break
+        }
         // Withhold seconds 15–30 even if the initial request covers the entire
         // file. Seeking to second 45 requires an independent range request.
         let prefix = 44 + 15 * 88_200
@@ -98,11 +129,7 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
         }
         if start < prefix && limit > 44 { Self.observations.prefixServed = true }
         if start >= 44 + 30 * 88_200 { Self.observations.rangedSeek = true }
-        let headers = [
-            "Content-Type": "audio/x-wav", "Content-Length": String(last - start + 1),
-            "Content-Range": "bytes \(start)-\(last)/\(total)", "Accept-Ranges": "bytes",
-        ]
-        reply(url, 206, headers, Self.wave.subdata(in: start..<limit))
+        reply(url, 206, headers, wave.subdata(in: start..<limit))
     }
 
     private func reply(_ url: URL, _ status: Int, _ headers: [String: String], _ data: Data) {
@@ -116,8 +143,8 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
 
 @MainActor
 func checkStreaming() async throws {
-    func library(_ key: String) throws -> OpenSubsonicAccount {
-        try OpenSubsonicAccount(server: "https://music.invalid/music", library: "home",
+    func library(_ key: String, mode: LibraryFixture.Mode = .music) throws -> OpenSubsonicAccount {
+        try OpenSubsonicAccount(server: "https://music.invalid/\(mode.rawValue)", library: "home",
                                 apiKey: key, protocolClasses: [LibraryFixture.self])
     }
     var account = try library("expired")
@@ -157,6 +184,13 @@ func checkStreaming() async throws {
     try await wait("denied access", 1, 0) { _ in adapter.failure == .itemFailed }
     try check(LibraryFixture.snapshot.lookups > 0 && LibraryFixture.snapshot.streams == 0 && adapter.sample() == nil,
               "A failed getSong response was allowed to stream")
+    for mode in [LibraryFixture.Mode.unsatisfiable, .shifted, .truncated] {
+        account = try library("music+&=%", mode: mode)
+        try check(adapter.retry(), "Cannot retry against the range fixture")
+        try await wait("range rejection \(mode.rawValue)", 1, 0) { _ in adapter.failure == .itemFailed }
+        try check(LibraryFixture.snapshot.served.contains(mode) && adapter.sample() == nil &&
+                  player.currentItem == nil, "Invalid range response escaped the loader")
+    }
     account = try library("music+&=%")
     try check(adapter.retry(), "Cannot retry after replacing the account")
     try await wait("streamed playback", 1, 0) { sample in
@@ -175,5 +209,31 @@ func checkStreaming() async throws {
     }
     try check(player.currentItem == nil && LibraryFixture.snapshot.blocked == LibraryFixture.snapshot.cancelled,
               "Incomplete range request survived leaving the room")
+
+    account = try library("music+&=%", mode: .whole)
+    try await wait("known-length 200 fallback", 3, 0) {
+        $0?.ready == true && ($0?.positionMs ?? 0) > 300
+    }
+    try check(LibraryFixture.snapshot.served.contains(.whole), "Full-file fallback did not load")
+    adapter.apply(target: nil)
+
+    #if LISTENMESH_AV_LIFECYCLE
+    account = try library("music+&=%", mode: .held)
+    try await wait("active stream awaiting headers", 4, 0) { _ in
+        let observed = LibraryFixture.snapshot
+        return observed.served.contains(.held) && observed.blocked > observed.cancelled
+    }
+    let interruption = adapter.suspendPlayback()
+    let cancelledBy = ProcessInfo.processInfo.systemUptime + 3
+    while LibraryFixture.snapshot.blocked > LibraryFixture.snapshot.cancelled &&
+            ProcessInfo.processInfo.systemUptime < cancelledBy {
+        try await Task.sleep(nanoseconds: 25_000_000)
+    }
+    let observed = LibraryFixture.snapshot
+    try check(observed.cancelled == observed.blocked && player.currentItem == nil &&
+              adapter.sample() == nil && adapter.failure == nil, "Active stream survived interruption")
+    try check(adapter.resumePlayback(after: interruption) && player.currentItem == nil,
+              "Interrupted stream restarted before a fresh target")
+    #endif
 }
 #endif

@@ -23,12 +23,28 @@ func checkPlaybackLifecycle() async throws {
                                           apiKey: "fixture", protocolClasses: [HeldProbe.self])
     let song = try account.reference(songID: "song-42")
     let pending = try account.reference(songID: "held")
-    let player = AVPlayer()
+    var player = AVPlayer()
     player.isMuted = true
     var items = [AVPlayerItem]()
     var missing = 0
+    var probes = 0
+    var failedProbe: AVPlayerItem?
+    var heldResolutions = 0
+    weak var heldItem: AVPlayerItem?
     let adapter = AVRoomPlayer(player: player) { track in
-        if track.id == pending.id { return account.item(for: track) }
+        if track.id == pending.id {
+            heldResolutions += 1
+            let item = account.item(for: track)
+            heldItem = item
+            return item
+        }
+        if track.id == "unplayable" {
+            probes += 1
+            if probes == 1 {
+                failedProbe = AVPlayerItem(url: wave.appendingPathExtension("missing.wav"))
+                return failedProbe
+            }
+        }
         if track.id == "missing" {
             missing += 1
             if missing == 1 { return nil }
@@ -123,6 +139,55 @@ func checkPlaybackLifecycle() async throws {
     try await wait(another, "second pending preload") { _ in HeldProbe.started > priorProbes }
     adapter.preloadsNextItem = false
     try await wait(another, "disabling prefetch") { _ in HeldProbe.cancelled == HeldProbe.started }
+    // A failed head is normally retryable. Neither suspension nor reactivation
+    // without a fresh target may let retry replace the engine or reload it.
+    guard let failedHead = player.currentItem else { throw SmokeFailure("Missing current item") }
+    center.post(name: AVPlayerItem.failedToPlayToEndTimeNotification, object: failedHead)
+    try check(adapter.failure == .itemFailed, "Failed to establish retryable item failure")
+    let token = adapter.suspendPlayback()
+    let replacement = AVPlayer()
+    replacement.isMuted = true
+    adapter.apply(target: target(6, declined, position: 1_700))
+    let updated = target(6, declined, position: 3_200)
+    try check(!adapter.retry(replacingPlayer: replacement) && replacement.currentItem == nil &&
+              player.currentItem == nil && adapter.sample() == nil && missing == 2,
+              "Retry started while interrupted")
+    try check(adapter.resumePlayback(after: token) && !adapter.retry(replacingPlayer: replacement),
+              "Retry used a target received during interruption")
+    adapter.apply(target: updated)
+    try check(adapter.retry(replacingPlayer: replacement) && player.currentItem == nil,
+              "Retry could not move to the replacement player after a fresh target")
+    player = replacement
+    try await wait(updated, "retry after reactivation") { (3_150...3_250).contains($0.positionMs) }
+    try check(missing == 3 && player.currentItem === items.last && player.rate == 0,
+              "Retry did not respect the paused position")
+
+    // Return a real item on the first probe. Wait until AVFoundation reports
+    // the missing file before promoting the entry and resolving it again.
+    adapter.preloadsNextItem = true
+    let broken = entry(6, try account.reference(songID: "unplayable"))
+    let withBroken = target(6, declined, next: broken, position: 3_200)
+    try await wait(withBroken, "failed asset probe") { _ in
+        guard let asset = failedProbe?.asset else { return false }
+        let status = asset.statusOfValue(forKey: "playable", error: nil)
+        return status == .failed || (status == .loaded && !asset.isPlayable)
+    }
+    try check(probes == 1 && adapter.failure == nil, "Asset probe failure affected the head")
+    try await wait(target(7, broken), "promotion after asset failure") { _ in true }
+    try check(probes == 2 && player.currentItem === items.last && player.currentItem !== failedProbe,
+              "Promotion reused an unplayable asset")
+
+    // Promote a real, still blocked probe. Keep only a weak reference so
+    // the test cannot keep the loading session alive after leaving.
+    let inFlight = entry(7, pending)
+    let previousLoads = heldResolutions
+    try await wait(target(7, broken, next: inFlight), "in-flight asset probe") { _ in
+        HeldProbe.started > HeldProbe.cancelled
+    }
+    adapter.apply(target: target(8, inFlight))
+    try check(heldItem != nil && player.currentItem === heldItem && heldResolutions == previousLoads + 1 &&
+              adapter.failure == nil && adapter.sample() == nil,
+              "In-flight promotion re-resolved the entry or reported premature readiness")
     adapter.apply(target: nil)
     try check(player.rate == 0 && adapter.sample() == nil && player.currentItem == nil,
               "Leaving retained active output")
