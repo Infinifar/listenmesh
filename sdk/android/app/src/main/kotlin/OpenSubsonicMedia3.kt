@@ -21,27 +21,31 @@ import okhttp3.Response
  */
 class OpenSubsonicMedia3(private val account: OpenSubsonicAccount) : DataSource.Factory, Closeable {
     private val active = mutableSetOf<OpenSubsonicAccount.Transfer>()
-    private var closed = false
+    @Volatile private var cancellation = 0L
+    @Volatile private var closed = false
 
     private fun uri(content: Content) = Uri.Builder().scheme("listenmesh-track").authority("catalog")
         .appendPath(content.provider).appendPath(content.id).appendPath("audio").build()
 
     /** Resolve synchronously. Media3 opens the authenticated stream on its loader thread. */
     fun mediaItem(content: Content): MediaItem? =
-        if (account.accepts(content)) MediaItem.fromUri(uri(content)) else null
+        if (!closed && account.accepts(content)) MediaItem.fromUri(uri(content)) else null
 
     override fun createDataSource(): DataSource = Source()
 
     /** Cancel this engine's outstanding requests while keeping its factory reusable. */
-    fun cancelPending() {
-        val transfers = synchronized(active) { active.toList() }
-        transfers.forEach { it.cancel() }
-    }
+    fun cancelPending() = cancel(permanent = false)
 
     /** Cancel pending metadata and audio requests when a membership ends. */
-    override fun close() {
-        synchronized(active) { closed = true }
-        cancelPending()
+    override fun close() = cancel(permanent = true)
+
+    private fun cancel(permanent: Boolean) {
+        val transfers = synchronized(active) {
+            if (permanent) closed = true
+            cancellation++
+            active.toList().also { active.clear() }
+        }
+        transfers.forEach { it.cancel() }
     }
 
     private inner class Source : BaseDataSource(true) {
@@ -53,6 +57,9 @@ class OpenSubsonicMedia3(private val account: OpenSubsonicAccount) : DataSource.
         override fun getUri(): Uri? = current
 
         override fun open(dataSpec: DataSpec): Long {
+            // Scope cancellation to this open, not the DataSource. A new
+            // seek or foreground retry can legitimately reuse the same source.
+            val started = cancellation
             check(transfer == null)
             transferInitializing(dataSpec)
             val id = dataSpec.uri.pathSegments.getOrNull(1)
@@ -70,6 +77,7 @@ class OpenSubsonicMedia3(private val account: OpenSubsonicAccount) : DataSource.
             val request = account.Transfer(account.reference(id))
             synchronized(active) {
                 if (closed) throw IOException("Music source closed")
+                if (cancellation != started) throw IOException("Cancelled music request")
                 active.add(request)
                 transfer = request
             }
@@ -79,6 +87,8 @@ class OpenSubsonicMedia3(private val account: OpenSubsonicAccount) : DataSource.
                 bytesLeft = readableBytes(reply, start, count)
                 current = dataSpec.uri
                 transferStarted(dataSpec)
+                // Media3 requires the requested length for a bounded DataSpec
+                // even if a valid short last range or exact EOF yields less.
                 return if (count > 0) count else bytesLeft
             } catch (error: Exception) {
                 close()

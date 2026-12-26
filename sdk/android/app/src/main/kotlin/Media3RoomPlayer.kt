@@ -22,6 +22,12 @@ class Media3RoomPlayer(
     private val onError: (String) -> Unit = {},
     private val resolve: (Content) -> MediaItem?,
 ) : PlayerAdapter, Closeable {
+    /** Single-engine streaming. Install this same factory on the supplied player. */
+    constructor(player: ExoPlayer, streams: OpenSubsonicMedia3, onError: (String) -> Unit = {}) :
+        this(player, onError, streams::mediaItem) {
+        cancelLoad = { streams.cancelPending() }
+    }
+
     companion object {
         /** Opt into a second paused decoder. Both engines must use the same application looper. */
         fun withPreloading(
@@ -58,6 +64,23 @@ class Media3RoomPlayer(
     /** May change when the room promotes a preloaded entry. Read on the playback looper. */
     var activePlayer: ExoPlayer = player
         private set
+
+    private var notifiedPlayer = player
+    private val notifyPlayer = Runnable {
+        if (!closed && notifiedPlayer !== activePlayer) {
+            notifiedPlayer = activePlayer
+            onActivePlayerChanged?.invoke(activePlayer)
+        }
+    }
+
+    /** Bind the initial activePlayer directly. Later swaps are delivered outside RoomClient callbacks. */
+    var onActivePlayerChanged: ((ExoPlayer) -> Unit)? = null
+        set(value) {
+            check(Looper.myLooper() == handler.looper && !closed)
+            handler.removeCallbacks(notifyPlayer)
+            notifiedPlayer = activePlayer
+            field = value
+        }
 
     init {
         check(Looper.myLooper() == handler.looper)
@@ -114,6 +137,10 @@ class Media3RoomPlayer(
                 (standby.playbackState == Player.STATE_READY || standby.playbackState == Player.STATE_BUFFERING)) {
                 spare = activePlayer
                 activePlayer = standby
+                // Deliver only the last swap in this looper turn. A later
+                // foreground retry on the same engine still needs the UI rebind.
+                handler.removeCallbacks(notifyPlayer)
+                if (onActivePlayerChanged != null) handler.post(notifyPlayer)
                 promotedWhileLoading = standby.playbackState == Player.STATE_BUFFERING
                 if (position != 0L) standby.seekTo(position)
                 return
@@ -222,6 +249,7 @@ class Media3RoomPlayer(
         if (closed) return
         check(Looper.myLooper() == handler.looper)
         apply(null)
+        onActivePlayerChanged = null
         closed = true
     }
 }

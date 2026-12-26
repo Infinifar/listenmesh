@@ -34,7 +34,7 @@ val streams = OpenSubsonicMedia3(music)
 val engine = ExoPlayer.Builder(context)
     .setMediaSourceFactory(DefaultMediaSourceFactory(streams))
     .build()
-val adapter = Media3RoomPlayer(engine, resolve = streams::mediaItem)
+val adapter = Media3RoomPlayer(engine, streams)
 val connection = RoomConnection("wss://rooms.example.org:4433", "https://player.example.org",
     "demo", adapter)
 connection.start()
@@ -50,8 +50,8 @@ if (connection.client.canControl()) connection.client.play()
 
 // On leave.
 connection.close()
-streams.close()
 adapter.close()
+streams.close()
 engine.release()
 ```
 
@@ -60,9 +60,15 @@ the loader checks the provider and `getSong` result, then POSTs `stream`
 with `format=raw`. It keeps credentials out of media URIs, disables redirects
 and rejects non-audio error responses. A seek can request a byte range.
 If the server returns the complete track instead, the loader reads and
-discards the prefix, which can delay distant seeks. Closing the factory
-cancels outstanding calls, including requests waiting for headers. Recreate
-the factory and player after signing in with a different account.
+discards the prefix, which can delay distant seeks.
+
+Pass the same factory to the player and the adapter. The single-engine
+constructor above cancels pending metadata and stream requests when the
+room replaces or clears the current entry, including requests waiting for
+response headers. `cancelPending()` leaves the factory reusable for
+subsequent opens. Closing it cancels all transfers, rejects new opens and
+stops resolving media items. Recreate the factory and player after signing
+in with a different account.
 
 ## Preload one upcoming entry
 
@@ -96,8 +102,29 @@ account-local media references. Either engine can open them. The standby
 stays paused with one item. A changed or removed next entry cancels that
 load. The room must make the exact entry current to promote it, including
 two occurrences of the same song. A failed preload gets a foreground
-attempt on promotion. Bind any UI or media session to `adapter.activePlayer`
-when the active engine changes. Send controls through the room client.
+attempt on promotion, including when the request was still buffering
+during the swap. Send controls through the room client.
+
+Bind your UI and media session to the current engine on its application
+looper, then register for later swaps. For example, an app with a
+`PlayerView` and a Media3 session on the main looper can use the following.
+
+```kotlin
+fun bind(engine: ExoPlayer) {
+    playerView.player = engine
+    mediaSession.setPlayer(engine)
+}
+bind(adapter.activePlayer)
+adapter.onActivePlayerChanged = ::bind
+
+// When detaching this UI.
+adapter.onActivePlayerChanged = null
+```
+
+Notifications run on the application looper after the SDK returns from
+its player callback. Multiple swaps in the same turn coalesce to the
+current engine. Replacing or removing the listener cancels any queued
+notification. Closing the adapter also detaches the listener.
 
 On leave, close the connection and adapter, close both stream factories,
 then release both players. Keep a single owner for the original player
@@ -157,8 +184,10 @@ then call `adapter.close()`. The app can reuse or release the empty player.
 The [instrumentation test](app/src/main/kotlin/Media3Smoke.kt) uses a local
 synthetic WAV to check preparation, speed, overlapping seeks, completion,
 repeated entries, unsupported tracks and cleanup. Its HTTP fixture exercises
-range fallback, cancellation, malformed ranges and permission errors.
+range fallback, short final ranges, exact EOF, cancellation before
+registration and while waiting for headers, and permission errors.
 Two decoders exercise blocked preload replacement, repeated entries,
-explicit interruption and resynchronization targets, and cleanup. The
+promotion during buffering, engine notifications, track changes during
+focus loss, resynchronization and cleanup. The
 [paired test](app/src/main/kotlin/RoomPairSmoke.kt) plays from the same
 two-account catalog on MediaPlayer and ExoPlayer.

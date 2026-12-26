@@ -64,23 +64,80 @@ These two observations measure software recovery. Cellular handover, incoming
 calls, physical screen locking, speaker and Bluetooth latency, and iOS 14
 runtime behavior remain untested.
 
+## Verify the saved runs
+
+The original recordings and logs are external to this repository. The
+following commands require the December 26 evidence directory. Supply
+its path in `evidence`. Verify the checksum list itself before checking
+the compressed captures, metrics and logs it names.
+
+```sh
+set -e
+(
+  cd "$evidence"
+  printf '%s  SHA256SUMS\n' a876e470a0a94ff24d146fbc62e39db1ab1a462beae9ec65d07db680dfc38029 | sha256sum -c -
+  sha256sum --quiet -c SHA256SUMS
+)
+python3.11 -B tools/replay_playback.py "$evidence" --compressed
+grep -E 'host-joined|guest-joined' "$evidence/m1/events.jsonl"
+grep -E 'TEST |Audio guest returned|paired_markers=|longest low-level interval' \
+  "$evidence/web/chromium-audio-fallback.log" "$evidence/web/retry-patched.log" "$evidence/web/retry-conflict.log"
+```
+
+Subtract the two M1 `seconds` values in the event log for the join delay
+(6.202447 seconds). Replay reads each native WAV in turn and checks both
+players' `audio_timing` summaries for nonzero callbacks and zero
+`output_xruns`. Browser recordings were temporary. The three archived
+browser logs give the reported results, and a new browser run makes a
+new measurement.
+
+- **M1** requires the guest's first marker to be 6 and both channels to
+  contain 6–21, 22–54 and 90–653 in order. Both maximum absolute skew
+  below 50 ms and nearest-rank P95 below 15 ms must pass. Replay uses
+  `compare_markers` with the same P95 threshold as `--p95-limit-ms 15`
+  and checks the maximum separately. The pause is the interval between
+  markers 21 and 22 minus one second, with an allowed range of 5.9–6.1 s.
+  The two measured pauses were 5.999458 and 5.999229 s.
+- **M2** uses `m2_check.py --room demo --first-marker 41 --check-continuity`
+  with the two logs and the before/after metrics. It requires P95 below 15 ms
+  for recorded skew and the canary, and applied slew within ±5,000 ppm.
+- **Continuity** fails at one full 200 Hz pilot period (5 ms) with absolute
+  sample values below 128. M1 checks each channel separately from the first
+  onset through 250 ms after the last onset in each range, excluding control
+  gaps. M2 checks the full steady window. Skew and low-level durations in
+  the tables and text are observations rounded to three decimal places.
+  At 48 kHz the native P95 corresponds to three samples (0.0625 ms).
+  The pass criteria use unrounded values.
+
 ## Repeat the checks
 
-Build from the repository root. Follow the [M1 recording procedure](../crates/lmp-cli/README.md#measure-two-machines-on-a-lan)
+Use the [M1 recording procedure](../crates/lmp-cli/README.md#measure-two-machines-on-a-lan)
 and [M2 capture and metrics procedure](media-clock.md#7-desync-canary-and-acceptance).
-For this single-host setup, use the continuous fixture for both runs,
-set `--output-device pipewire:host` and `--output-device pipewire:guest`
-to the two mapped sink names and record their common stereo monitor.
-Determine the first expected shared marker from the join timing. The
-browser test creates its own sinks and needs a running PulseAudio-compatible service.
+For this setup select the continuous fixture for both runs, set
+`--output-device pipewire:host` and `--output-device pipewire:guest` for
+the mapped sinks and record their common stereo monitor. The M1 host used
+`--pause-after 22 --resume-after 28 --seek-after 61 90000`. If the marker
+windows match, save `capture.wav`, `host.log` and `guest.log` under each of
+`m1/` and `m2/`, plus `m2/metrics-before.txt` and `m2/metrics-after.txt`.
+Run `python3.11 -B tools/replay_playback.py .` for uncompressed WAVs.
+
+The standalone Node regression requires neither Chromium nor an audio server.
+It reserves a real UDP socket on the newly chosen TCP relay port. It checks
+that `EADDRINUSE` closes that TCP listener and the replacement binds both
+protocols on a different port. The actual port numbers vary.
+
+```sh
+node --test --test-name-pattern="real UDP conflict" tools/test_web_protocol.mjs
+python3.11 -B tools/test_m2_check.py
+```
+
+For the complete browser run start a PulseAudio-compatible service. The
+browser test creates its own sinks. `--occupy-udp` exercises that collision
+on the first dual-protocol relay before the audio capture. Omit it for the
+ordinary fallback run.
 
 ```sh
 cargo build --locked --release -p lmp-cli --features pipewire-audio
-python3.11 -B tools/m1_audio.py compare m1/capture.wav \
-  --expect 6:21 --expect 22:54 --expect 90:653
-python3.11 -B tools/m2_check.py m2/capture.wav --room demo --first-marker 41 \
-  --metrics-before m2/metrics-before.txt --metrics-after m2/metrics-after.txt \
-  --host-log m2/host.log --guest-log m2/guest.log --check-continuity
 LMP_BIN="$PWD/target/release/lmp" CHROME_BIN="${CHROME_BIN:?Set the Chrome path}" \
-  bash tools/test_web_browser.sh --audio-fallback
+  bash tools/test_web_browser.sh --audio-fallback --occupy-udp
 ```

@@ -3,17 +3,24 @@ package io.github.infinifar.listenmesh.verification
 import android.app.Instrumentation
 import android.net.Uri
 import android.os.SystemClock
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import io.github.infinifar.listenmesh.*
 import io.github.infinifar.listenmesh.example.Media3RoomPlayer
 import io.github.infinifar.listenmesh.example.OpenSubsonicAccount
 import io.github.infinifar.listenmesh.example.OpenSubsonicMedia3
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.nio.ByteBuffer
@@ -36,6 +43,30 @@ private fun checkMedia3Streams() {
                     source.close()
                 }
             }
+            // Hold open between entry and network registration. Cancellation
+            // must cover this call without poisoning the next open on this source.
+            val entered = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            source.addTransferListener(object : TransferListener {
+                override fun onTransferInitializing(source: DataSource, spec: DataSpec, network: Boolean) {
+                    entered.countDown()
+                    check(resume.await(5, TimeUnit.SECONDS))
+                }
+                override fun onTransferStart(source: DataSource, spec: DataSpec, network: Boolean) {}
+                override fun onTransferEnd(source: DataSource, spec: DataSpec, network: Boolean) {}
+                override fun onBytesTransferred(source: DataSource, spec: DataSpec, network: Boolean, count: Int) {}
+            })
+            val opening = Executors.newSingleThreadExecutor()
+            try {
+                val pending = opening.submit { rejects(spec("two")) }
+                check(entered.await(5, TimeUnit.SECONDS))
+                streams.cancelPending()
+                resume.countDown()
+                pending.get(3, TimeUnit.SECONDS)
+            } finally {
+                resume.countDown()
+                opening.shutdownNow()
+            }
             rejects(DataSpec.Builder().setUri("https://foreign.example/track").build())
             check(server.requests.get() == 0)
             rejects(spec("redirect"))
@@ -57,15 +88,83 @@ private fun checkMedia3Streams() {
             } finally {
                 source.close()
             }
+            // A bounded DataSpec advertises the requested count, including
+            // when the available suffix is shorter or starts exactly at EOF.
+            for ((song, available) in listOf("short" to 2, "eof" to 0)) {
+                try {
+                    check(source.open(spec(song)) == 4L)
+                    val data = ByteArray(4)
+                    var total = 0
+                    while (total < available) {
+                        val n = source.read(data, total, data.size - total)
+                        check(n > 0)
+                        total += n
+                    }
+                    check(total == available && source.read(data, 0, 1) == -1)
+                } finally {
+                    source.close()
+                }
+            }
+            try {
+                val beyond = spec("eof").buildUpon().setPosition(9).build()
+                check(runCatching { source.open(beyond) }.exceptionOrNull() is DataSourceException)
+            } finally {
+                source.close()
+            }
             val worker = Executors.newSingleThreadExecutor()
             try {
                 val pending = worker.submit { rejects(spec("blocked")) }
                 check(server.awaitingHeaders.await(5, TimeUnit.SECONDS))
+                val stale = spec("two")
                 streams.close()
                 pending.get(3, TimeUnit.SECONDS)
-                rejects(spec("two"))
+                check(streams.mediaItem(music.reference("two")) == null)
+                rejects(stale)
             } finally {
                 worker.shutdownNow()
+            }
+        }
+    }
+}
+
+private fun checkSingleEngineCancellation(app: Instrumentation) {
+    for (remove in listOf(false, true)) FixtureServer().use { server ->
+        val music = OpenSubsonicAccount(server.url, "test", "test-key")
+        OpenSubsonicMedia3(music).use { streams ->
+            lateinit var engine: ExoPlayer
+            lateinit var adapter: Media3RoomPlayer
+            val head = QueueEntry(1uL, music.reference("blocked"), null)
+            val target = PlaybackTarget(1uL, head, null, PlaybackState.PAUSED, 0uL, 0u, 0u, true)
+            var errors = 0
+            app.runOnMainSync {
+                engine = ExoPlayer.Builder(app.targetContext)
+                    .setMediaSourceFactory(DefaultMediaSourceFactory(streams)).build()
+                adapter = Media3RoomPlayer(engine, streams) { errors++ }
+                adapter.apply(target)
+            }
+            try {
+                check(server.awaitingHeaders.await(6, TimeUnit.SECONDS))
+                app.runOnMainSync {
+                    val next = target.copy(generation = 2uL, current = QueueEntry(2uL, music.reference("two"), null))
+                    adapter.apply(if (remove) null else next)
+                }
+                check(server.cancelledHeaders.await(3, TimeUnit.SECONDS)) { "Blocked stream was not cancelled" }
+                val deadline = SystemClock.elapsedRealtime() + 8_000
+                var settled = false
+                while (!settled && SystemClock.elapsedRealtime() < deadline) {
+                    app.runOnMainSync {
+                        val sample = adapter.sample()
+                        settled = if (remove) sample == null && engine.mediaItemCount == 0
+                            else sample?.ready == true && sample.generation == 2uL
+                    }
+                    if (!settled) SystemClock.sleep(20)
+                }
+                check(settled && errors == 0)
+            } finally {
+                app.runOnMainSync {
+                    adapter.close()
+                    engine.release()
+                }
             }
         }
     }
@@ -87,6 +186,7 @@ private fun checkPreloading(app: Instrumentation) {
         val playing = paused.copy(generation = 2uL, next = repeat, state = PlaybackState.PLAYING,
             nominalRate = 1_000_000u, rate = 1_000_000u, seek = false)
         val cancelled = mutableListOf<ExoPlayer>()
+        val activated = mutableListOf<ExoPlayer>()
         val resolved = mutableListOf<String>()
         var allowed = false
         var errors = 0
@@ -99,12 +199,24 @@ private fun checkPreloading(app: Instrumentation) {
                 if (done) return
                 SystemClock.sleep(20)
             }
-            error("Timeout waiting for Media3 $label")
+            var details = ""
+            app.runOnMainSync {
+                details = "states=${first.playbackState}/${second.playbackState} " +
+                    "promotions=${server.promotionAttempts.get()} swaps=${activated.size} " +
+                    "errors=${first.playerError?.errorCode}/${second.playerError?.errorCode}"
+            }
+            error("Timeout waiting for Media3 $label ($details)")
         }
 
         app.runOnMainSync {
+            // Surface the first speculative HTTP failure to the adapter,
+            // without Media3's own transport retry masking the promotion.
+            val noRetry = object : DefaultLoadErrorHandlingPolicy(0) {
+                override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long = C.TIME_UNSET
+            }
             fun engine(streams: OpenSubsonicMedia3) = ExoPlayer.Builder(app.targetContext)
-                .setMediaSourceFactory(DefaultMediaSourceFactory(streams)).build()
+                .setMediaSourceFactory(DefaultMediaSourceFactory(streams)
+                    .setLoadErrorHandlingPolicy(noRetry)).build()
             first = engine(primary)
             second = engine(secondary)
             check(runCatching {
@@ -117,6 +229,10 @@ private fun checkPreloading(app: Instrumentation) {
                 }) { content ->
                 resolved.add(content.id)
                 if (content.id == "one" && !allowed) null else primary.mediaItem(content)
+            }
+            adapter.onActivePlayerChanged = {
+                check(adapter.activePlayer === it)
+                activated.add(it)
             }
             adapter.apply(paused)
         }
@@ -172,11 +288,12 @@ private fun checkPreloading(app: Instrumentation) {
                 adapter.apply(promoted)
                 check(adapter.activePlayer === second && resolved.drop(before) == listOf("one"))
                 check(first.mediaItemCount == 0 && !first.playWhenReady)
+                check(activated.isEmpty()) // Do not reenter RoomClient from apply().
             }
             await("authorized duplicate promotion") {
                 val sample = adapter.sample()
                 sample?.ready == true && sample.generation == 5uL && !sample.ended &&
-                    sample.positionMs in 150uL..250uL
+                    sample.positionMs in 150uL..250uL && activated == listOf(second)
             }
             app.runOnMainSync {
                 allowed = true
@@ -199,6 +316,57 @@ private fun checkPreloading(app: Instrumentation) {
                 val sample = adapter.sample()
                 sample?.ready == true && sample.generation == 8uL && !sample.ended
             }
+
+            val loading = QueueEntry(15uL, account.reference("promotion"), null)
+            val changed = paused.copy(generation = 9uL, current = restricted, positionMs = 1_100uL, next = loading)
+            app.runOnMainSync {
+                val before = resolved.size
+                adapter.setInterrupted(true)
+                adapter.apply(changed.copy(positionMs = 500uL))
+                check(adapter.sample() == null && second.mediaItemCount == 0 && first.mediaItemCount == 0)
+                adapter.setInterrupted(false)
+                check(resolved.size == before && adapter.sample() == null)
+                adapter.apply(changed)
+            }
+            check(server.awaitingPromotion.await(6, TimeUnit.SECONDS))
+            await("new head after focus loss") {
+                val sample = adapter.sample()
+                sample?.ready == true && sample.generation == 9uL && sample.positionMs in 1050uL..1150uL &&
+                    first.playbackState == Player.STATE_BUFFERING && !first.playWhenReady
+            }
+            val promoted = paused.copy(generation = 10uL, current = loading, next = null)
+            app.runOnMainSync {
+                adapter.apply(promoted)
+                check(adapter.activePlayer === first && activated == listOf(second))
+                check(resolved.count { it == "promotion" } == 1)
+            }
+            server.finishPromotion.countDown()
+            await("failed promoted load") {
+                first.playerError != null && adapter.sample() == null && activated == listOf(second, first)
+            }
+            app.runOnMainSync { adapter.apply(promoted.copy(next = repeat)) }
+            await("one foreground attempt after failed promotion") {
+                adapter.sample()?.ready == true && server.promotionAttempts.get() == 2 &&
+                    resolved.count { it == "promotion" } == 2 && second.playbackState == Player.STATE_READY
+            }
+            val finalEntry = repeat.copy(entryId = 16uL)
+            app.runOnMainSync {
+                adapter.apply(paused.copy(generation = 11uL, current = repeat, next = finalEntry))
+                check(adapter.activePlayer === second)
+                // A replacement listener binds the current player immediately.
+                // Neither listener should receive the previous queued swap.
+                adapter.onActivePlayerChanged = { activated.add(it) }
+            }
+            await("listener replacement") {
+                first.playbackState == Player.STATE_READY && adapter.sample()?.ready == true
+            }
+            app.runOnMainSync {
+                check(activated == listOf(second, first))
+                adapter.apply(paused.copy(generation = 12uL, current = finalEntry, next = null))
+                check(adapter.activePlayer === first)
+                adapter.close() // Withdraw an already posted UI notification.
+            }
+            app.runOnMainSync { check(activated == listOf(second, first) && errors == 0) }
         } finally {
             app.runOnMainSync {
                 adapter.close()
@@ -213,6 +381,7 @@ private fun checkPreloading(app: Instrumentation) {
 }
 
 internal fun runMedia3Smoke(app: Instrumentation) {
+    checkSingleEngineCancellation(app)
     checkPreloading(app)
     checkMedia3Streams()
     // Two seconds of silent PCM give the real decoder a seekable local source.

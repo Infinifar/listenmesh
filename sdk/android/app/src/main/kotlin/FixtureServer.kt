@@ -4,6 +4,7 @@ import java.io.Closeable
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
@@ -22,6 +23,10 @@ internal class FixtureServer : Closeable {
     val requests = AtomicInteger()
     val finishStream = CountDownLatch(1)
     val awaitingHeaders = CountDownLatch(1)
+    val cancelledHeaders = CountDownLatch(1)
+    val awaitingPromotion = CountDownLatch(1)
+    val finishPromotion = CountDownLatch(1)
+    val promotionAttempts = AtomicInteger()
 
     init {
         executor.submit {
@@ -42,7 +47,7 @@ internal class FixtureServer : Closeable {
         check(length in 1..512)
         val body = CharArray(length) { input.read().toChar() }.concatToString().split('&').toSet()
         val id = body.single { it.startsWith("id=") }.substringAfter('=')
-        check(id in setOf("one", "two", "three", "blocked", "wrong", "denied", "redirect"))
+        check(id in setOf("one", "two", "three", "blocked", "promotion", "short", "eof", "wrong", "denied", "redirect"))
         val stream = line == "POST /music/rest/stream.view HTTP/1.1"
         check(stream || line == "POST /music/rest/getSong.view HTTP/1.1")
         val fields = setOf("apiKey=test-key", "c=ListenMesh", "v=1.16.1", "f=json", "id=$id")
@@ -54,8 +59,31 @@ internal class FixtureServer : Closeable {
             return
         }
         if (stream && id == "blocked") {
+            // No response headers. Only a peer close can complete this
+            // check. A socket timeout must not look like cancellation.
+            peer.soTimeout = 10_000
             awaitingHeaders.countDown()
-            check(finishStream.await(12, TimeUnit.SECONDS))
+            try {
+                if (input.read() == -1) cancelledHeaders.countDown()
+            } catch (_: SocketException) {
+                cancelledHeaders.countDown()
+            }
+            return
+        }
+        if (stream && id == "promotion" && promotionAttempts.incrementAndGet() == 1) {
+            awaitingPromotion.countDown()
+            check(finishPromotion.await(10, TimeUnit.SECONDS))
+            out.write("HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+            return
+        }
+        if (stream && id == "short") {
+            out.write(("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\n" +
+                "Content-Range: bytes 8-9/10\r\nContent-Length: 2\r\nConnection: close\r\n\r\nWA").toByteArray())
+            return
+        }
+        if (stream && id == "eof") {
+            out.write(("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */8\r\n" +
+                "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
             return
         }
         if (stream && id == "wrong") {
@@ -101,6 +129,7 @@ internal class FixtureServer : Closeable {
 
     override fun close() {
         finishStream.countDown()
+        finishPromotion.countDown()
         socket.close()
         executor.shutdownNow()
     }

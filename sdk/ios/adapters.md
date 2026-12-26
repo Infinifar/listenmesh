@@ -92,10 +92,15 @@ all supplied handlers are trusted to see the key.
 
 Use a codec AVPlayer can decode. A partial response needs a matching
 `Content-Range` with the full size. A server returning the entire file must
-include its byte count. Such a server may have to send the prefix again
+send HTTP 200 with a known Content-Length. An unknown-length response
+is unsupported. The server may have to send the prefix again
 on a seek. An HTTP error, a denied lookup or a malformed audio response
 leaves the item unready. To refresh credentials before retrying, have
 the resolver read the current account from the app each time it is called.
+On sign-out or account changes, close the room and release the current
+and preloaded AVPlayerItems, including any cached copies owned by the app.
+Each item retains its resource loader and the account used to create it.
+Create new items with the new account.
 
 ## Recover a failed track
 

@@ -47,6 +47,16 @@ class PairCatalogTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "private range"):
             self.catalog.verify()
 
+    def test_expired_tail_cannot_be_released_by_late_playback(self):
+        key = ACCOUNTS[0]
+        self.catalog.streams.add(key)
+        self.catalog.expired = True
+        self.assertEqual(self.post("playing", key).status, 409)
+        self.assertFalse(self.catalog.first_play.is_set())
+        self.assertFalse(self.catalog.release.is_set())
+        with self.assertRaisesRegex(ValueError, "Both accounts"):
+            self.catalog.verify()
+
     def test_permissions_apply_to_metadata_and_bytes(self):
         exo, media = ACCOUNTS
         for method in "getSong", "stream":

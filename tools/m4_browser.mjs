@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
-import { createSocket } from "node:dgram";
+import { listenRelay } from "./browser-tests/relay.mjs";
 import { once } from "node:events";
 import { closeSync, openSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -15,6 +15,7 @@ import { text } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
+let occupyUdp = process.argv.includes("--occupy-udp");
 const audioFallback = process.argv.includes("--audio-fallback");
 const audio = process.argv.includes("--audio") || audioFallback;
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -88,21 +89,12 @@ async function createRelay(address, withUdp = false) {
         target.on("close", () => socket.destroy());
         socket.pipe(target).pipe(socket);
     });
-    let url, cutUdp;
-    for (let attempt = 0; ; attempt++) {
-        proxy.listen(0, "127.0.0.1");
-        await once(proxy, "listening");
-        url = `https://127.0.0.1:${proxy.address().port}`;
-        if (!withUdp) break;
-        try {
-            cutUdp = await relayUdp(address, url);
-            break;
-        } catch (error) {
-            // The kernel only checked TCP availability when it chose this port.
-            await new Promise(resolve => proxy.close(resolve));
-            if (error.code !== "EADDRINUSE" || attempt >= 15) throw error;
-        }
+    const { url, socket, conflict } = await listenRelay(proxy, { withUdp, occupyUdp });
+    if (conflict) {
+        console.log("UDP EADDRINUSE on TCP port %d, replacement TCP/UDP port %d.", conflict, socket.address().port);
+        occupyUdp = false;
     }
+    const cutUdp = socket && relayUdp(address, socket);
     listeners.push(proxy);
     return {
         url, cutUdp,
@@ -123,9 +115,8 @@ async function createRelay(address, withUdp = false) {
     };
 }
 
-async function relayUdp(address, url) {
+function relayUdp(address, socket) {
     const targetPort = Number(new URL(`https://${address}`).port);
-    const socket = createSocket("udp4");
     let clientPort;
     let forwarding = true;
     socket.on("message", (bytes, remote) => {
@@ -137,13 +128,6 @@ async function relayUdp(address, url) {
             if (remote.port === clientPort) socket.send(bytes, targetPort, "127.0.0.1");
         }
     });
-    socket.bind(Number(new URL(url).port), "127.0.0.1");
-    try {
-        await once(socket, "listening");
-    } catch (error) {
-        socket.close();
-        throw error;
-    }
     listeners.push(socket);
     return () => { forwarding = false; };
 }
@@ -723,6 +707,7 @@ try {
     const origin = `http://127.0.0.1:${pages.address().port}`;
     await negotiation(origin, pin, hash);
     await liveFallback(origin, pin, hash);
+    assert.equal(occupyUdp, false, "requested UDP conflict was never exercised");
     await trustedWssFallback(origin, pin);
     const args = [helper, "make-fixture", fixture, "--seconds", "40"];
     if (audioFallback) args.push("--continuous");

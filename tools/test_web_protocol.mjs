@@ -1,9 +1,27 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createServer } from "node:net";
 import test from "node:test";
+import { listenRelay } from "./browser-tests/relay.mjs";
 import "./web_discovery_cases.mjs";
 import { applyPlaybackUpdate } from "../web/client.mjs";
 import { clientFrame, probeDatagram, serverFrame } from "../web/protocol.mjs";
+
+test("real UDP conflict closes the old TCP relay and retries both sockets", async t => {
+    const proxy = createServer();
+    t.after(() => { if (proxy.listening) proxy.close(); });
+    const closed = [];
+    proxy.on("listening", () => {
+        const port = proxy.address().port;
+        proxy.once("close", () => closed.push(port));
+    });
+    const { url, socket, conflict } = await listenRelay(proxy, { withUdp: true, occupyUdp: true });
+    t.after(() => socket.close());
+    assert.ok(conflict > 0 && closed.includes(conflict));
+    assert.notEqual(socket.address().port, conflict);
+    assert.equal(socket.address().port, proxy.address().port);
+    assert.equal(url, "https://127.0.0.1:" + socket.address().port);
+});
 
 test("a new head waits for its timeline even after the queue is emptied and refilled", () => {
     const first = { entry: 1n, provider: "opensubsonic:friends", id: "one" };
