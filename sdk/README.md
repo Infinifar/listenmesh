@@ -11,9 +11,9 @@ typed LMP messages, the canonical codec, clocks and playback algorithms.
 
 ## Generate bindings
 
-Build the SDK from the source revision you intend to integrate. `RoomClient`
-requires the 0.1.3 development sources. For the earlier low-level API, use
-the [v0.1.2 source tag](https://github.com/Infinifar/listenmesh/tree/v0.1.2).
+Build the SDK from the [v0.1.3 source tag](https://github.com/Infinifar/listenmesh/tree/v0.1.3)
+to use `RoomClient` and the player adapters. The same build also provides
+the lower-level codec and timing APIs.
 
 Run the generator from the workspace root with Python 3 and the Rust toolchain
 pinned in [`rust-toolchain.toml`](../rust-toolchain.toml).

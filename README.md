@@ -23,16 +23,16 @@ the room. Audio and music server credentials stay out of the room.
 ## Run the CLI
 
 Download the Linux or Windows x86-64 archive from the
-[ListenMesh v0.1.2 release](https://github.com/Infinifar/listenmesh/releases/tag/v0.1.2)
+[ListenMesh v0.1.3 release](https://github.com/Infinifar/listenmesh/releases/tag/v0.1.3)
 and extract it. The release includes
-[`SHA256SUMS`](https://github.com/Infinifar/listenmesh/releases/download/v0.1.2/SHA256SUMS)
+[`SHA256SUMS`](https://github.com/Infinifar/listenmesh/releases/download/v0.1.3/SHA256SUMS)
 for checking the downloads. To start or join a room, follow the
 [CLI guide](crates/lmp-cli/README.md) and substitute the path to the extracted
 `lmp` or `lmp.exe` for `./target/debug/lmp` in the examples.
 
 ## Integrate ListenMesh
 
-The [RoomClient guide](sdk/room-client.md) covers the 0.1.3 development SDK
+The [RoomClient guide](sdk/room-client.md) covers the 0.1.3 SDK
 for Kotlin and Swift. Use [Media3 ExoPlayer](sdk/android/media3.md),
 [Android MediaPlayer](sdk/android/README.md) or [AVPlayer](sdk/ios/adapters.md)
 with a managed WebSocket connection. Other players implement `PlayerAdapter`.
@@ -40,8 +40,8 @@ The SDK handles membership, clock sync, readiness, scheduling, drift correction
 and reconnection. [Share a room link](sdk/room-client.md#share-a-room) using
 locally configured service and music library aliases.
 
-- **Rust** — Install [`lmp-core` 0.1.2](https://crates.io/crates/lmp-core/0.1.2)
-  with `cargo add lmp-core@0.1.2`. The [Rust guide](crates/lmp-core/README.md)
+- **Rust** — Install [`lmp-core` 0.1.3](https://crates.io/crates/lmp-core/0.1.3)
+  with `cargo add lmp-core@0.1.3`. The [Rust guide](crates/lmp-core/README.md)
   covers the wire codec, clocks, timeline projection and drift correction.
 - **Music apps** — See the [OpenSubsonic adapter](web/opensubsonic.mjs),
   [Rust track mapping](docs/opensubsonic.md#rust-room-integration) and

@@ -9,6 +9,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-26
+
 ### Added
 
 - The [Kotlin and Swift room SDK](sdk/room-client.md) joins WebSocket rooms,
@@ -27,6 +29,14 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   for OpenSubsonic and Navidrome playback and retains its manual mode.
 - Rust apps can use `lmp_client::web::WebSession` without the QUIC feature.
   These additions use the existing v0 wire format.
+- The `lmp-core` 0.1.3 package points to the matching protocol draft and
+  installation instructions. Its public Rust API is unchanged. Build the
+  mobile SDK from the tagged source.
+
+### Fixed
+
+- Android MediaPlayer now pauses when the room suspends playback, even if
+  a corrective seek is still waiting for audio data.
 
 ## [0.1.2] - 2026-12-25
 

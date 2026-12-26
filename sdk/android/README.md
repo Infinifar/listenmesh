@@ -39,7 +39,7 @@ loopback HTTP exception in the smoke app is for the fixture server.
 
 ## Use RoomClient
 
-With the 0.1.3 development SDK, construct the adapter on a playback looper
+With the 0.1.3 SDK, construct the adapter on a playback looper
 such as a dedicated `HandlerThread`. Supply an app-owned `RoomTransport`
 and follow the [socket contract](../room-client.md#connect-the-socket).
 Post the socket events, timer and user actions to the same looper.
