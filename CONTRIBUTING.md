@@ -65,7 +65,7 @@ the ListenMesh checkout, fetch the release tag from GitHub and stage the ZIP
 with Python 3.11 or later.
 
 ```sh
-tag=v0.1.3
+tag=$(python3 -c 'import tomllib; print("v" + tomllib.load(open("crates/lmp-core/Cargo.toml", "rb"))["package"]["version"])')
 git fetch origin tag "$tag"
 python3 -B tools/stage_github_release.py gitlab-release-candidate.zip \
   target/listenmesh-github-release "$tag"
@@ -78,35 +78,72 @@ release for the same tag.
 
 ### Publish mobile SDKs
 
-Use the **same source revision** for both platforms. The files for the
-[mobile installation guide](sdk/README.md#install-a-mobile-sdk) have their
-own checksum list so they can ship alongside the CLI and crate.
+For a new release, tag the tested commit that contains both the SDK and
+the packaging tools. Point the GitLab branch pipeline and GitHub Actions
+at that same commit. Leave the source overrides empty. The GitLab pipeline
+runs on branches. Pushing only a tag does not start it.
 
-1. Use the successful GitLab `android-sdk` artifact. Extract
-   `target/listenmesh-android-dist/` including its `revision` and
-   `SHA256SUMS`. The job builds the AAR and installs a separate R8-minified
-   app using only that binary on the Android emulator matrix.
-2. Use the `listenmesh-ios` artifact from the successful GitHub Actions
-   `iOS SDK application` job. Extract it into `target/listenmesh-ios-dist/`.
-   The job builds a Swift framework per platform with library evolution
-   enabled, combines the two frameworks and runs the device link and
-   simulator tests against the extracted ZIP. For a previously tagged
-   version, dispatch CI with `ios_source_tag` set to the tag and a tooling
-   ref that supports it.
-3. In a checkout with the release tag, stage both tested artifacts using
-   Python 3.11 or later. Check that the tag points to the intended commit.
-   Review the three generated files and attach them together to that
-   GitHub release. Keep the existing CLI and crate checksums intact.
+To package an **older** release, choose a single packaging commit for
+both jobs and check out that commit locally. Set `tag` to the existing
+GitHub release tag. Mirror the tag into the GitLab test repository before
+starting the jobs. For example, with GitHub as `origin` and GitLab as
+`gitlab-rocky`, run the following commands without force-pushing.
 
 ```sh
-python3 -B tools/stage_mobile_sdk.py target/listenmesh-android-dist \
-  target/listenmesh-ios-dist target/mobile-release v0.1.3
-(cd target/mobile-release && sha256sum -c SDK-SHA256SUMS)
+git fetch origin tag "${tag:?Set tag to the SDK release tag}"
+git push gitlab-rocky "refs/tags/$tag:refs/tags/$tag"
 ```
 
-The tool checks both recorded commits against the tag, reads the tagged
-crate version, verifies both checksums and rejects missing slices or
-unexpected source files. Use a fresh staging directory for each attempt.
+| Job | Old release input | Tested artifact |
+|---|---|---|
+| GitLab `android-sdk` | Set pipeline variable `ANDROID_SOURCE_TAG` on the tooling branch. The job fetches the mirrored tag from the CI project. | `target/listenmesh-android-dist/` |
+| GitHub Actions `iOS SDK application` | Dispatch `ci.yml` on the same tooling ref with `ios_source_tag`. | Extract `listenmesh-ios` into `target/listenmesh-ios-dist/` |
+
+The tag supplies the SDK generator, bindings, native library and adapters.
+The tooling checkout supplies the Android library project, Xcode 16.4
+framework project, consumer apps and verification scripts. Each successful
+job records the **source_revision**, **tooling_revision**, platform, version
+and archive SHA-256 in `provenance.json`. Keep that file and `SHA256SUMS`
+with the archive. Only use artifacts from successful jobs.
+
+Stage in a clean checkout of the recorded tooling commit with Python 3.11+
+and the release tag available locally. Use a new output directory.
+
+```sh
+git fetch origin tag "${tag:?Set tag to the SDK release tag}"
+python3 -B tools/stage_mobile_sdk.py target/listenmesh-android-dist \
+  target/listenmesh-ios-dist target/mobile-release "$tag"
+(cd target/mobile-release && shasum -a 256 -c SDK-SHA256SUMS)
+```
+
+The staging tool checks both source revisions against the tag and both
+tooling revisions against the current checkout. It verifies each archive's
+checksum, CRCs, paths and expected files, including the nested Kotlin JAR,
+Swift package manifest, module maps, headers and both framework versions.
+Publish the AAR, Swift ZIP, `SDK-PROVENANCE.json` and `SDK-SHA256SUMS`
+together. Keep the CLI and crate checksum file separate. Update the
+[SDK downloads](sdk/README.md#install-a-mobile-sdk) for the new version.
+
+### Mobile SDK history for v0.1.3
+
+The [v0.1.3 tag](https://github.com/Infinifar/listenmesh/tree/v0.1.3)
+at `b22600e` predates the binary packaging tools. Its original CI could
+generate bindings and native libraries. The two mobile release assets
+were built later and added without moving the tag.
+
+- **Android** used a clean checkout of the tag on Rocky and the packaging
+  changes in [`36d1766`](https://github.com/Infinifar/listenmesh/commit/36d1766efc2db21fc15f775a2af7b8710a60ee25).
+  Its AAR matched the branch build from GitLab pipeline 216 byte for byte.
+  The published file retains the original `listenmesh-android-smoke` Kotlin
+  module name. Later tooling uses `listenmesh-android`.
+- **iOS** used [GitHub Actions run 51959465666](https://github.com/Infinifar/listenmesh/actions/runs/51959465666)
+  with `ios_source_tag=v0.1.3` and packaging tools at
+  [`19ec912`](https://github.com/Infinifar/listenmesh/commit/19ec912f8667cf692373c10af1a6dda1f949a141).
+
+The [original checksums](https://github.com/Infinifar/listenmesh/releases/download/v0.1.3/SDK-SHA256SUMS)
+identify those two downloads. That release has no provenance JSON.
+Rebuilding with newer packaging tools can change the bytes. Keep the
+published files intact when testing the backfill workflow.
 
 ### Golden vectors
 

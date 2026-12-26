@@ -168,13 +168,13 @@ android-sdk:
       SDK_SOURCE=.
       if [[ -n "${ANDROID_SOURCE_TAG:-}" ]]; then
         [[ "$ANDROID_SOURCE_TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "Expected vX.Y.Z"; exit 1; }
-        # GitHub owns the release tags. Keep this branch's packaging tools and
-        # smoke consumer separate from the SDK and server under test.
+        # Mirror the GitHub release tag into GitLab first. Keep the SDK
+        # and server separate from this branch's tools and consumer.
         SDK_SOURCE=target/android-source
         mkdir -p target
         mkdir "$SDK_SOURCE"
         git -C "$SDK_SOURCE" init --quiet
-        git -C "$SDK_SOURCE" fetch --no-tags --depth=1 https://github.com/Infinifar/listenmesh.git "refs/tags/$ANDROID_SOURCE_TAG"
+        git -C "$SDK_SOURCE" fetch --no-tags --depth=1 "$CI_REPOSITORY_URL" "refs/tags/$ANDROID_SOURCE_TAG"
         git -C "$SDK_SOURCE" checkout --quiet --detach FETCH_HEAD
       fi
       python3.11 -B "$SDK_SOURCE/sdk/build.py" --android --out-dir target/listenmesh-sdk-android

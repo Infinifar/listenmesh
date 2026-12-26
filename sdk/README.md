@@ -25,14 +25,14 @@ Download [SDK-SHA256SUMS](https://github.com/Infinifar/listenmesh/releases/downl
 into the same folder. Run the matching command to verify the file.
 
 ```sh
-grep '  listenmesh-sdk-android-0.1.3.aar$' SDK-SHA256SUMS | sha256sum -c -
-grep '  listenmesh-sdk-ios-0.1.3.zip$' SDK-SHA256SUMS | shasum -a 256 -c -
+grep '  listenmesh-sdk-android-[0-9.]*[.]aar$' SDK-SHA256SUMS | shasum -a 256 -c -
+grep '  listenmesh-sdk-ios-[0-9.]*[.]zip$' SDK-SHA256SUMS | shasum -a 256 -c -
 ```
 
 ### Android AAR
 
-Put `listenmesh-sdk-android-0.1.3.aar` in the **app module's** `libs/`
-directory. A local AAR has no dependency metadata. Merge these settings
+Copy the verified AAR to `libs/listenmesh.aar` in the **app module**.
+A local AAR has no dependency metadata. Merge these settings
 into the app's `build.gradle.kts`. Gradle resolves the other libraries
 from Google and Maven Central. The tested app uses AGP 9.4.1 and JDK 17.
 
@@ -49,7 +49,7 @@ android {
 }
 
 dependencies {
-    implementation(files("libs/listenmesh-sdk-android-0.1.3.aar"))
+    implementation(files("libs/listenmesh.aar"))
     implementation("androidx.media3:media3-exoplayer:1.11.2")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("net.java.dev.jna:jna:5.18.1@aar")
@@ -80,7 +80,12 @@ fun readClockNs(): ULong = LocalClock().use { it.nowNs() }
 
 ### iOS Swift package
 
-1. Extract `listenmesh-sdk-ios-0.1.3.zip` into a dedicated directory.
+The minimum supported toolchain for the binary SDK is **Xcode 16.4 with
+Apple Swift 6.1.2**. CI uses this version to build the stable Swift module
+interfaces. The iOS 14 deployment target describes which devices can run
+the app. It does not guarantee that older compilers can import the module.
+
+1. Extract the verified iOS ZIP into a dedicated directory.
    Keep `Package.swift` and `ListenMesh.xcframework` together.
 2. In Xcode, add the directory as a local Swift package and select the
    **ListenMesh** product for the app target. SwiftPM embeds the dynamic
@@ -103,8 +108,8 @@ and retains the room until the listener leaves.
 
 ## Generate bindings
 
-For development or desktop builds, start with the [v0.1.3 source tag](https://github.com/Infinifar/listenmesh/tree/v0.1.3)
-to use `RoomClient` and the player adapters. The same build also provides
+For development or desktop builds, start with the source tag matching the
+intended SDK release. `RoomClient` and player adapters require 0.1.3 or later. The same build also provides
 the lower-level codec and timing APIs.
 
 Run the generator from the workspace root with Python 3 and the Rust toolchain
@@ -263,13 +268,15 @@ steps from a checkout with the appropriate platform tools.
 ```sh
 python3 -B sdk/build.py --android
 python3 -B sdk/android/package.py
+cargo build --locked -p lmp-cli
 python3 -B sdk/android/smoke.py --aar target/listenmesh-android-dist/listenmesh.aar \
-  --output target/listenmesh-aar-smoke
+  --output target/listenmesh-aar-smoke --room-server target/debug/lmp
 ```
 
-**iOS** on an Apple Silicon Mac with Xcode and Python 3.11 or newer
+**iOS** on an Apple Silicon Mac with Xcode 16.4 and Python 3.11 or newer
 
 ```sh
+export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
 python3 -B sdk/build.py --ios
 python3 -B sdk/ios/package.py
 installed=$(mktemp -d)
@@ -295,7 +302,10 @@ generated SDK, including the ARM64 iOS Swift package, as a build artifact.
 The `android-sdk` GitLab job packages the Kotlin consumer with both Android
 libraries and runs it on temporary KVM emulators. It tests x86_64 on Android
 API 23 and 35, and arm64-v8a through translation on API 35. The job uploads
-the Kotlin SDK, the smoke APK, and the emulator and instrumentation logs.
+the Kotlin SDK, AAR, test APKs and logs. A separate R8-minified consumer
+uses only the AAR. It joins a WSS room, starts MediaPlayer playback before
+the OpenSubsonic fixture finishes the download, then seeks and pauses with
+an ExoPlayer peer.
 Before installation, the smoke test verifies 16 KB ELF and APK alignment for
 both the ListenMesh and JNA libraries. See `apk-alignment.log` in the job artifact.
 
@@ -330,7 +340,12 @@ The application consumes the local Swift package and runs the same Swift
 checks plus [AVPlayer recovery, natural end and replay](ios/adapters.md#recover-a-failed-track).
 The test links an unsigned device build, then builds and launches
 the app on a temporary simulator. It verifies the result written by the app
-and removes that simulator after the run. The hosted Apple Silicon job passed
+and removes that simulator after the run. For the binary package, CI also
+tests the oldest available iPhone runtime at or above iOS 14 when it is
+older than the SDK-matched runtime. The job logs each runtime. An iOS 14
+run requires a compatible host with that runtime installed.
+
+The hosted Apple Silicon job passed
 this check on iOS 18.5 at `fc7b9c5`. [Hosted iOS test](https://github.com/Infinifar/listenmesh/actions/runs/47307716013/job/144954869237)
 
 To run the same test on a physical iPhone, prepare a project in a new directory.
