@@ -1,7 +1,7 @@
 # Use Media3 ExoPlayer with ListenMesh
 
 Give [Media3RoomPlayer](app/src/main/kotlin/Media3RoomPlayer.kt) exclusive
-control of one local ExoPlayer. Use the [Kotlin bindings](../README.md#kotlin)
+control of one local ExoPlayer. Use the [Android AAR](../README.md#android-aar)
 and the `androidx.media3:media3-exoplayer` dependency shown in the
 [smoke app](app/build.gradle.kts). The app owns the player, audio focus,
 background service and media credentials.

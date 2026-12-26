@@ -9,6 +9,13 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ## [Unreleased]
 
+### Added
+
+- Distribute the [Android AAR and binary iOS Swift package](sdk/README.md#install-a-mobile-sdk)
+  with the Kotlin or Swift bindings, player adapters and native libraries
+  precompiled. CI installs the Android archive into a separate minified app
+  and runs the iOS app against the extracted XCFramework.
+
 ## [0.1.3] - 2026-12-26
 
 ### Added

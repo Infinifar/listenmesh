@@ -76,6 +76,38 @@ the embedded source revisions and the native Windows test receipt. It creates
 the output directory once all checks pass. Attach its files to the GitHub
 release for the same tag.
 
+### Publish mobile SDKs
+
+Use the **same source revision** for both platforms. The files for the
+[mobile installation guide](sdk/README.md#install-a-mobile-sdk) have their
+own checksum list so they can ship alongside the CLI and crate.
+
+1. Use the successful GitLab `android-sdk` artifact. Extract
+   `target/listenmesh-android-dist/` including its `revision` and
+   `SHA256SUMS`. The job builds the AAR and installs a separate R8-minified
+   app using only that binary on the Android emulator matrix.
+2. Use the `listenmesh-ios` artifact from the successful GitHub Actions
+   `iOS SDK application` job. Extract it into `target/listenmesh-ios-dist/`.
+   The job builds a Swift framework per platform with library evolution
+   enabled, combines the two frameworks and runs the device link and
+   simulator tests against the extracted ZIP. For a previously tagged
+   version, dispatch CI with `ios_source_tag` set to the tag and a tooling
+   ref that supports it.
+3. In a checkout with the release tag, stage both tested artifacts using
+   Python 3.11 or later. Check that the tag points to the intended commit.
+   Review the three generated files and attach them together to that
+   GitHub release. Keep the existing CLI and crate checksums intact.
+
+```sh
+python3 -B tools/stage_mobile_sdk.py target/listenmesh-android-dist \
+  target/listenmesh-ios-dist target/mobile-release v0.1.3
+(cd target/mobile-release && sha256sum -c SDK-SHA256SUMS)
+```
+
+The tool checks both recorded commits against the tag, reads the tagged
+crate version, verifies both checksums and rejects missing slices or
+unexpected source files. Use a fresh staging directory for each attempt.
+
 ### Golden vectors
 
 The [conformance vectors](crates/lmp-conformance/vectors/) hold the canonical

@@ -46,8 +46,16 @@ locally configured service and music library aliases.
 - **Music apps** — See the [OpenSubsonic adapter](web/opensubsonic.mjs),
   [Rust track mapping](docs/opensubsonic.md#rust-room-integration) and
   [two-user Navidrome walkthrough](docs/opensubsonic.md#try-it-with-navidrome).
-- **Swift and Kotlin** — Build the UniFFI bindings from source and follow the
-  [SDK guide](sdk/README.md) for desktop, iOS and Android integration.
+- **Android** — [Download the AAR](https://github.com/Infinifar/listenmesh/releases/download/v0.1.3/listenmesh-sdk-android-0.1.3.aar)
+  and [configure Gradle](sdk/README.md#android-aar) for Kotlin, Media3 and
+  MediaPlayer on ARM64 and x86-64.
+- **iOS** — [Download the Swift package](https://github.com/Infinifar/listenmesh/releases/download/v0.1.3/listenmesh-sdk-ios-0.1.3.zip)
+  and [add it to Xcode](sdk/README.md#ios-swift-package) for AVPlayer on
+  ARM64 devices and simulators.
+- **Mobile checksums** — Verify the download with
+  [SDK-SHA256SUMS](https://github.com/Infinifar/listenmesh/releases/download/v0.1.3/SDK-SHA256SUMS).
+- **Desktop and custom builds** — [Generate Swift and Kotlin bindings](sdk/README.md#generate-bindings)
+  with the pinned Rust toolchain.
 
 See the [protocol draft](docs/protocol.md) for the wire format and the
 [roadmap](docs/roadmap.md) for test results and outstanding acceptance work.

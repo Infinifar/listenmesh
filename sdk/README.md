@@ -9,9 +9,101 @@ clock estimation, scheduling, readiness and drift correction.
 For apps with their own session implementation, the lower-level API exposes
 typed LMP messages, the canonical codec, clocks and playback algorithms.
 
+## Install a mobile SDK
+
+The mobile binaries include the room client, the platform adapters and
+the Rust library. Only your app needs to be built. Choose one SDK per app.
+Remove previously copied bindings, adapters and native libraries before
+installing a binary package.
+
+| Download for v0.1.3 | Supported targets | Install |
+|---|---|---|
+| [Android AAR](https://github.com/Infinifar/listenmesh/releases/download/v0.1.3/listenmesh-sdk-android-0.1.3.aar) | API 23+, arm64-v8a and x86_64 | [Gradle settings](#android-aar) |
+| [iOS Swift package](https://github.com/Infinifar/listenmesh/releases/download/v0.1.3/listenmesh-sdk-ios-0.1.3.zip) | iOS 14+, ARM64 device and simulator | [Xcode setup](#ios-swift-package) |
+
+Download [SDK-SHA256SUMS](https://github.com/Infinifar/listenmesh/releases/download/v0.1.3/SDK-SHA256SUMS)
+into the same folder. Run the matching command to verify the file.
+
+```sh
+grep '  listenmesh-sdk-android-0.1.3.aar$' SDK-SHA256SUMS | sha256sum -c -
+grep '  listenmesh-sdk-ios-0.1.3.zip$' SDK-SHA256SUMS | shasum -a 256 -c -
+```
+
+### Android AAR
+
+Put `listenmesh-sdk-android-0.1.3.aar` in the **app module's** `libs/`
+directory. A local AAR has no dependency metadata. Merge these settings
+into the app's `build.gradle.kts`. Gradle resolves the other libraries
+from Google and Maven Central. The tested app uses AGP 9.4.1 and JDK 17.
+
+```kotlin
+android {
+    compileSdk = 36
+    defaultConfig {
+        minSdk = 23
+        ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
+    }
+    compileOptions {
+        isCoreLibraryDesugaringEnabled = true
+    }
+}
+
+dependencies {
+    implementation(files("libs/listenmesh-sdk-android-0.1.3.aar"))
+    implementation("androidx.media3:media3-exoplayer:1.11.2")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+}
+```
+
+Higher compile and minimum SDK versions are fine. Keep only supported ABIs
+in the app's final filters. Use the Android JNA **AAR** to include
+`libjnidispatch.so`. The ListenMesh AAR carries its own R8 consumer rules.
+For network playback, include this permission under `<manifest>`.
+
+```xml
+<uses-permission android:name="android.permission.INTERNET" />
+```
+
+The room API lives in `io.github.infinifar.listenmesh`. The AAR also
+includes the `.example` package for [RoomConnection](android/connection.md),
+[Media3 ExoPlayer](android/media3.md) and
+[MediaPlayer with OpenSubsonic](android/README.md). To confirm native
+loading, call this once in the app.
+
+```kotlin
+import io.github.infinifar.listenmesh.LocalClock
+
+fun readClockNs(): ULong = LocalClock().use { it.nowNs() }
+```
+
+### iOS Swift package
+
+1. Extract `listenmesh-sdk-ios-0.1.3.zip` into a dedicated directory.
+   Keep `Package.swift` and `ListenMesh.xcframework` together.
+2. In Xcode, add the directory as a local Swift package and select the
+   **ListenMesh** product for the app target. SwiftPM embeds the dynamic
+   framework. The archive already contains the Swift bindings and Rust
+   code. Leave the original `ListenMeshFFI.xcframework` out of the app.
+3. Set the deployment target to iOS 14 or later. Choose an ARM64 device
+   or an ARM64 simulator on Apple Silicon. If the simulator target also
+   requests Intel slices, set `EXCLUDED_ARCHS[sdk=iphonesimulator*]` to
+   `x86_64` for the app.
+
+```swift
+import ListenMesh
+
+func readClockNs() -> UInt64 { LocalClock().nowNs() }
+```
+
+See [AVPlayer and WebSocketRoom](ios/adapters.md) for a complete join
+example. The app supplies a playable item from its local account or files
+and retains the room until the listener leaves.
+
 ## Generate bindings
 
-Build the SDK from the [v0.1.3 source tag](https://github.com/Infinifar/listenmesh/tree/v0.1.3)
+For development or desktop builds, start with the [v0.1.3 source tag](https://github.com/Infinifar/listenmesh/tree/v0.1.3)
 to use `RoomClient` and the player adapters. The same build also provides
 the lower-level codec and timing APIs.
 
@@ -159,6 +251,32 @@ The [Android player example](android/README.md) implements `PlayerAdapter`
 and also supports manually supplied snapshots. Each device signs in to its own music account,
 buffers the current and next songs, and reports readiness using the Kotlin SDK.
 The example runs in the Android instrumentation test.
+
+## Build mobile packages as a maintainer
+
+Use the [release handoff](../CONTRIBUTING.md#publish-mobile-sdks) for
+distribution. The following commands reproduce the individual packaging
+steps from a checkout with the appropriate platform tools.
+
+**Android** on a Linux build host with the Android SDK and Gradle
+
+```sh
+python3 -B sdk/build.py --android
+python3 -B sdk/android/package.py
+python3 -B sdk/android/smoke.py --aar target/listenmesh-android-dist/listenmesh.aar \
+  --output target/listenmesh-aar-smoke
+```
+
+**iOS** on an Apple Silicon Mac with Xcode and Python 3.11 or newer
+
+```sh
+python3 -B sdk/build.py --ios
+python3 -B sdk/ios/package.py
+installed=$(mktemp -d)
+mkdir -p "$installed/swift/ios"
+unzip -q target/listenmesh-ios-dist/listenmesh-ios.zip -d "$installed/swift/ios"
+python3 -B sdk/smoke.py ios --sdk-dir "$installed"
+```
 
 ## Run the language tests
 

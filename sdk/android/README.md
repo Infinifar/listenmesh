@@ -8,12 +8,11 @@ the audio directly from the music server using its own account.
 
 ## Connect a library
 
-1. Build the [Kotlin SDK for Android](../README.md#kotlin). Copy
-   [OpenSubsonicAccount.kt](app/src/main/kotlin/OpenSubsonicAccount.kt),
-   [StreamingSource.kt](app/src/main/kotlin/StreamingSource.kt) and
-   [RoomPlayer.kt](app/src/main/kotlin/RoomPlayer.kt) into the app. Add
-   `android.permission.INTERNET` to the manifest. The player uses Android
-   `MediaPlayer` and `MediaDataSource` on API 23 or higher.
+1. [Install the AAR](../README.md#android-aar) and grant the app
+   `android.permission.INTERNET`. The AAR includes `OpenSubsonicAccount`,
+   `StreamingSource` and `RoomPlayer`. Remove any copies of those source
+   files from the app. The adapter uses Android `MediaPlayer` and
+   `MediaDataSource` on API 23 or higher.
 2. Choose a trusted HTTPS server with OpenSubsonic `apiKeyAuthentication`
    and `formPost`. For Navidrome 0.65.0, create a player under the signed-in
    account and generate its API key. Keep the key in local protected storage.

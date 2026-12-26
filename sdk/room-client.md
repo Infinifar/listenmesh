@@ -1,8 +1,9 @@
 # Connect a player to a ListenMesh room
 
-`RoomClient` is available from **ListenMesh 0.1.3**. Build the
-[native library and bindings](README.md#generate-bindings) together from
-the [v0.1.3 source tag](https://github.com/Infinifar/listenmesh/tree/v0.1.3).
+`RoomClient` is available from **ListenMesh 0.1.3**. Start with the
+[Android AAR](README.md#android-aar) or [iOS Swift package](README.md#ios-swift-package).
+For custom builds, generate the [native library and bindings](README.md#generate-bindings)
+from the same source revision.
 
 Use one client per membership. Choose a built-in connector or supply a
 binary WebSocket and a player. The SDK joins the room, estimates room time, follows the queue,

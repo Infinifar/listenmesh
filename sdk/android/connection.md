@@ -1,14 +1,8 @@
 # Connect an Android player over WSS
 
-Copy [RoomConnection.kt](app/src/main/kotlin/RoomConnection.kt) into an app
-using the [Kotlin SDK](../README.md#kotlin) and add the INTERNET permission.
-The example uses OkHttp and its transitive Okio dependency.
-
-```kotlin
-dependencies {
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
-}
-```
+[Install the AAR and its dependencies](../README.md#android-aar) and add the
+INTERNET permission. The AAR includes [RoomConnection](app/src/main/kotlin/RoomConnection.kt)
+under `io.github.infinifar.listenmesh.example`.
 
 Construct the connection and your [player adapter](README.md#use-roomclient)
 on the same playback looper. Keep a strong reference until you close it.
