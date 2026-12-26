@@ -37,7 +37,7 @@ def build_framework(package, work, platform, identifier, version):
     ], cwd=project, check=True)
     framework = products / "ListenMesh.framework"
     binary = framework / "ListenMesh"
-    subprocess.run(["xcrun", "lipo", "-verify_arch", "arm64", binary], check=True)
+    subprocess.run(["xcrun", "lipo", binary, "-verify_arch", "arm64"], check=True)
     # Force the app test to load the stable interface, even on this Xcode.
     modules = framework / "Modules/ListenMesh.swiftmodule"
     for compiled in modules.glob("*.swiftmodule"):
