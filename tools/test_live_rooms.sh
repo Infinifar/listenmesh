@@ -5,7 +5,14 @@ umask 077
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 python=${1:-python3}
-bin=${2:-target/debug}
+# Resolve paths here because Cargo starts the test in crates/lmp-ffi.
+bin=$(cd "${2:-target/debug}" && pwd -P)
+for program in lmp lmp-conformance; do
+  if [[ ! -x "$bin/$program" ]]; then
+    echo "Missing executable $bin/$program. Build the workspace first." >&2
+    exit 1
+  fi
+done
 
 LMP_RECOVERY_CLI="$bin/lmp" cargo test --locked -p lmp-ffi --test web_interop \
   recovery::sigint_restart -- --ignored --exact --nocapture
