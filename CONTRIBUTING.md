@@ -86,7 +86,8 @@ runs on branches. Pushing only a tag does not start it.
 To package an **older** release, choose a single packaging commit for
 both jobs and check out that commit locally. The consumer tests must match
 the target SDK's API. For v0.1.3, use a branch at the [PR #29 merge](https://github.com/Infinifar/listenmesh/commit/f0b6b0b8db7607a631d82acdc5a6cf8dd2ef10a9)
-on both remotes. Later Android tests require the new Media3 stream factory.
+on both remotes. The current Android job detects older SDKs before Gradle
+because the streaming and routing checks require the 0.1.4 adapter API.
 Set `tag` to the existing
 GitHub release tag. Mirror the tag into the GitLab test repository before
 starting the jobs. For example, with GitHub as `origin` and GitLab as

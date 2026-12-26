@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarize capacity_local.py resources, or sample a new private Linux run.
 
-  capacity_metrics.py summary DIR
+  capacity_metrics.py summary DIR [--require-pass]
   capacity_metrics.py collect DIR [--interval-ms 1000] -- [capacity_local.py options except --output]
 
 Only samples inside the scheduled measurement count. The first and last
@@ -18,7 +18,6 @@ import math
 import os
 from pathlib import Path
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -26,6 +25,7 @@ import time
 
 RUNNER = Path(__file__).with_name("capacity_local.py")
 TCP = ("RetransSegs", "ListenDrops", "ListenOverflows", "TCPBacklogDrop", "TCPRcvQDrop")
+SAMPLING = ("interval_ms", "node_udp_sockets", "worker_udp_sockets")
 CPU = ("node_cpu_s", "worker_cpu_s")
 DROPS = ("udp_node_drops", "udp_worker_drops")
 FIELDS = ("mono_ns", *CPU, "node_rss", "worker_rss", *DROPS, "udp_q_peak", *TCP)
@@ -103,12 +103,56 @@ def verify_report(output, plan, release):
                 p99_below_50_ms=report["p99_below_50_ms"] == "true")
 
 
+def worker_sockets(plan):
+    return 0 if plan["transport"] == "wss" else plan["sources_per_worker"]
+
+
+def effective_buffer(path, prefix, sockets):
+    with path.open() as stream:
+        # A node's other fields include a certificate path which can contain spaces.
+        reports = [fields(" ".join(token for token in line.split() if token.startswith(
+            ("udp_recv_buffer_bytes=", "udp_recv_sockets=")))) for line in stream if line.startswith(prefix)]
+    if (len(reports) != 1 or reports[0].get("udp_recv_sockets") != str(sockets)
+            or int(reports[0].get("udp_recv_buffer_bytes", "0")) <= 0):
+        raise ValueError(f"missing or inconsistent UDP receive settings in {path}")
+    return int(reports[0]["udp_recv_buffer_bytes"])
+
+
+def udp_settings(output, plan, node_count, worker_count):
+    sources = worker_sockets(plan)
+    workers = len(plan["workers"])
+    if node_count != plan["udp_recv_sockets"] or worker_count != sources * workers:
+        raise ValueError("observed UDP socket counts differ from the plan")
+    node = effective_buffer(output / "node.log", "listening=", node_count)
+    requested = plan.get("worker_udp_recv_buffer")
+    buffers = None
+    if sources and requested is not None:
+        buffers = [effective_buffer(output / f"worker-{i}.log", "udp_recv_buffer_bytes=", sources)
+                   for i in range(1, workers + 1)]
+    return dict(node_sockets=node_count, worker_sockets=worker_count, sources_per_worker=sources,
+                node_requested_bytes=plan["udp_recv_buffer"], node_effective_bytes=node,
+                worker_requested_bytes=requested, worker_effective_bytes=buffers)
+
+
+def check_coverage(width, interval_ms, count, first_offset, last_gap, max_gap):
+    period = interval_ms * 1_000_000
+    if not 0 < period <= width:
+        raise ValueError("sampling interval must be positive and fit in the resource window")
+    expected = (width + period - 1) // period
+    if (first_offset * 2 > period or last_gap > period or max_gap * 2 > period * 3
+            or count * 10 < expected * 9 or (first_offset + last_gap) * 10 > width):
+        raise ValueError(f"insufficient sampling coverage: {count} samples over {width / SECOND:g}s, "
+                         f"interval={interval_ms}ms first_offset={first_offset / SECOND:g}s "
+                         f"last_gap={last_gap / SECOND:g}s max_gap={max_gap / SECOND:g}s")
+
+
 def summarize(output):
     plan = json.loads((output / "plan.json").read_text())
     release = json.loads((output / "release.json").read_text())
     start, end = window(plan, release)
     result = verify_report(output, plan, release)
-    first = last = None
+    first = last = sampling = None
+    max_gap = 0
     count = peak_combined = peak_queue = 0
     peak_rss = {"node": 0, "worker": 0}
     previous = 0
@@ -118,6 +162,9 @@ def summarize(output):
         if len(set(header)) != len(header) or not set(FIELDS).issubset(header):
             raise ValueError("invalid metrics CSV header")
         owned = "run_id" in header
+        recorded = bool(set(SAMPLING).intersection(header))
+        if recorded and not (owned and set(SAMPLING).issubset(header)):
+            raise ValueError("incomplete metrics sampling metadata")
         for row in reader:
             if None in row or None in row.values() or (owned and row["run_id"] != str(release["run_id"])):
                 raise ValueError(f"invalid or mismatched metrics row {reader.line_num}")
@@ -127,13 +174,23 @@ def summarize(output):
             previous = stamp
             if not start <= stamp <= end:
                 continue
-            data = {key: float(row[key]) if key in CPU else int(row[key]) for key in FIELDS}
+            if recorded:
+                metadata = tuple(int(row[key]) for key in SAMPLING)
+                if sampling is not None and sampling != metadata:
+                    raise ValueError("sampling interval or UDP socket counts changed")
+                sampling = metadata
+            data = {key: float(row[key]) if key in CPU else int(row[key]) for key in FIELDS
+                    if key not in TCP[1:] or row[key] != ""}
             if any(value < 0 or not math.isfinite(value) for value in data.values()):
                 raise ValueError("invalid resource sample")
             if min(data["node_rss"], data["worker_rss"]) == 0:
                 raise ValueError("missing participant during measurement")
-            if last and any(data[key] < last[key] for key in (*CPU, *DROPS, *TCP)):
-                raise ValueError("resource counter decreased during measurement")
+            if last:
+                max_gap = max(max_gap, stamp - last["mono_ns"])
+                if data.keys() != last.keys():
+                    raise ValueError("available TCP counters changed during measurement")
+                if any(data[key] < last[key] for key in (*CPU, *DROPS, *TCP) if key in data):
+                    raise ValueError("resource counter decreased during measurement")
             first = first or data
             last = data
             count += 1
@@ -143,18 +200,25 @@ def summarize(output):
             peak_queue = max(peak_queue, data["udp_q_peak"])
     if count < 2:
         raise ValueError("need two samples inside the measurement window")
+    first_offset, last_gap = first["mono_ns"] - start, end - last["mono_ns"]
     seconds = (last["mono_ns"] - first["mono_ns"]) / SECOND
+    if sampling is not None:
+        interval_ms, node_count, worker_count = sampling
+        check_coverage(end - start, interval_ms, count, first_offset, last_gap, max_gap)
+        result["udp_receive"] = udp_settings(output, plan, node_count, worker_count)
 
     def delta(key):
         return last[key] - first[key]
 
     result.update(run_id=release["run_id"], samples=count, scheduled_s=(end - start) / SECOND,
-                  sampled_s=seconds, first_offset_s=(first["mono_ns"] - start) / SECOND,
-                  last_gap_s=(end - last["mono_ns"]) / SECOND,
+                  sampled_s=seconds, first_offset_s=first_offset / SECOND, last_gap_s=last_gap / SECOND,
+                  last_sample_monotonic_ns=last["mono_ns"], max_gap_s=max_gap / SECOND,
+                  interval_ms=sampling[0] if sampling else None, coverage_checked=sampling is not None,
+                  sampled_fraction=round((last["mono_ns"] - first["mono_ns"]) / (end - start), 6),
                   peak_combined_rss_bytes=peak_combined,
                   udp_scope="participant_socket_inodes" if owned else "legacy_loopback_address_filter",
                   peak_node_udp_rx_queue_bytes=peak_queue,
-                  tcp_network_namespace_delta={key: delta(key) for key in TCP})
+                  tcp_network_namespace_delta={key: delta(key) if key in first else None for key in TCP})
     for role in ("node", "worker"):
         result[role] = dict(mean_cpu_cores=round(delta(role + "_cpu_s") / seconds, 6),
                             peak_rss_bytes=peak_rss[role],
@@ -165,10 +229,18 @@ def summarize(output):
 def tcp_counters(proc):
     result = {}
     for filename, group, keys in (("snmp", "Tcp:", TCP[:1]), ("netstat", "TcpExt:", TCP[1:])):
-        names, values = [line.split()[1:] for line in (proc / "net" / filename).read_text().splitlines()
-                         if line.startswith(group)]
-        counters = dict(zip(names, values, strict=True))
-        result.update({key: int(counters[key]) for key in keys})
+        path = proc / "net" / filename
+        try:
+            lines = [line.split()[1:] for line in path.read_text().splitlines() if line.startswith(group)]
+        except FileNotFoundError:
+            lines = []
+        if lines and (len(lines) != 2 or len(lines[0]) != len(lines[1])):
+            raise ValueError(f"malformed {group} counters in {path}")
+        counters = dict(zip(*lines)) if lines else {}
+        if group == "Tcp:" and "RetransSegs" not in counters:
+            raise ValueError(f"required Linux TCP counter RetransSegs unavailable in {path}")
+        # Blank CSV cells become null deltas. A missing extension is not zero loss.
+        result.update({key: int(counters[key]) if key in counters else None for key in keys})
     return result
 
 
@@ -192,15 +264,29 @@ def participants(output, plan, coordinator, proc):
         birth, _, _ = process_stats(directory, coordinator)
         role = "worker" if index else "node"
         processes.append((role, directory, birth))
-        if index and plan["transport"] == "wss":
-            continue  # WSS-only generators do not open UDP endpoints.
-        for fd in (directory / "fd").iterdir():
-            try:
-                info = fd.stat()
-            except FileNotFoundError:
-                continue
-            if stat.S_ISSOCK(info.st_mode):
-                sockets[info.st_ino] = role
+    # The node binds UDP before accepting WSS peers. Walk fd links lazily
+    # and stop once all planned UDP socket inodes have been identified.
+    with (proc / "net/udp").open() as stream:
+        next(stream, None)
+        udp = {f"socket:[{inode}]": int(inode) for inode in (line.split()[9] for line in stream)}
+    for role, directory, _ in processes:
+        wanted = plan["udp_recv_sockets"] if role == "node" else worker_sockets(plan)
+        if wanted == 0:
+            continue
+        found = set()
+        with os.scandir(directory / "fd") as entries:
+            for entry in entries:
+                try:
+                    inode = udp.get(os.readlink(entry.path))
+                except FileNotFoundError:
+                    continue
+                if inode is not None:
+                    found.add(inode)
+                    if len(found) == wanted:
+                        break
+        if len(found) != wanted or found.intersection(sockets):
+            raise ValueError(f"expected {wanted} distinct UDP sockets for {role} PID {directory.name}")
+        sockets.update(dict.fromkeys(found, role))
     return processes, sockets
 
 
@@ -236,12 +322,16 @@ def monitor(process, output, writer, interval_ms):
     processes, sockets = participants(output, plan, process.pid, proc)
     _, expected = udp_counters(proc, sockets)
     worker_count = sum(sockets[inode] == "worker" for inode in expected)
-    planned = 0 if plan["transport"] == "wss" else len(plan["workers"]) * plan["sources_per_worker"]
-    if worker_count != planned or worker_count == len(expected):
-        raise ValueError("missing UDP sockets for a participant group")
+    node_count = len(expected) - worker_count
+    if (worker_count != len(plan["workers"]) * worker_sockets(plan)
+            or node_count != plan["udp_recv_sockets"]):
+        raise ValueError("participant UDP socket counts differ from plan")
     tick_rate, page_size = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE")
+    period = interval_ms * 1_000_000
+    # Reserve time for the final read without extending the window into teardown.
+    final = end - min((end - start) // 20, period // 4, 50_000_000)
     target = start
-    while target <= end:
+    while True:
         try:
             process.wait(timeout=max(0, (target - time.monotonic_ns()) / SECOND))
             break
@@ -253,7 +343,9 @@ def monitor(process, output, writer, interval_ms):
         udp, found = udp_counters(proc, sockets)
         if found != expected:
             raise ValueError("participant UDP sockets changed during measurement")
-        row = dict(run_id=release["run_id"], mono_ns=now, node_cpu_s=0, worker_cpu_s=0,
+        row = dict(run_id=release["run_id"], interval_ms=interval_ms,
+                   node_udp_sockets=node_count, worker_udp_sockets=worker_count,
+                   mono_ns=now, node_cpu_s=0, worker_cpu_s=0,
                    node_rss=0, worker_rss=0, **udp, **tcp_counters(proc))
         for role, directory, birth in processes:
             current, ticks, rss = process_stats(directory, process.pid)
@@ -262,7 +354,10 @@ def monitor(process, output, writer, interval_ms):
             row[role + "_cpu_s"] += ticks / tick_rate
             row[role + "_rss"] += rss * page_size
         writer.writerow(row)
-        target = now + interval_ms * 1_000_000
+        if now >= final:
+            break
+        # Skip missed deadlines. Back-to-back catch-up samples hide stalls.
+        target = min(final, start + ((now - start) // period + 1) * period)
 
 
 def collect(output, options, interval_ms):
@@ -275,7 +370,7 @@ def collect(output, options, interval_ms):
     command = [sys.executable, "-B", RUNNER, *options, "--output", output]
     fd = os.open(metrics_file(output), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", buffering=1, newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=("run_id", *FIELDS))
+        writer = csv.DictWriter(stream, fieldnames=("run_id", *SAMPLING, *FIELDS))
         writer.writeheader()
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True) as process:
             try:
@@ -295,6 +390,7 @@ def main():
     parser.add_argument("action", choices=("summary", "collect"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--interval-ms", type=int, default=1000)
+    parser.add_argument("--require-pass", action="store_true", help="exit 1 on a failed pooled P99 verdict")
     args, options = parser.parse_known_args()
     try:
         status = 0
@@ -309,8 +405,9 @@ def main():
                 return status
         elif options:
             parser.error("unexpected arguments for summary")
-        print(json.dumps(summarize(args.output), indent=2))
-        return status
+        summary = summarize(args.output)
+        print(json.dumps(summary, indent=2))
+        return status or int(args.require_pass and not summary["p99_below_50_ms"])
     except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, csv.Error) as error:
         parser.error(str(error))
 

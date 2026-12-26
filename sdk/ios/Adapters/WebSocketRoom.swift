@@ -92,7 +92,10 @@ private final class RoomSocket: NSObject, RoomTransport, URLSessionWebSocketDele
         self.origin = origin
     }
 
-    static func authority(_ raw: String, scheme: String) throws -> URL {
+    static func authority(_ input: String, scheme: String) throws -> URL {
+        // Accept one trailing slash on a WSS authority, as the Android connector does.
+        // Origin is an exact HTTP header and is never normalized.
+        let raw = scheme == "wss" && input.hasSuffix("/") ? String(input.dropLast()) : input
         guard raw.utf8.allSatisfy({ (33...126).contains($0) }), !raw.contains("%"),
               !raw.contains("\\"), !raw.hasSuffix(":"),
               let parts = URLComponents(string: raw), parts.scheme == scheme,

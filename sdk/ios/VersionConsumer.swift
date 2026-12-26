@@ -62,7 +62,7 @@ func verifyVersion() async throws -> String {
             try check(client.status() == .reconnecting && client.routeIssue() == issue,
                       "Invalid retry changed the blocked route")
             try check(issues == Array(expected.prefix(retries + 1)), "Missing or duplicate route callback")
-            try room.retryRoute(server: retries == 0 ? alternate : server)
+            try room.retryRoute(server: retries == 0 ? alternate + "/" : server)
             try check(client.routeIssue() == nil, "Explicit retry did not clear the route failure")
             retries += 1
             continue

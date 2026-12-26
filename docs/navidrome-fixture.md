@@ -1,9 +1,9 @@
 # Test two OpenSubsonic accounts with Navidrome
 
 This opt-in integration test starts a disposable [Navidrome 0.65.0](https://github.com/navidrome/navidrome/releases/tag/v0.65.0)
-server. It requires Python 3.11+, the Navidrome executable and FFmpeg on the
-test host. Run it on a trusted machine with an isolated loopback interface.
-It takes no personal credentials or music directory.
+server. It requires Python 3.11+, the Navidrome executable and a
+loopback interface. The WAV fixture requests raw audio and needs no transcoder.
+Run it on a trusted, isolated machine. It takes no personal credentials or music directory.
 
 On Linux x86-64, download the official
 [tar archive](https://github.com/navidrome/navidrome/releases/download/v0.65.0/navidrome_0.65.0_linux_amd64.tar.gz)

@@ -152,6 +152,8 @@ impl Peer {
             frame = self.socket.next() => match frame.ok_or("capacity WebSocket ended")?? {
                 Message::Binary(bytes) => {
                     let now = self.clock.now_ns();
+                    // Stale state and duplicate or expired probe replies are
+                    // decodable, but must not keep a dead session alive.
                     if self.session.receive(&bytes, now)? {
                         self.last_activity = now;
                     }
@@ -164,3 +166,6 @@ impl Peer {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

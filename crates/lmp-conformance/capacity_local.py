@@ -56,6 +56,8 @@ def plan_run(args):
         "sources_per_worker": args.sources,
         "rounds": args.rounds,
         "round_ms": args.round_ms,
+        "udp_recv_sockets": args.udp_recv_sockets,
+        "udp_recv_buffer": args.udp_recv_buffer,
         "worker_udp_recv_buffer": args.worker_udp_recv_buffer,
         "workers": workers,
     }

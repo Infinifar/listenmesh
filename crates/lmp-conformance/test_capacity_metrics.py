@@ -4,6 +4,7 @@ import csv
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -54,6 +55,8 @@ class SummaryTests(unittest.TestCase):
     def test_legacy_samples_exclude_admission_and_shutdown(self):
         result = self.summary()
         self.assertEqual(result["samples"], 3)
+        self.assertFalse(result["coverage_checked"])
+        self.assertIsNone(result["interval_ms"])
         self.assertEqual(result["sampled_s"], 3.5)
         self.assertEqual(result["admission_retries"], 3)
         self.assertEqual(result["node"], dict(mean_cpu_cores=2, peak_rss_bytes=100, udp_socket_drops=2))
@@ -62,6 +65,80 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result["peak_node_udp_rx_queue_bytes"], 8)
         self.assertEqual(result["tcp_network_namespace_delta"]["RetransSegs"], 6)
         self.assertEqual(result["udp_scope"], "legacy_loopback_address_filter")
+
+    def recorded_samples(self):
+        self.plan.update(udp_recv_buffer=1024, udp_recv_sockets=2, sources_per_worker=3,
+                         worker_udp_recv_buffer=4096)
+        (self.output / "plan.json").write_text(json.dumps(self.plan))
+        (self.output / "node.log").write_text(
+            "listening=127.0.0.1:5000 node=bench certificate=path with spaces "
+            "udp_recv_buffer_bytes=2048 udp_recv_sockets=2\n")
+        for index in (1, 2):
+            path = self.output / f"worker-{index}.log"
+            path.write_text(f"udp_recv_buffer_bytes={index * 4096} udp_recv_sockets=3\n" + path.read_text())
+        self.rows = [dict(self.rows[2], run_id=17, interval_ms=1000, node_udp_sockets=2,
+                          worker_udp_sockets=6, mono_ns=int(second * metrics.SECOND))
+                     for second in [10, 11, 12, 13, 13.95]]
+
+    def test_recorded_udp_settings_and_sample_span(self):
+        self.recorded_samples()
+        result = self.summary()
+        self.assertTrue(result["coverage_checked"])
+        self.assertEqual(result["interval_ms"], 1000)
+        self.assertEqual(result["sampled_fraction"], 0.9875)
+        self.assertEqual(result["last_sample_monotonic_ns"], self.rows[-1]["mono_ns"])
+        self.assertEqual(result["max_gap_s"], 1)
+        self.assertEqual(result["udp_receive"], dict(
+            node_sockets=2, worker_sockets=6, sources_per_worker=3,
+            node_requested_bytes=1024, node_effective_bytes=2048,
+            worker_requested_bytes=4096, worker_effective_bytes=[4096, 8192]))
+
+    def test_reject_late_start_early_stop_or_internal_hole(self):
+        self.recorded_samples()
+        for index in (0, 2, -1):
+            with self.subTest(index=index):
+                row = self.rows.pop(index)
+                with self.assertRaisesRegex(ValueError, "coverage"):
+                    self.summary()
+                self.rows.insert(index if index != -1 else len(self.rows), row)
+        with patch.dict(self.rows[1], interval_ms=500), self.assertRaisesRegex(ValueError, "changed"):
+            self.summary()
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            metrics.check_coverage(30 * metrics.SECOND, 1000, 24, 0, 0, 1_400_000_000)
+
+    def test_reject_inconsistent_udp_socket_evidence(self):
+        self.recorded_samples()
+        for row in self.rows:
+            row["node_udp_sockets"] = 1
+        with self.assertRaisesRegex(ValueError, "socket counts"):
+            self.summary()
+        for row in self.rows:
+            row["node_udp_sockets"] = 2
+        log = self.output / "worker-2.log"
+        log.write_text(log.read_text().replace("udp_recv_sockets=3", "udp_recv_sockets=1"))
+        with self.assertRaisesRegex(ValueError, "worker-2"):
+            self.summary()
+
+    def test_optional_tcp_deltas_are_unavailable_not_zero(self):
+        self.recorded_samples()
+        for row in self.rows:
+            row["TCPRcvQDrop"] = None
+        self.assertIsNone(self.summary()["tcp_network_namespace_delta"]["TCPRcvQDrop"])
+        self.rows[-1]["TCPRcvQDrop"] = 0
+        with self.assertRaisesRegex(ValueError, "available TCP"):
+            self.summary()
+
+    def test_summary_only_uses_latency_exit_code_if_requested(self):
+        self.summary()
+        command = [sys.executable, "-B", metrics.__file__, "summary", self.output]
+        path = self.output / "report.txt"
+        for verdict, flags, expected in (("true", ["--require-pass"], 0), ("false", [], 0),
+                                         ("false", ["--require-pass"], 1)):
+            if verdict == "false":
+                path.write_text(path.read_text().replace("2.010", "51.000").replace("true", "false"))
+            result = subprocess.run([*command, *flags], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["p99_below_50_ms"], verdict == "true")
 
     def test_matching_release_required(self):
         for row in self.rows:
@@ -125,8 +202,42 @@ class CollectorTests(unittest.TestCase):
             "TcpExt: ListenDrops TCPRcvQDrop ListenOverflows TCPBacklogDrop\nTcpExt: 1 4 2 3\n")
         self.assertEqual(metrics.tcp_counters(self.path), dict(zip(metrics.TCP, [5, 1, 2, 3, 4])))
 
+    def test_missing_optional_and_required_linux_tcp_counters(self):
+        (self.net / "snmp").write_text("Tcp: RetransSegs\nTcp: 13\n")
+        self.assertIsNone(metrics.tcp_counters(self.path)["ListenDrops"])
+        (self.net / "netstat").write_text("TcpExt: ListenDrops\nTcpExt: 9\n")
+        counters = metrics.tcp_counters(self.path)
+        self.assertEqual(counters["ListenDrops"], 9)
+        self.assertIsNone(counters["TCPRcvQDrop"])
+        (self.net / "snmp").write_text("Tcp: InSegs\nTcp: 99\n")
+        with self.assertRaisesRegex(ValueError, "RetransSegs.*snmp"):
+            metrics.tcp_counters(self.path)
+
+    def test_wss_only_has_node_udp_sockets(self):
+        for name, pid in (("node", 1), ("worker-1", 2)):
+            (self.path / f"{name}.pid").write_text(str(pid))
+        (self.net / "udp").write_text("header\n" + "".join(
+            f"1: 0100007F:1111 00000000:0000 07 0:0 0:0 0 1 0 {inode} 2 0 0\n" for inode in [101, 102]))
+        fd = self.path / "1/fd"
+        fd.mkdir(parents=True)
+        for index, inode in enumerate((99, 101, 102)):
+            (fd / str(index)).symlink_to(f"socket:[{inode}]")
+        plan = dict(workers=[{}], transport="wss", sources_per_worker=32, udp_recv_sockets=2,
+                    udp_recv_buffer=4096, worker_udp_recv_buffer=1024)
+        with patch.object(metrics, "process_stats", return_value=(1, 0, 2)):
+            _, sockets = metrics.participants(self.path, plan, 4, self.path)
+            self.assertEqual(sockets, {101: "node", 102: "node"})
+            (fd / "2").unlink()
+            with self.assertRaisesRegex(ValueError, "2 distinct UDP"):
+                metrics.participants(self.path, plan, 4, self.path)
+        (self.path / "node.log").write_text("listening=local udp_recv_buffer_bytes=8192 udp_recv_sockets=2\n")
+        settings = metrics.udp_settings(self.path, plan, 2, 0)
+        self.assertIsNone(settings["worker_effective_bytes"])
+        self.assertEqual(settings["worker_sockets"], 0)
+
     def test_observe_owned_processes_only_between_start_and_end(self):
-        worker_count = dict(workers=[{}], transport="mixed", sources_per_worker=1, rounds=2, round_ms=1000)
+        worker_count = dict(workers=[{}], transport="mixed", sources_per_worker=1, udp_recv_sockets=1,
+                            rounds=2, round_ms=1000)
         release = dict(run_id=12, start_monotonic_ns=metrics.SECOND)
         (self.path / "plan.json").write_text(json.dumps(worker_count))
         (self.path / "release.json").write_text(json.dumps(release))
@@ -146,6 +257,7 @@ class CollectorTests(unittest.TestCase):
         rows = [call.args[0] for call in writer.writerow.call_args_list]
         self.assertEqual([row["mono_ns"] for row in rows], [n * metrics.SECOND for n in (1, 2, 3)])
         self.assertEqual(rows[0]["run_id"], 12)
+        self.assertEqual(tuple(rows[0][key] for key in metrics.SAMPLING), (1000, 1, 1))
         self.assertEqual(rows[0]["worker_rss"], 5 * metrics.os.sysconf("SC_PAGE_SIZE"))
 
     def test_duplicate_pid_rejected(self):

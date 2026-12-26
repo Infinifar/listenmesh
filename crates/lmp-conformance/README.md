@@ -319,16 +319,36 @@ Use `summary` to repeat the analysis without launching any processes.
 python3.11 -B crates/lmp-conformance/capacity_metrics.py collect target/observed \
   --interval-ms 1000 -- --transport mixed --rooms 2 --members 4 \
   --rounds 3 --round-ms 10000 --max-connections 8
-python3.11 -B crates/lmp-conformance/capacity_metrics.py summary target/observed
+python3.11 -B crates/lmp-conformance/capacity_metrics.py summary target/observed --require-pass
 ```
 
-Keep `target/observed.metrics.csv` next to the run directory. Only the
-first and last samples **inside** the scheduled monotonic interval bound
-the CPU and counter deltas. Compare `sampled_s` with `scheduled_s` and
-allow at least two samples. The worker values sum all generators. Combined
-peak RSS uses simultaneous samples. UDP drops come from the participant
-socket inodes recorded after admission. The receive queue peak is the
-largest sampled value on a single node socket. Older address-filtered
-CSVs are labeled separately. TCP deltas cover all traffic in the network
-namespace, including unrelated activity. Admission retries come from
-each worker's readiness line, outside the measured latency interval.
+Keep `target/observed.metrics.csv` next to the run directory. On valid
+data, `summary` prints JSON even when pooled P99 misses its target. Add
+`--require-pass` to exit 1 on a miss, as `collect` already does. Missing
+participants, invalid reports or insufficient sampling fail either way.
+
+Resource measurements cover the scheduled intent window of
+`rounds × round_ms`. The sampler aims for one last observation just
+before the deadline. CPU and counter deltas use the first and last
+in-window samples. Late final responses still count toward P99 but
+resource sampling excludes the subsequent liveness and disconnect period.
+Check `last_sample_monotonic_ns`, `last_gap_s` and `sampled_fraction`.
+
+Choose a sampling interval no longer than the window. New CSVs must cover
+at least 90% of its duration and contain at least 90% of the scheduled
+periodic samples, with a minimum of two. The first sample must arrive
+within half an interval and the last within one interval of the end.
+Gaps over 1.5 intervals fail. Older CSVs lack cadence metadata and retain
+the two-sample minimum with `coverage_checked=false`.
+
+Worker CPU and RSS sum all generators. Combined peak RSS uses simultaneous
+samples. UDP drops cover participant socket inodes identified after
+admission. The receive queue peak is the largest sampled value on one node
+socket. Older address-filtered CSVs are labeled separately. `udp_receive`
+compares socket counts with the plan. Each QUIC or mixed worker binds one
+UDP socket per source, and WSS-only workers bind none. Effective receive
+buffers are the minimum reported per node or worker, in worker order.
+Worker effective values are null for system defaults or WSS-only runs.
+TCP deltas cover the whole network namespace including unrelated traffic.
+Unavailable TCP extension counters are null. Admission retries come from
+each worker's readiness line before the latency interval.

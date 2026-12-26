@@ -47,6 +47,7 @@ linux-tests:
       fi
     - node --test tools/test_web_protocol.mjs tools/test_web_audio.mjs
     - timeout 90s target/debug/lmp-conformance target/debug/lmp target/debug/lmp
+    - timeout 360s bash tools/test_live_rooms.sh python3.11
     - timeout 180s bash tools/test_web_browser.sh
 
 linux-msrv:
@@ -179,6 +180,10 @@ android-sdk:
         [[ "$ANDROID_SOURCE_TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "Expected vX.Y.Z"; exit 1; }
         # Mirror the GitHub release tag into GitLab first. Keep the SDK
         # and server separate from this branch's tools and consumer.
+        if [[ "$ANDROID_SOURCE_TAG" == v0.1.[0-3] ]]; then
+          echo "These consumer tests require the 0.1.4 adapter API. For v0.1.3 use the PR #29 tooling commit f0b6b0b on both remotes (CONTRIBUTING.md)." >&2
+          exit 1
+        fi
         SDK_SOURCE=target/android-source
         mkdir -p target
         mkdir "$SDK_SOURCE"

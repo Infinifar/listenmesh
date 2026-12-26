@@ -72,6 +72,10 @@ jobs:
       - name: QUIC interoperability scenarios
         if: runner.os == 'Linux'
         run: target/debug/lmp-conformance target/debug/lmp target/debug/lmp
+      - name: Mixed room recovery and live capacity checks
+        if: runner.os == 'Linux'
+        timeout-minutes: 6
+        run: bash tools/test_live_rooms.sh
       - name: Chromium room interoperability
         if: runner.os == 'Linux'
         timeout-minutes: 5
@@ -94,9 +98,7 @@ jobs:
       - run: python3 -B tools/test_prepare_mobile_distribution.py
       - run: python3 -B sdk/android/test_maven_smoke.py
       - name: Verify permissions and range reads with Navidrome
-        run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
-          bash tools/ci_navidrome.sh
+        run: bash tools/ci_navidrome.sh
       - run: python3 -B tools/test_verify_mobile_sdk.py
       - run: python3 -B sdk/ios/test_package.py
       - run: python3 -B sdk/android/test_room_music.py

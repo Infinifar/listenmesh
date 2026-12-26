@@ -19,7 +19,6 @@ if [[ -z "${NAVIDROME_BIN:-}" ]]; then
   export NAVIDROME_BIN="$dist/navidrome"
 fi
 printf '5b2f75e996207354535dec7cc2bdeed3d8fd5321c9e08d814a837139f8ada8df  %s\n' "$NAVIDROME_BIN" | sha256sum -c -
-command -v ffmpeg >/dev/null
 python="${1:-python3}"
 if (( $# > 1 )); then
   shift

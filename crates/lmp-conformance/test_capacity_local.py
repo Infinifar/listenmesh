@@ -74,8 +74,9 @@ class CapacityLocalTest(unittest.TestCase):
             """)
         ready = dedent("""\
             web = ""
-            if options.get("--transport") == "mixed":
-                web = f" transport=mixed wss_connected={rooms * members // 2}"
+            if mode := options.get("--transport"):
+                count = rooms * members // 2 if mode == "mixed" else rooms * members
+                web = f" transport={mode} wss_connected={count}"
             print(f'ready rooms={rooms} members_per_room={members} '
                   f'connected={rooms * members} run_id={run_id}{web}', flush=True)
             start = int(sys.stdin.readline()) * 1_000_000_000
@@ -128,7 +129,17 @@ class CapacityLocalTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL required to create a private test identity")
     def test_mixed_run_correlates_mock_node_and_worker_with_private_test_identity(self):
-        worker = self.worker(dedent("""            import hashlib
+        self.check_web_run("mixed", 4)
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL required to create a private test identity")
+    def test_wss_run_has_no_quic_connections(self):
+        self.check_web_run("wss", 8)
+
+    def check_web_run(self, transport, expected):
+        worker = self.worker(dedent("""\
+            import hashlib
+            mode = options["--transport"]
+            web = members // 2 if mode == "mixed" else members
             assert options["--wss-address"] == "127.0.0.1:9443"
             assert sys.argv.count("--source-ip") == 4
             pin = hashlib.sha256(Path(options["--wss-cert-der"]).read_bytes()).hexdigest()
@@ -138,20 +149,24 @@ class CapacityLocalTest(unittest.TestCase):
                                  "room", "round", "latency_ns", "total_rooms", "scheduled_unix_ns", "run_id",
                                  "transport", "wss_node", "wss_certificate_sha256", "wss_members"))
                 writer.writerow((sys.argv[2], "ab" * 32, start, options["--round-ms"], members, 0, 0,
-                                 1000, 1, start, run_id, "mixed", options["--wss-address"], pin, members // 2))
+                                 1000, 1, start, run_id, mode, options["--wss-address"], pin, web))
             """))
         run = self.run_capacity("--node", self.node(), "--worker", worker, "--rooms", "1", "--members", "8",
-                                "--rounds", "1", "--sources", "4", "--transport", "mixed", "--timeout", "5")
+                                "--rounds", "1", "--sources", "4", "--transport", transport, "--timeout", "5")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("transport=mixed wss_connected=4 quic_connected=4", run.stdout)
+        self.assertIn(f"transport={transport} wss_connected={expected} quic_connected={8 - expected}", run.stdout)
         self.assertEqual((self.output / "wss-key.pem").stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.output / "join.token").stat().st_size, 32)
         self.assert_children_reaped(("node", "worker-1"))
 
-    def test_dry_run_records_the_worker_receive_buffer(self):
-        run = self.run_capacity("--dry-run", "--rooms", "5", "--worker-udp-recv-buffer", "4194304")
+    def test_dry_run_records_udp_receive_settings(self):
+        run = self.run_capacity("--dry-run", "--rooms", "5", "--worker-udp-recv-buffer", "4194304",
+                                "--udp-recv-sockets", "8", "--udp-recv-buffer", "123456")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(json.loads(run.stdout)["worker_udp_recv_buffer"], 4194304)
+        plan = json.loads(run.stdout)
+        self.assertEqual(plan["worker_udp_recv_buffer"], 4194304)
+        self.assertEqual(plan["udp_recv_sockets"], 8)
+        self.assertEqual(plan["udp_recv_buffer"], 123456)
         self.assertFalse(self.output.exists())
 
     def test_dry_run_records_explicit_worker_cpu_counts(self):
