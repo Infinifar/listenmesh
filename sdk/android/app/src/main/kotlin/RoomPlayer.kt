@@ -239,18 +239,19 @@ class RoomPlayer private constructor(
         try {
             select(target?.current, target?.next)
             val slot = head ?: return@Runnable
-            if (target == null || !slot.prepared || slot.seeking) return@Runnable
+            if (target == null || !slot.prepared) return@Runnable
             val media = slot.media
             val playing = target.state == PlaybackState.PLAYING && target.rate != 0u
+            // Stop audio immediately on a room pause, even if a corrective
+            // seek is waiting for the stream. Only the next seek has to wait.
+            if (!playing && media.isPlaying) media.pause()
+            if (slot.seeking) return@Runnable
             if (target.generation != slot.generation) {
                 slot.generation = target.generation
                 slot.ended = false
                 val generation = target.generation
                 media.setOnCompletionListener { slot.completed(generation) }
             }
-            // A corrective seek during playback keeps the decoder running.
-            // Repeated pause/start would introduce a new startup delay each time.
-            if (!playing && media.isPlaying) media.pause()
             val duration = media.duration.takeIf { it > 0 }?.toULong()
             val beyond = duration != null && target.positionMs >= duration
             val measured = media.currentPosition.coerceAtLeast(0).toULong()

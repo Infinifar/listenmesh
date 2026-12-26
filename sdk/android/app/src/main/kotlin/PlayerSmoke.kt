@@ -2,6 +2,8 @@ package io.github.infinifar.listenmesh.verification
 
 import android.app.Instrumentation
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import io.github.infinifar.listenmesh.*
 import io.github.infinifar.listenmesh.example.OpenSubsonicAccount
@@ -162,12 +164,27 @@ internal fun runPlayerSmoke(app: Instrumentation) {
                         sample?.generation == 3uL && sample.ready && !sample.ended && !player.isPlaying &&
                             sample.positionMs in 850uL..950uL
                     }
+                    // Queue the pause immediately after the corrective seek's render,
+                    // before the decoder has had a chance to deliver seek completion.
+                    app.runOnMainSync { player.apply(play.copy(generation = 4uL, positionMs = 900uL)) }
+                    await("adapter resume") { player.isPlaying }
                     app.runOnMainSync {
-                        player.apply(play.copy(generation = 4uL, current = checkNotNull(play.next),
+                        player.apply(play.copy(generation = 5uL, positionMs = 300uL, seek = true))
+                        Handler(Looper.getMainLooper()).post {
+                            player.apply(track.copy(generation = 6uL, state = PlaybackState.PAUSED, positionMs = 700uL))
+                        }
+                    }
+                    await("pause during corrective seek") {
+                        val sample = player.sample()
+                        sample?.generation == 6uL && sample.ready && !sample.ended && !player.isPlaying &&
+                            sample.positionMs in 650uL..750uL
+                    }
+                    app.runOnMainSync {
+                        player.apply(play.copy(generation = 7uL, current = checkNotNull(play.next),
                             next = null, seek = true, positionMs = 1_000uL))
                     }
                     await("adapter completion") {
-                        player.sample()?.let { it.generation == 4uL && it.ended && !it.ready } == true
+                        player.sample()?.let { it.generation == 7uL && it.ended && !it.ready } == true
                     }
                     check(server.streams.get() == streamsBefore + 2)
                     app.runOnMainSync { player.apply(null) }
