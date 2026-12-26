@@ -22,10 +22,10 @@ categories = ["network-programming", "multimedia::audio"]
 
 [workspace.dependencies]
 # Internal crates.
-lmp-core = { path = "crates/lmp-core", version = "0.1.2" }
+lmp-core = { path = "crates/lmp-core", version = "0.1.3" }
 lmp-quic = { path = "crates/lmp-quic", version = "0.0.0" }
 lmp-server = { path = "crates/lmp-server", version = "0.0.0" }
-lmp-client = { path = "crates/lmp-client", version = "0.0.0" }
+lmp-client = { path = "crates/lmp-client", version = "0.0.0", default-features = false }
 lmp-conformance = { path = "crates/lmp-conformance", version = "0.0.0" }
 
 # Allowed external dependencies for M0 (see docs/stack.md). Do not add more

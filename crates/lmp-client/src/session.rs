@@ -13,7 +13,7 @@ use lmp_core::message::{
     RESYNC_REQUEST_EXTENSION, ReportDrift, RoomId, ServerEnvelope, ServerMessage, SetReady,
     Snapshot, Timeline, VersionRange,
 };
-use lmp_core::time::{Epoch, PosMs, Rate, Rev};
+use lmp_core::time::{Epoch, HostTime, PosMs, Rate, Rev};
 use lmp_core::timeline::position_at;
 
 use crate::probe::ProbeScheduler;
@@ -133,6 +133,14 @@ impl Session {
     /// Creates a session that is waiting for its first Welcome.
     #[must_use]
     pub fn new(room: RoomId, client_id: ClientId) -> Self {
+        Self::for_transport(room, client_id, ProbeTransport::Datagram)
+    }
+
+    pub(crate) fn for_transport(
+        room: RoomId,
+        client_id: ClientId,
+        transport: ProbeTransport,
+    ) -> Self {
         Self {
             room,
             client_id,
@@ -141,7 +149,7 @@ impl Session {
             snapshot: None,
             awaiting_head_timeline: false,
             playback: None,
-            probes: ProbeScheduler::new(),
+            probes: ProbeScheduler::for_transport(transport),
             resync: ResyncState::Current,
             restart_not_before_ns: None,
             diagnostics: SessionDiagnostics::default(),
@@ -161,11 +169,16 @@ impl Session {
     /// Builds the first envelope for a control-only, single-host connection.
     #[must_use]
     pub fn hello(&self) -> ClientEnvelope {
+        self.hello_with_extensions(&[])
+    }
+
+    pub(crate) fn hello_with_extensions(&self, extra: &[&str]) -> ClientEnvelope {
         let mut extensions = vec![
             RESYNC_REQUEST_EXTENSION.into(),
             MEMBER_JOINED_EXTENSION.into(),
             MEMBER_LEFT_EXTENSION.into(),
         ];
+        extensions.extend(extra.iter().map(|name| String::from(*name)));
         if self.drift_canaries {
             extensions.push(DRIFT_CANARY_EXTENSION.into());
         }
@@ -181,7 +194,7 @@ impl Session {
                 extensions,
             },
             clock_req: ClockRequest {
-                transport: ProbeTransport::Datagram,
+                transport: self.probes.transport,
                 max_probe_hz: 10,
             },
         }))
@@ -200,6 +213,7 @@ impl Session {
         self.last_drift_reply_at = None;
     }
 
+    #[cfg(feature = "quic")]
     pub(crate) fn for_rejoin(&self) -> Self {
         Self {
             highest_epoch: self.highest_epoch,
@@ -281,11 +295,13 @@ impl Session {
         Ok((envelope.epoch >= self.highest_epoch).then_some(envelope))
     }
 
+    // Report whether this frame was accepted, so ignored frames cannot reset
+    // the WebSocket silence timer. A valid full snapshot can repeat a version.
     pub(crate) fn apply_envelope(
         &mut self,
         envelope: ServerEnvelope,
         local_now_ns: u64,
-    ) -> Result<(), SessionError> {
+    ) -> Result<bool, SessionError> {
         let Envelope {
             epoch, rev, body, ..
         } = envelope;
@@ -306,8 +322,7 @@ impl Session {
                 self.replace_snapshot(resync.snapshot, epoch, rev, local_now_ns)
             }
             ServerMessage::ProbeReply(reply) => {
-                self.receive_probe_reply(epoch, &reply, local_now_ns)?;
-                Ok(())
+                self.receive_probe_reply(epoch, &reply, local_now_ns)
             }
             ServerMessage::Timeline(timeline) => {
                 if timeline.rev != rev {
@@ -315,10 +330,11 @@ impl Session {
                 }
                 if self.accept_update(epoch, rev) {
                     self.validate_rate(timeline.rate)?;
-                    self.apply_timeline(timeline, local_now_ns);
+                    let changed = self.apply_timeline(timeline, local_now_ns);
                     self.last_applied = Some((epoch, rev));
+                    return Ok(changed);
                 }
-                Ok(())
+                Ok(false)
             }
             ServerMessage::QueueChanged(queue) => {
                 if queue.rev != rev {
@@ -339,8 +355,9 @@ impl Session {
                     snapshot.queue = queue.tracks;
                     snapshot.queue_rev = rev;
                     self.last_applied = Some((epoch, rev));
+                    return Ok(true);
                 }
-                Ok(())
+                Ok(false)
             }
             ServerMessage::HostChanged(change) => {
                 if change.epoch != epoch {
@@ -366,10 +383,11 @@ impl Session {
                     snapshot.host = Some(change.new_host);
                     self.highest_epoch = epoch;
                     self.last_applied = Some((epoch, rev));
+                    return Ok(true);
                 } else if self.snapshot.is_some() {
                     self.observe_epoch(epoch);
                 }
-                Ok(())
+                Ok(false)
             }
             ServerMessage::Extension(extension) => {
                 if extension.name == MEMBER_JOINED_EXTENSION {
@@ -392,14 +410,16 @@ impl Session {
                         epoch,
                         timeline_rev: point.timeline.rev,
                     });
+                    return Ok(true);
                 }
-                Ok(())
+                Ok(false)
             }
             ServerMessage::ServerRestarting(notice) => {
                 if self.snapshot.is_some() && epoch == self.highest_epoch {
                     self.postpone_reconnect(notice.retry_after_ms, local_now_ns);
+                    return Ok(true);
                 }
-                Ok(())
+                Ok(false)
             }
         }
     }
@@ -416,9 +436,9 @@ impl Session {
         epoch: Epoch,
         rev: Rev,
         extension: &Extension,
-    ) -> Result<(), SessionError> {
+    ) -> Result<bool, SessionError> {
         if !self.accept_membership_update(epoch, rev) {
-            return Ok(());
+            return Ok(false);
         }
         let Some(client_id) = extension.joined_client_id() else {
             return self.invalid("member-joined payload must contain one client ID");
@@ -451,7 +471,7 @@ impl Session {
             },
         );
         self.last_applied = Some((epoch, rev));
-        Ok(())
+        Ok(true)
     }
 
     fn apply_member_left(
@@ -459,9 +479,9 @@ impl Session {
         epoch: Epoch,
         rev: Rev,
         extension: &Extension,
-    ) -> Result<(), SessionError> {
+    ) -> Result<bool, SessionError> {
         if !self.accept_membership_update(epoch, rev) {
-            return Ok(());
+            return Ok(false);
         }
         let Some(client_id) = extension.left_client_id() else {
             return self.invalid("member-left payload must contain one client ID");
@@ -481,7 +501,7 @@ impl Session {
         };
         snapshot.members.remove(index);
         self.last_applied = Some((epoch, rev));
-        Ok(())
+        Ok(true)
     }
 
     /// Takes the latest canary addressed to this device, if one was received.
@@ -549,9 +569,23 @@ impl Session {
         Ok(true)
     }
 
+    #[cfg(feature = "quic")]
     pub(crate) fn next_probe_at(&self) -> Option<u64> {
         self.snapshot.as_ref()?;
         self.probes.next_probe_at()
+    }
+
+    /// Maps local monotonic nanoseconds to room time once a clock probe succeeds.
+    #[must_use]
+    pub fn room_time(&self, local_ns: u64) -> Option<HostTime> {
+        Some(self.probes.estimate()?.local_to_room(local_ns))
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.snapshot.is_some()
+            && self.resync == ResyncState::Current
+            && !self.awaiting_head_timeline
+            && self.restart_not_before_ns.is_none()
     }
 
     /// Returns the playhead using the active timeline and current clock estimate.
@@ -655,7 +689,7 @@ impl Session {
         Err(SessionError::InvalidMessage(reason))
     }
 
-    fn envelope(&self, body: ClientMessage) -> ClientEnvelope {
+    pub(crate) fn envelope(&self, body: ClientMessage) -> ClientEnvelope {
         let rev = self.last_applied.map_or(Rev(0), |(_, rev)| rev);
         Envelope::new(self.highest_epoch, rev, body)
     }
@@ -677,18 +711,20 @@ impl Session {
         self.resync == ResyncState::Current
     }
 
+    pub(crate) fn stale_revision(&self, rev: Rev) -> bool {
+        self.last_applied
+            .is_some_and(|(_, applied_rev)| rev < applied_rev)
+    }
+
     fn replace_snapshot(
         &mut self,
         snapshot: Snapshot,
         epoch: Epoch,
         rev: Rev,
         local_now_ns: u64,
-    ) -> Result<(), SessionError> {
-        if self
-            .last_applied
-            .is_some_and(|(_, applied_rev)| rev < applied_rev)
-        {
-            return Ok(());
+    ) -> Result<bool, SessionError> {
+        if self.stale_revision(rev) {
+            return Ok(false);
         }
         if snapshot.room != self.room
             || snapshot.profile != Profile::ControlOnly
@@ -725,7 +761,7 @@ impl Session {
         self.highest_epoch = epoch;
         self.last_applied = Some((epoch, rev));
         self.resync = ResyncState::Current;
-        Ok(())
+        Ok(true)
     }
 
     fn validate_rate(&mut self, rate: Rate) -> Result<(), SessionError> {
@@ -736,13 +772,13 @@ impl Session {
         Ok(())
     }
 
-    fn apply_timeline(&mut self, timeline: Timeline, local_now_ns: u64) {
+    fn apply_timeline(&mut self, timeline: Timeline, local_now_ns: u64) -> bool {
         if self
             .snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.timeline.rev >= timeline.rev)
         {
-            return;
+            return false;
         }
         if let Some(estimate) = self.probes.estimate() {
             self.advance_playback(local_now_ns, &estimate);
@@ -755,8 +791,10 @@ impl Session {
         if let Some(playback) = &mut self.playback {
             playback.schedule(timeline);
         }
+        true
     }
 
+    #[cfg(feature = "quic")]
     pub(crate) fn next_playback_at(&self) -> Option<u64> {
         let estimate = self.probes.estimate()?;
         if let Some(playback) = &self.playback {

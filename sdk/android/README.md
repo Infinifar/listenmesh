@@ -1,6 +1,8 @@
 # Android playback with OpenSubsonic and Navidrome
 
-Use this example inside a player that already connects to a ListenMesh room.
+Use [RoomConnection](connection.md) to handle the WebSocket and timer with
+this MediaPlayer adapter. For an app using ExoPlayer, see [Media3](media3.md).
+The examples below also cover custom connections.
 ListenMesh carries the queue, playback state and room time. Each phone gets
 the audio directly from the music server using its own account.
 
@@ -26,8 +28,7 @@ import io.github.infinifar.listenmesh.*
 import io.github.infinifar.listenmesh.example.*
 
 val music = OpenSubsonicAccount("https://music.example.com/navidrome", "home", myApiKey)
-val suggestion = ClientMessage.Suggest(Suggest(music.reference(songId), 1u))
-// Send the suggestion in a ClientEnvelope for the current epoch and revision.
+val track = music.reference(songId)
 ```
 
 The content reference contains `opensubsonic:home` and the opaque song ID.
@@ -36,9 +37,44 @@ The adapter checks the alias and `getSong.view` response before requesting
 rejects redirects, unsupported fingerprints and non-audio responses. The
 loopback HTTP exception in the smoke app is for the fixture server.
 
-## Drive playback
+## Use RoomClient
 
-Use one playback looper, preferably a dedicated `HandlerThread`. Supply
+With the 0.1.3 SDK, construct the adapter on a playback looper
+such as a dedicated `HandlerThread`. Supply an app-owned `RoomTransport`
+and follow the [socket contract](../room-client.md#connect-the-socket).
+Post the socket events, timer and user actions to the same looper.
+
+```kotlin
+val id = clientIdFromBytes(ByteArray(16).also { java.security.SecureRandom().nextBytes(it) })
+val player = RoomPlayer(context.cacheDir, music) { message -> showPlaybackError(message) }
+val client = RoomClient("demo", id, null, transport, player)
+client.start()
+
+// From a recurring timer, about every 50 ms
+client.tick()
+
+// When a joined user selects a track
+client.suggest(track)
+
+// On a host play request, after the server confirms the queue
+if (client.canControl()) client.play()
+
+// On exit, after stopping the timer
+client.leave()
+client.close()
+player.close()
+```
+
+Handle client errors and disconnects as described in the [SDK guide](../room-client.md).
+Retain the same player and client across retries. The adapter supplies
+position and readiness samples and accepts playback targets. The SDK sends
+readiness and host advancement requests. Use this constructor without
+calling `update`. The app manages audio focus and background playback.
+
+## Drive playback manually
+
+For an existing connection that already reduces room snapshots, use the
+other constructor on one playback looper. Supply
 the same local clock and estimator used by your connection's probes. The
 transport callback should enqueue the encoded envelope without blocking.
 
@@ -69,6 +105,8 @@ probes, audio focus and background playback lifecycle. The snippet's
 `currentRoom` and `sendIntent` are app callbacks. Only the host should send
 one SkipNext for an ended queue entry, using the current epoch and revision.
 
+## Buffering and playback
+
 Two workers fetch the first two entries into separate app-private files.
 The file names are unlinked after opening. Each decoder can read the
 downloaded prefix or wait for a requested range. Seeking far ahead may wait
@@ -76,9 +114,12 @@ for the forward download. A decoder that needs the file trailer may wait
 until the whole track arrives. Each source is limited to 128 MiB and the
 device must support the original format.
 
-At the timeline anchor the player projects the expected position with
-`positionAt`, applies playback speed, and uses `PlaybackDriftController` for
-correction. Group seek readiness waits for the local seek to complete.
+In manual mode the player uses `positionAt` and `PlaybackDriftController`.
+In SDK mode `RoomClient` supplies the projected position and corrected rate. Group seek readiness waits for the local seek to complete.
+On API 23, repeated calls to `MediaPlayer.setPlaybackParams` can stall the
+playback looper during correction. The adapter follows the host's nominal
+speed and still applies corrective seeks on this version. Later versions
+also apply the SDK's short-term speed corrections.
 The example uses `MediaPlayer.currentPosition` for feedback. For a calibrated
 output clock, use a renderer that exposes device timestamps and output delay
 as described in [Media clock](../../docs/media-clock.md).
@@ -91,6 +132,11 @@ events during a pause or seek and those from replaced decoders are ignored.
 When a stopped player joins or resumes at or beyond a known end time, it
 reports completion once without replaying the track.
 
+When a prepared stream starts less than 220 ms from its target and the
+download is still in progress, the adapter starts playback before applying
+drift corrections. Seeking first can block on decoder read-ahead. Larger
+offsets and suspended group seeks still require positioning before playback.
+
 ## Run the checks
 
 Follow the [SDK test prerequisites](../README.md#run-the-language-tests) and run
@@ -98,11 +144,17 @@ these commands from the checkout root.
 
 ```sh
 python3 -B sdk/build.py --android
-python3 -B sdk/android/smoke.py
+cargo build --locked -p lmp-cli
+python3 -B sdk/android/smoke.py --room-server target/debug/lmp
 ```
 
+The paired check runs MediaPlayer and ExoPlayer on separate emulators.
+The guest suggests a queue entry after starting playback and another
+after the shared seek. The host waits for each confirmation before
+advancing the test. Omit `--room-server` for single-device checks only.
+
 [PlayerSmoke.kt](app/src/main/kotlin/PlayerSmoke.kt) starts a loopback HTTP
-fixture with synthetic WAV tracks. It checks the form fields, verifies
+fixture with synthetic WAV tracks. It exercises both control paths, checks the form fields, verifies
 that playback advances while the server holds back 512 KiB, and tests
 scheduled start, group seek, readiness, 1.25× playback of the prepared second
 track, natural and stale completion events, recovery from a failed preload

@@ -8,17 +8,27 @@ import android.util.Log
 import runSdkSmoke
 
 class SdkInstrumentation : Instrumentation() {
+    private var pair = false
+
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        pair = arguments?.getString("pair") == "true"
         start()
     }
 
     override fun onStart() {
         val report = Bundle().apply { putInt("sdk", Build.VERSION.SDK_INT) }
         try {
+            if (pair) {
+                report.putString("pair", runRoomPair(this))
+                finish(Activity.RESULT_OK, report)
+                return
+            }
             val summary = targetContext.assets.open("v0.hex").bufferedReader().useLines(::runSdkSmoke)
             report.putString("summary", summary)
             runPlayerSmoke(this)
+            runMedia3Smoke(this)
+            report.putString("media3", "ExoPlayer playback, seek and completion passed")
             report.putString("player", "streaming, scheduled playback, seek and preload passed")
             finish(Activity.RESULT_OK, report)
         } catch (error: Throwable) {

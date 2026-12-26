@@ -1,6 +1,9 @@
 package io.github.infinifar.listenmesh.verification
 
 import android.app.Instrumentation
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import io.github.infinifar.listenmesh.*
 import io.github.infinifar.listenmesh.example.OpenSubsonicAccount
@@ -68,7 +71,9 @@ internal fun runPlayerSmoke(app: Instrumentation) {
                     }
                     check(ended.isEmpty())
                     val start = local.nowNs() + 500_000_000uL
-                    update(3uL, PlaybackState.PLAYING, at = start)
+                    // Simulate a late wake-up while the stream tail is still unavailable.
+                    // Seeking before starting for this small offset can stall the decoder.
+                    update(3uL, PlaybackState.PLAYING, ms = 120uL, at = start)
                     SystemClock.sleep(100)
                     await("future start") { !player.isPlaying && local.nowNs() < start }
                     await("playing before EOF") {
@@ -120,6 +125,73 @@ internal fun runPlayerSmoke(app: Instrumentation) {
                 } finally {
                     app.runOnMainSync { player.close() }
                 }
+
+                // The SDK owns the clock and correction loop in adapter mode.
+                val streamsBefore = server.streams.get()
+                val track = PlaybackTarget(1uL, second, QueueEntry(3uL, account.reference("three"), null),
+                    PlaybackState.SUSPENDING, 500uL, 0u, 0u, true)
+                app.runOnMainSync {
+                    error = null
+                    player = RoomPlayer(app.targetContext.cacheDir, account) { error = it }
+                }
+                try {
+                    app.runOnMainSync {
+                        player.apply(track)
+                        player.apply(track.copy(seek = false)) // Prepare is still pending.
+                    }
+                    await("adapter seek and preload") {
+                        val sample = player.sample()
+                        sample?.ready == true && sample.generation == 1uL && sample.positionMs in 450uL..550uL &&
+                            !player.isPlaying && player.nextPrepared
+                    }
+                    val play = track.copy(generation = 2uL, state = PlaybackState.PLAYING,
+                        nominalRate = 1_250_000u, rate = 1_250_000u, seek = false)
+                    app.runOnMainSync { player.apply(play) }
+                    await("adapter play") { player.isPlaying && player.playbackSpeed in 1.24f..1.26f }
+                    if (Build.VERSION.SDK_INT == Build.VERSION_CODES.M) {
+                        app.runOnMainSync { player.apply(play.copy(rate = 1_245_000u)) }
+                        app.waitForIdleSync()
+                        app.runOnMainSync { check(player.playbackSpeed in 1.249f..1.251f) }
+                    }
+                    app.runOnMainSync {
+                        val stale = checkNotNull(player.completionCallback)
+                        player.apply(track.copy(generation = 3uL, positionMs = 900uL))
+                        stale()
+                        check(player.sample()?.ready == false)
+                    }
+                    await("adapter suspension") {
+                        val sample = player.sample()
+                        sample?.generation == 3uL && sample.ready && !sample.ended && !player.isPlaying &&
+                            sample.positionMs in 850uL..950uL
+                    }
+                    // Queue the pause immediately after the corrective seek's render,
+                    // before the decoder has had a chance to deliver seek completion.
+                    app.runOnMainSync { player.apply(play.copy(generation = 4uL, positionMs = 900uL)) }
+                    await("adapter resume") { player.isPlaying }
+                    app.runOnMainSync {
+                        player.apply(play.copy(generation = 5uL, positionMs = 300uL, seek = true))
+                        Handler(Looper.getMainLooper()).post {
+                            player.apply(track.copy(generation = 6uL, state = PlaybackState.PAUSED, positionMs = 700uL))
+                        }
+                    }
+                    await("pause during corrective seek") {
+                        val sample = player.sample()
+                        sample?.generation == 6uL && sample.ready && !sample.ended && !player.isPlaying &&
+                            sample.positionMs in 650uL..750uL
+                    }
+                    app.runOnMainSync {
+                        player.apply(play.copy(generation = 7uL, current = checkNotNull(play.next),
+                            next = null, seek = true, positionMs = 1_000uL))
+                    }
+                    await("adapter completion") {
+                        player.sample()?.let { it.generation == 7uL && it.ended && !it.ready } == true
+                    }
+                    check(server.streams.get() == streamsBefore + 2)
+                    app.runOnMainSync { player.apply(null) }
+                    await("adapter stop") { player.sample() == null && player.positionMs == null }
+                } finally {
+                    app.runOnMainSync { player.close() }
+                }
             }
         }
     }
@@ -157,7 +229,7 @@ private fun checkStreamingSource(app: Instrumentation) {
 }
 
 /** A synthetic HTTP music server. Hold back the first song's tail until playback advances. */
-private class FixtureServer : Closeable {
+internal class FixtureServer : Closeable {
     private val socket = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
     private val executor = Executors.newFixedThreadPool(3)
     val url = "http://127.0.0.1:${socket.localPort}/music"
@@ -210,7 +282,7 @@ private class FixtureServer : Closeable {
         } else out.write(bytes)
     }
 
-    private fun wave(hz: Int): ByteArray {
+    fun wave(hz: Int): ByteArray {
         val rate = 44_100
         val samples = rate * if (hz == 440) 48 else 2
         val out = ByteBuffer.allocate(44 + 2 * samples).order(ByteOrder.LITTLE_ENDIAN)

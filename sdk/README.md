@@ -1,19 +1,19 @@
 # ListenMesh SDK
 
-The Swift and Kotlin SDK exposes typed LMP messages in both directions, the
-canonical envelope codec, room-clock estimation, timeline projection and drift
-correction. The implementation uses `lmp-core` for the wire format and timing.
-Applications supply the network connection, media decoder and audio output.
+Start with [RoomClient and PlayerAdapter](room-client.md) to connect a Kotlin
+or Swift player to a room over WebSocket. [Android](android/connection.md)
+and [iOS](ios/adapters.md) connectors manage the socket and timer. The app
+supplies local media access and audio output. The SDK handles room state,
+clock estimation, scheduling, readiness and drift correction.
+
+For apps with their own session implementation, the lower-level API exposes
+typed LMP messages, the canonical codec, clocks and playback algorithms.
 
 ## Generate bindings
 
-Build the Swift and Kotlin SDK from a ListenMesh source checkout. For the
-v0.1.2 release, use the matching source tag.
-
-```sh
-git clone --branch v0.1.2 https://github.com/Infinifar/listenmesh.git
-cd listenmesh
-```
+Build the SDK from the [v0.1.3 source tag](https://github.com/Infinifar/listenmesh/tree/v0.1.3)
+to use `RoomClient` and the player adapters. The same build also provides
+the lower-level codec and timing APIs.
 
 Run the generator from the workspace root with Python 3 and the Rust toolchain
 pinned in [`rust-toolchain.toml`](../rust-toolchain.toml).
@@ -32,15 +32,23 @@ license texts.
 |---|---|
 | `native/` | Rust dynamic library for the build host |
 | `swift/` | `ListenMesh.swift`, C header and `ListenMeshFFI.modulemap` |
+| `swift/ios/` | With `--ios`, Swift package with the XCFramework, WebSocketRoom and AVRoomPlayer |
 | `kotlin/` | Sources in `io.github.infinifar.listenmesh` |
+| `kotlin/android/` | With `--android`, OkHttp, MediaPlayer and Media3 adapter sources |
 
 ## Consume the SDK
+
+The examples below use the lower-level API. With `RoomClient`, the SDK
+already owns probes, application messages and clock estimation.
 
 ### Swift
 
 Compile the source in `swift/` as the `ListenMesh` module and expose the adjacent
 `ListenMeshFFI.modulemap` to Clang. Link the Rust library from `native/`. The
 [Swift smoke test](smoke.py) builds the module and links a separate consumer.
+If the iOS package is present, the test compiles the Swift files from that
+package. Otherwise it uses the host bindings and the checkout's adapters.
+AVRoomPlayer requires AVFoundation and is excluded from Linux builds.
 
 ```swift
 import ListenMesh
@@ -99,7 +107,9 @@ python3 -B sdk/build.py --android
 ```
 
 Copy the generated `kotlin/io/` tree into the app's Kotlin source set and the
-contents of `kotlin/jniLibs/` into `app/src/main/jniLibs/`. Use the JNA AAR,
+contents of `kotlin/jniLibs/` into `app/src/main/jniLibs/`. Select the
+[connection](android/connection.md) and [player adapter](android/media3.md)
+sources you need from `kotlin/android/`. Use the JNA AAR,
 set `minSdk` to 23 or higher, and limit the packaged ABIs to those built by the
 SDK.
 Apps supporting API 23 also need [core library desugaring](https://developer.android.com/studio/write/java8-support#library-desugaring)
@@ -145,8 +155,8 @@ in both SDKs.
 
 ### Android playback with OpenSubsonic or Navidrome
 
-The [Android player example](android/README.md) turns an accepted room snapshot
-into scheduled local playback. Each device signs in to its own music account,
+The [Android player example](android/README.md) implements `PlayerAdapter`
+and also supports manually supplied snapshots. Each device signs in to its own music account,
 buffers the current and next songs, and reports readiness using the Kotlin SDK.
 The example runs in the Android instrumentation test.
 
@@ -174,10 +184,20 @@ both the ListenMesh and JNA libraries. See `apk-alignment.log` in the job artifa
 To run the same check on x86-64 Linux, use Java 17, Gradle 9.6.1, and an
 `ANDROID_HOME` with command-line tools 16.0, SDK Platform 36, Build Tools 36.0.0,
 platform tools, the emulator, and Google APIs x86_64 system images for API 23 and 35.
+The paired check also uses OpenSSL and two concurrent emulators. Building
+the CLI requires pkg-config and ALSA development files (`alsa-lib-devel`
+on Rocky or `libasound2-dev` on Debian). The check forwards
+a loopback-only room over ADB and compares the paused decoder positions
+after a shared seek. The threshold of 250 ms tests control interoperability.
+It does not measure acoustic skew. Run one paired suite per runner at a
+time. When multiple ADB servers discover the same API 23 emulator, port
+forwarding can fail with `more than one device/emulator`. See the matching
+`pair-emulator-*.log` for that device's output.
 
 ```sh
 python3 -B sdk/build.py --android
-python3 -B sdk/android/smoke.py
+cargo build --locked -p lmp-cli
+python3 -B sdk/android/smoke.py --room-server target/debug/lmp
 ```
 
 On an Apple Silicon Mac with Xcode and an iPhone simulator runtime, build the
@@ -189,7 +209,8 @@ python3 -B sdk/smoke.py ios
 ```
 
 The application consumes the local Swift package and runs the same Swift
-checks. The test links an unsigned device build, then builds and launches
+checks plus [AVPlayer recovery, natural end and replay](ios/adapters.md#recover-a-failed-track).
+The test links an unsigned device build, then builds and launches
 the app on a temporary simulator. It verifies the result written by the app
 and removes that simulator after the run. The hosted Apple Silicon job passed
 this check on iOS 18.5 at `fc7b9c5`. [Hosted iOS test](https://github.com/Infinifar/listenmesh/actions/runs/47307716013/job/144954869237)

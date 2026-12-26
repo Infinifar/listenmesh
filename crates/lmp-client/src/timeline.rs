@@ -56,14 +56,20 @@ impl PlaybackSchedule {
         }
     }
 
-    pub(crate) fn retain_announced(mut self, timeline: Timeline, local_ns: u64) -> Self {
+    /// Discard a still-pending transition superseded by the rejoin snapshot.
+    /// Only reuse a schedule for the same queue entry on the same local clock.
+    #[must_use]
+    pub fn retain_announced(mut self, timeline: Timeline, local_ns: u64) -> Self {
         self.pending = self
             .pending
             .filter(|next| next.deadline() <= local_ns || next.playback.timeline == timeline);
         self
     }
 
-    pub(crate) fn with_fallback(mut self, fallback: Self, now: u64) -> Self {
+    /// Continue the previous playhead until this schedule starts. The new
+    /// clock estimate determines the transition deadline.
+    #[must_use]
+    pub fn with_fallback(mut self, fallback: Self, now: u64) -> Self {
         self.current = self.current.or_else(|| fallback.project_at(now));
         self
     }
