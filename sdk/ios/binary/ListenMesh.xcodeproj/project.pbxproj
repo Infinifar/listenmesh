@@ -2,20 +2,19 @@
 {
 	archiveVersion = 1;
 	classes = {};
-	objectVersion = 56;
+	objectVersion = 77;
 	objects = {
-		B00000000000000000000001 = {isa = PBXBuildFile; fileRef = B00000000000000000000005; };
-		B00000000000000000000002 = {isa = PBXBuildFile; fileRef = B00000000000000000000006; };
-		B00000000000000000000003 = {isa = PBXBuildFile; fileRef = B00000000000000000000007; };
 		B00000000000000000000004 = {isa = PBXBuildFile; fileRef = B00000000000000000000008; settings = {ATTRIBUTES = (Public, ); }; };
-		B00000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListenMesh.swift; sourceTree = "<group>"; };
-		B00000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AVRoomPlayer.swift; sourceTree = "<group>"; };
-		B00000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebSocketRoom.swift; sourceTree = "<group>"; };
+		B00000000000000000000005 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Sources;
+			sourceTree = "<group>";
+		};
 		B00000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ListenMesh.h; sourceTree = "<group>"; };
 		B00000000000000000000009 = {isa = PBXFileReference; explicitFileType = wrapper.framework; path = ListenMesh.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		B0000000000000000000000A = {
 			isa = PBXGroup;
-			children = (B00000000000000000000005, B00000000000000000000006, B00000000000000000000007, B00000000000000000000008, B0000000000000000000000B);
+			children = (B00000000000000000000005, B00000000000000000000008, B0000000000000000000000B);
 			sourceTree = "<group>";
 		};
 		B0000000000000000000000B = {
@@ -33,7 +32,7 @@
 		B0000000000000000000000D = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (B00000000000000000000001, B00000000000000000000002, B00000000000000000000003);
+			files = ();
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		B0000000000000000000000E = {
@@ -48,6 +47,7 @@
 			buildPhases = (B0000000000000000000000C, B0000000000000000000000D, B0000000000000000000000E);
 			buildRules = ();
 			dependencies = ();
+			fileSystemSynchronizedGroups = (B00000000000000000000005);
 			name = ListenMesh;
 			productName = ListenMesh;
 			productReference = B00000000000000000000009;
@@ -56,10 +56,10 @@
 		B00000000000000000000010 = {
 			isa = PBXProject;
 			buildConfigurationList = B00000000000000000000011;
-			compatibilityVersion = "Xcode 14.0";
 			developmentRegion = en;
 			knownRegions = (en, Base);
 			mainGroup = B0000000000000000000000A;
+			preferredProjectObjectVersion = 77;
 			productRefGroup = B0000000000000000000000B;
 			projectDirPath = "";
 			projectRoot = "";

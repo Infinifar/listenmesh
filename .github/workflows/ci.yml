@@ -90,6 +90,8 @@ jobs:
       - run: python3 -B tools/test_m3_chaos.py
       - run: python3 -B tools/test_m2_check.py
       - run: python3 -B tools/test_stage_mobile_sdk.py
+      - run: python3 -B tools/test_verify_mobile_sdk.py
+      - run: python3 -B sdk/ios/test_package.py
       - run: node --test tools/test_web_protocol.mjs tools/test_web_audio.mjs
       - name: Check wire changes against the protocol specification
         if: github.event_name != 'workflow_dispatch'
@@ -141,13 +143,19 @@ jobs:
     name: iOS SDK application
     # The XCFramework contains an ARM64 simulator slice.
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 50
     env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
       SDK_SOURCE: ${{ inputs.ios_source_tag && 'ios-source' || '.' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check release toolchain
+        run: |
+          xcodebuild -version | tee "$RUNNER_TEMP/xcode-version"
+          grep -Fx 'Xcode 16.4' "$RUNNER_TEMP/xcode-version"
+          xcrun swiftc --version | grep -F 'Apple Swift version 6.1.2 '
       - if: inputs.ios_source_tag
         uses: actions/checkout@v4
         with:
@@ -176,12 +184,8 @@ jobs:
           python3 -B sdk/smoke.py ios --sdk-dir "$installed"
       - name: Test the generated source package
         run: python3 -B sdk/smoke.py ios --sdk-dir "$SDK_SOURCE/target/listenmesh-sdk"
-      - name: Record tested source and archive checksum
-        run: |
-          git -C "$SDK_SOURCE" diff --exit-code HEAD --
-          git -C "$SDK_SOURCE" rev-parse HEAD > target/listenmesh-ios-dist/revision
-          cd target/listenmesh-ios-dist
-          shasum -a 256 listenmesh-ios.zip > SHA256SUMS
+      - name: Verify and record the SDK source, packaging tools and archive
+        run: python3 -B tools/record_mobile_sdk.py ios "$SDK_SOURCE" target/listenmesh-ios-dist
       - uses: actions/upload-artifact@v4
         with:
           name: listenmesh-ios

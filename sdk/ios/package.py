@@ -18,17 +18,21 @@ TEMPLATE = HERE / "binary"
 SLICES = (("iphoneos", "ios-arm64"), ("iphonesimulator", "ios-arm64-simulator"))
 
 
-def build_framework(package, work, platform, identifier, version):
-    project = work / identifier
+def prepare_project(package, project, identifier):
     project.mkdir()
     shutil.copytree(TEMPLATE / "ListenMesh.xcodeproj", project / "ListenMesh.xcodeproj")
-    for source in ("ListenMesh.swift", "WebSocketRoom.swift", "AVRoomPlayer.swift"):
-        shutil.copy2(package / "Sources/ListenMesh" / source, project)
+    # The target's Xcode synchronized group compiles the same sources as SwiftPM.
+    shutil.copytree(package / "Sources/ListenMesh", project / "Sources")
     native = package / "ListenMeshFFI.xcframework" / identifier
     # UniFFI exposes C types in its public Swift signatures. An umbrella
     # header lets the module interface resolve them without a second SDK.
     shutil.copy2(native / "Headers/ListenMeshFFI.h", project / "ListenMesh.h")
     shutil.copy2(native / "liblmp_ffi.a", project)
+
+
+def build_framework(package, work, platform, identifier, version):
+    project = work / identifier
+    prepare_project(package, project, identifier)
     products = project / "Products"
     subprocess.run([
         "xcodebuild", "-project", "ListenMesh.xcodeproj", "-target", "ListenMesh",

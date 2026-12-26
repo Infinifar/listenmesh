@@ -24,6 +24,7 @@ IOS_REPORT = "listenmesh-sdk-smoke.txt"
 # Keep a separate deadline for the app's own conformance report.
 IOS_COLD_START_SECONDS = 300
 IOS_REPORT_SECONDS = 90
+IOS_DEPLOYMENT_TARGET = (14, 0)
 
 
 def run(*command, check=True, **kwargs):
@@ -37,13 +38,14 @@ def swift(sdk, work):
     suffix = ".dylib" if sys.platform == "darwin" else ".so"
     sdk_library = work / f"libListenMesh{suffix}"
     package = bindings / "ios"
-    sources = package / "Sources/ListenMesh" if package.exists() else bindings
-    adapters = sources if package.exists() else ROOT / "sdk/ios/Adapters"
+    if package.exists():
+        sources = sorted((package / "Sources/ListenMesh").rglob("*.swift"))
+    else:
+        sources = [bindings / "ListenMesh.swift", *sorted((ROOT / "sdk/ios/Adapters").glob("*.swift"))]
     run(
         "swiftc", "-parse-as-library", "-module-name", "ListenMesh", "-emit-library",
         "-emit-module", "-emit-module-path", work / "ListenMesh.swiftmodule", "-o", sdk_library,
-        "-L", native, "-llmp_ffi", "-Xcc", module_map, sources / "ListenMesh.swift",
-        adapters / "WebSocketRoom.swift", adapters / "AVRoomPlayer.swift",
+        "-L", native, "-llmp_ffi", "-Xcc", module_map, *sources,
     )
     client = work / "consumer"
     run(
@@ -85,26 +87,33 @@ def simctl(*arguments, timeout=IOS_COLD_START_SECONDS, **options):
     return result
 
 
-def create_simulator(name):
-    sdk_version = run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version",
-                      stdout=subprocess.PIPE, text=True, timeout=30).stdout.strip()
+def simulator_targets(runtimes, sdk_version, include_oldest):
     sdk_major_minor = tuple(map(int, sdk_version.split(".")[:2]))
-    print(f"Looking for iPhone simulator runtimes for iOS SDK {sdk_version}", flush=True)
-    runtimes = json.loads(simctl("list", "runtimes", "available", "--json",
-                                 stdout=subprocess.PIPE, text=True).stdout)["runtimes"]
     candidates = []
     for runtime in runtimes:
         identifier = runtime["identifier"]
         if not runtime["isAvailable"] or not identifier.startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
             continue
         version = tuple(map(int, runtime["version"].split(".")))
-        preference = (version[:2] == sdk_major_minor, version[:1] == sdk_major_minor[:1], version)
-        candidates.extend((preference, identifier, device["identifier"])
-                          for device in runtime.get("supportedDeviceTypes", [])
-                          if device["identifier"].startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-"))
+        if version[:2] < IOS_DEPLOYMENT_TARGET:
+            continue
+        phones = [device["identifier"] for device in runtime.get("supportedDeviceTypes", [])
+                  if device["identifier"].startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-")
+                  and "arm64" in device.get("supportedArchitectures", ["arm64"])]
+        if phones:
+            candidates.append((version, identifier, max(phones)))
     if not candidates:
         raise OSError(f"Install an iPhone simulator runtime compatible with iOS SDK {sdk_version}")
-    _, runtime, device_type = max(candidates)
+    preferred = max(candidates, key=lambda item: (
+        item[0][:2] == sdk_major_minor, item[0][:1] == sdk_major_minor[:1], item[0]))
+    targets = [preferred[1:]]
+    oldest = min(candidates)
+    if include_oldest and oldest[0][:2] < preferred[0][:2]:
+        targets.append(oldest[1:])
+    return targets
+
+
+def create_simulator(name, runtime, device_type):
     result = simctl("create", name, device_type, runtime, stdout=subprocess.PIPE, text=True)
     simulator = result.stdout.strip()
     UUID(simulator)
@@ -139,13 +148,23 @@ def ios(sdk, work):
     build = ("xcodebuild", "-project", project / f"{IOS_SCHEME}.xcodeproj", "-scheme", IOS_SCHEME,
              "-configuration", "Debug", "-derivedDataPath", derived_data)
     run(*build, "-destination", "generic/platform=iOS", "CODE_SIGNING_ALLOWED=NO", "build", timeout=360)
-    simulator = create_simulator(work.name)
+    sdk_version = run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version",
+                      stdout=subprocess.PIPE, text=True, timeout=30).stdout.strip()
+    print(f"Looking for iPhone simulator runtimes for iOS SDK {sdk_version}", flush=True)
+    runtimes = json.loads(simctl("list", "runtimes", "available", "--json",
+                                 stdout=subprocess.PIPE, text=True).stdout)["runtimes"]
+    binary = (project / "ListenMesh/ListenMesh.xcframework").is_dir()
+    for runtime, device_type in simulator_targets(runtimes, sdk_version, include_oldest=binary):
+        simulator = create_simulator(work.name, runtime, device_type)
+        test_ios_app(build, derived_data, simulator, binary)
+
+
+def test_ios_app(build, derived_data, simulator, binary):
     try:
         run(*build, "-destination", f"platform=iOS Simulator,id={simulator}", "build", timeout=360)
         app = derived_data / "Build/Products/Debug-iphonesimulator" / f"{IOS_SCHEME}.app"
-        if (project / "ListenMesh/ListenMesh.xcframework").is_dir():
-            if not (app / "Frameworks/ListenMesh.framework/ListenMesh").is_file():
-                raise ValueError("The app did not embed the binary ListenMesh framework")
+        if binary and not (app / "Frameworks/ListenMesh.framework/ListenMesh").is_file():
+            raise ValueError("The app did not embed the binary ListenMesh framework")
         with (app / "Info.plist").open("rb") as info:
             bundle_id = plistlib.load(info)["CFBundleIdentifier"]
         simctl("bootstatus", simulator, "-b")

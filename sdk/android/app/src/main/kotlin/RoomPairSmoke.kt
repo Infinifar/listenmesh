@@ -48,13 +48,13 @@ private class ObservedPlayer(val player: PlayerAdapter) : PlayerAdapter {
 
 // Run on two different emulators against one live reference server. Both
 // players resolve the same synthetic song independently on their own device.
-internal fun runRoomPair(app: Instrumentation): String {
+internal fun runRoomPair(app: Instrumentation, holdStreamTail: Boolean = false): String {
     val http = fixtureHttp(app)
     val media3 = Build.VERSION.SDK_INT >= 35
     val dir = app.targetContext.cacheDir
     val file = File(dir, "room-pair.wav")
     FixtureServer().use { server ->
-        server.finishStream.countDown()
+        if (!holdStreamTail) server.finishStream.countDown()
         if (media3) file.writeBytes(server.wave(440))
         val account = OpenSubsonicAccount(server.url, "test", "test-key")
         val track = account.reference("one")
@@ -112,6 +112,11 @@ internal fun runRoomPair(app: Instrumentation): String {
                             stage = "play"
                         }
                         "play" -> if (playing && ms in 1200..8000) {
+                            if (!media3 && holdStreamTail) {
+                                // Confirm real OpenSubsonic playback before the server sends EOF.
+                                check(server.streams.get() > 0 && sample?.bufferedUntil == null)
+                                server.finishStream.countDown()
+                            }
                             if (host) {
                                 // Keep the local observation even if the guest confirms after 8 s.
                                 stage = "wait for guest"

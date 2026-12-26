@@ -13,14 +13,22 @@ import runSdkSmoke
 
 /** Only public SDK APIs are visible to this app. Exercise them after shrinking the APK. */
 class SdkInstrumentation : Instrumentation() {
+    private var pair = false
+
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        pair = arguments?.getString("pair") == "true"
         start()
     }
 
     override fun onStart() {
         val report = Bundle().apply { putInt("sdk", Build.VERSION.SDK_INT) }
         try {
+            if (pair) {
+                report.putString("pair", runRoomPair(this, holdStreamTail = true))
+                finish(Activity.RESULT_OK, report)
+                return
+            }
             val summary = targetContext.assets.open("v0.hex").bufferedReader().useLines(::runSdkSmoke)
             report.putString("summary", summary)
             runMedia3Smoke(this)

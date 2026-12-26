@@ -10,7 +10,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
 
-from smoke import ABIS, APP, ROOT, verify_elf_alignment
+from smoke import ABIS, ROOT, verify_elf_alignment
 
 
 LIBRARY = Path(__file__).with_name("library")
@@ -38,6 +38,9 @@ def verify_aar(aar):
             if struct.unpack_from("<H", data, 18)[0] != machine:
                 raise ValueError(f"Wrong ELF architecture in {name}")
         with ZipFile(BytesIO(archive.read("classes.jar"))) as jar:
+            modules = [name for name in jar.namelist() if name.endswith(".kotlin_module")]
+            if modules != ["META-INF/listenmesh-android.kotlin_module"] or not jar.read(modules[0]):
+                raise ValueError(f"Unexpected Android SDK Kotlin module: {modules}")
             package = "io/github/infinifar/listenmesh/"
             for name in ("RoomClient", "PlayerAdapter", *("example/" + adapter for adapter in ADAPTERS)):
                 jar.getinfo(f"{package}{name}.class")
@@ -55,7 +58,6 @@ def package(sdk, output):
     with TemporaryDirectory(prefix=".listenmesh-aar-", dir=output) as temp:
         project = Path(temp) / "library"
         shutil.copytree(LIBRARY, project)
-        shutil.copy2(APP / "settings.gradle.kts", project)
         main = project / "src/main"
         sources = main / "kotlin"
         sources.mkdir()

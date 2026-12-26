@@ -51,10 +51,11 @@ def elf(machine, alignment, relro_size=None):
 
 
 class AarTest(unittest.TestCase):
-    def verify(self, *, arm_machine=183, omit=None, extra=None):
+    def verify(self, *, arm_machine=183, omit=None, extra=None, module="listenmesh-android"):
         prefix = "io/github/infinifar/listenmesh/"
         classes = BytesIO()
         with ZipFile(classes, "w") as jar:
+            jar.writestr(f"META-INF/{module}.kotlin_module", b"metadata")
             for name in ("RoomClient", "PlayerAdapter", *("example/" + a for a in package.ADAPTERS)):
                 if name != omit:
                     jar.writestr(f"{prefix}{name}.class", b"class")
@@ -82,6 +83,10 @@ class AarTest(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "RoomConnection"):
             self.verify(omit="example/RoomConnection")
 
+    def test_rejects_smoke_app_kotlin_module(self):
+        with self.assertRaisesRegex(ValueError, "Kotlin module"):
+            self.verify(module="listenmesh-android-smoke")
+
     def test_rejects_instrumentation_in_library(self):
         with self.assertRaisesRegex(ValueError, "SdkInstrumentation"):
             self.verify(extra="verification/SdkInstrumentation")
@@ -99,7 +104,8 @@ class AarTest(unittest.TestCase):
             self.assertEqual((app / "listenmesh.aar").read_bytes(), aar.read_bytes())
             self.assertFalse((app / "src/main/jniLibs").exists())
             self.assertEqual({f.name for f in app.rglob("*.kt")},
-                             {"Consumer.kt", "Media3Smoke.kt", "SdkInstrumentation.kt"})
+                             {"Consumer.kt", "Media3Smoke.kt", "RoomPairSmoke.kt", "FixtureServer.kt",
+                              "SdkInstrumentation.kt"})
 
 
 class ApkAlignmentTest(unittest.TestCase):

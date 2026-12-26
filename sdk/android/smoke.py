@@ -98,7 +98,8 @@ def build_app(sdk, work, output, env, aar=None):
         # Keep the AAR consumer independent of the bindings, JNI files and SDK sources.
         shutil.copytree(APP, project, ignore=shutil.ignore_patterns("kotlin"))
         (sources / "kotlin").mkdir()
-        shutil.copy2(APP / "src/main/kotlin/Media3Smoke.kt", sources / "kotlin")
+        for name in ("Media3Smoke.kt", "RoomPairSmoke.kt", "FixtureServer.kt"):
+            shutil.copy2(APP / "src/main/kotlin" / name, sources / "kotlin")
         shutil.copy2(APP.parent / "binary/SdkInstrumentation.kt", sources / "kotlin")
         shutil.copy2(aar, project / "listenmesh.aar")
         variant = "release"
@@ -275,8 +276,6 @@ def main():
     parser.add_argument("--room-server", type=Path, help="Path to lmp for the two-device WSS check")
     parser.add_argument("--output", type=Path, default=ROOT / "target/listenmesh-android")
     args = parser.parse_args()
-    if args.aar and args.room_server:
-        parser.error("Run the paired WSS test with --sdk-dir, and the binary consumer separately with --aar")
     android_home = os.environ.get("ANDROID_HOME")
     if not android_home:
         parser.error("Set ANDROID_HOME to the SDK with the API 23 and 35 Google APIs x86_64 images")
