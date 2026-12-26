@@ -33,6 +33,8 @@ linux-tests:
     - python3.11 -B tools/test_package_cli.py
     - python3.11 -B tools/test_prepare_release.py
     - python3.11 -B tools/test_stage_mobile_sdk.py
+    - python3.11 -B tools/test_prepare_mobile_distribution.py
+    - python3.11 -B tools/test_navidrome_fixture.py
     - python3.11 -B tools/test_verify_mobile_sdk.py
     - python3.11 -B sdk/ios/test_package.py
     - python3.11 -B tools/test_m3_chaos.py
@@ -165,6 +167,7 @@ android-sdk:
     - cargo ndk --version
     - python3.11 -B sdk/android/test_smoke.py
     - python3.11 -B sdk/android/test_room_music.py
+    - python3.11 -B sdk/android/test_maven_smoke.py
     - |
       SDK_SOURCE=.
       if [[ -n "${ANDROID_SOURCE_TAG:-}" ]]; then
@@ -184,6 +187,12 @@ android-sdk:
     - python3.11 -B sdk/android/smoke.py --sdk-dir target/listenmesh-sdk-android --room-server "$room_server"
     - python3.11 -B sdk/android/package.py --sdk-dir target/listenmesh-sdk-android
     - python3.11 -B sdk/android/smoke.py --aar target/listenmesh-android-dist/listenmesh.aar --output target/listenmesh-aar-smoke --room-server "$room_server"
+    - |
+      if [[ "$SDK_SOURCE" == . && -n "${LISTENMESH_BASELINE_AAR:-}" ]]; then
+        python3.11 -B sdk/android/maven_smoke.py --baseline "$LISTENMESH_BASELINE_AAR" \
+          --candidate target/listenmesh-android-dist/listenmesh.aar --room-server "$room_server" \
+          --version "$(python3.11 -c 'import tomllib; print(tomllib.load(open("crates/lmp-core/Cargo.toml", "rb"))["package"]["version"])')"
+      fi
     - python3.11 -B tools/record_mobile_sdk.py android "$SDK_SOURCE" target/listenmesh-android-dist
   artifacts:
     when: always

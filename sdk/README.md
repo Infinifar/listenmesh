@@ -16,6 +16,10 @@ the Rust library. Only your app needs to be built. Choose one SDK per app.
 Remove previously copied bindings, adapters and native libraries before
 installing a binary package.
 
+For version pins, see [Maven and remote SwiftPM](../docs/mobile-distribution.md).
+These distribution previews require a repository supplied by the publisher.
+Use the existing direct downloads below until that repository is available.
+
 | Download for v0.1.3 | Supported targets | Install |
 |---|---|---|
 | [Android AAR](https://github.com/Infinifar/listenmesh/releases/download/v0.1.3/listenmesh-sdk-android-0.1.3.aar) | API 23+, arm64-v8a and x86_64 | [Gradle settings](#android-aar) |

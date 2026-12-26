@@ -214,3 +214,5 @@ the README.
 ## Code of conduct
 
 Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+See [versioned mobile distribution](docs/mobile-distribution.md) to prepare the Maven repository, Swift package and checksums from a verified staging directory.

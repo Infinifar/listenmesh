@@ -17,6 +17,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 - Media3 and AVPlayer now support optional next-track preparation and
   explicit interruption recovery. The two-Android test drops the guest's
   room connection and checks identity and position after reconnecting.
+- [Maven and remote SwiftPM preparation](docs/mobile-distribution.md) with
+  version-pinned consumer examples and upgrade and rollback checks.
 
 ### Changed
 

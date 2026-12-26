@@ -90,6 +90,9 @@ jobs:
       - run: python3 -B tools/test_m3_chaos.py
       - run: python3 -B tools/test_m2_check.py
       - run: python3 -B tools/test_stage_mobile_sdk.py
+      - run: python3 -B tools/test_prepare_mobile_distribution.py
+      - run: python3 -B sdk/android/test_maven_smoke.py
+      - run: python3 -B tools/test_navidrome_fixture.py
       - run: python3 -B tools/test_verify_mobile_sdk.py
       - run: python3 -B sdk/ios/test_package.py
       - run: python3 -B sdk/android/test_room_music.py
@@ -185,6 +188,14 @@ jobs:
           python3 -B sdk/smoke.py ios --sdk-dir "$installed"
       - name: Test the generated source package
         run: python3 -B sdk/smoke.py ios --sdk-dir "$SDK_SOURCE/target/listenmesh-sdk"
+      - name: Verify exact SwiftPM versions against a live room
+        if: ${{ !inputs.ios_source_tag }}
+        run: |
+          cargo build -p lmp-cli --locked
+          curl -fLsS --retry 3 -o "$RUNNER_TEMP/baseline.zip" \
+            https://github.com/Infinifar/listenmesh/releases/download/v0.1.3/listenmesh-sdk-ios-0.1.3.zip
+          python3 -B sdk/ios/version_smoke.py "$RUNNER_TEMP/baseline.zip" \
+            target/listenmesh-ios-dist/listenmesh-ios.zip --room-server target/debug/lmp
       - name: Verify and record the SDK source, packaging tools and archive
         run: python3 -B tools/record_mobile_sdk.py ios "$SDK_SOURCE" target/listenmesh-ios-dist
       - uses: actions/upload-artifact@v4

@@ -1,6 +1,7 @@
 """Interoperate over WSS between two Android emulators and a local ListenMesh CLI."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import re
 import subprocess
 import sys
@@ -28,11 +29,12 @@ def exercise(cli, devices, apk, package, work, output, env, background):
         raise ValueError("The players did not exchange host and guest roles")
 
 
-def session(cli, devices, apk, package, work, output, env, background, solo=None):
+@contextmanager
+def room_service(cli, work, output, env, background, *, room, state):
     token = work / "token"
     token.write_bytes(bytes([7]) * 32)
-    command = [cli, "serve-web", "127.0.0.1:0", "pair/β", "https://player.example",
-               work / "room.pem", work / "key.pem", "--state-dir", work / ("late-state" if solo else "room-state"),
+    command = [cli, "serve-web", "127.0.0.1:0", room, "https://player.example",
+               work / "room.pem", work / "key.pem", "--state-dir", work / state,
                "--join-token-file", token, "--ws-only"]
     log = output / "pair-server.log"
     with background(command, log, env) as process:
@@ -45,7 +47,12 @@ def session(cli, devices, apk, package, work, output, env, background, solo=None
             if process.poll() is not None or monotonic() > deadline:
                 raise ValueError(f"Room fixture failed to start. See {log}")
             sleep(0.1)
+        yield port
 
+
+def session(cli, devices, apk, package, work, output, env, background, solo=None):
+    with room_service(cli, work, output, env, background,
+                      room="pair/β", state="late-state" if solo else "room-state") as port:
         with music_server(env.get("NAVIDROME_BIN")) as (music_port, catalog):
             def run(adb):
                 if solo is not None and adb != solo and not catalog.first_play.wait(35):
