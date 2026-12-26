@@ -133,7 +133,9 @@ def wait_for_ios_report(report, streaming):
     deadline = monotonic() + IOS_REPORT_SECONDS
     while not report.is_file():
         if monotonic() >= deadline:
-            raise TimeoutError(f"The iOS app did not write its smoke test result within {IOS_REPORT_SECONDS}s")
+            progress = report.with_name("listenmesh-progress.txt")
+            phase = progress.read_text(encoding="utf-8") if progress.exists() else "before app checks"
+            raise TimeoutError(f"No iOS smoke result within {IOS_REPORT_SECONDS}s, last phase: {phase}")
         sleep(0.25)
     result = report.read_text(encoding="utf-8").strip()
     if result != expected:
@@ -183,7 +185,22 @@ def test_ios_app(build, derived_data, simulator, binary, streaming):
         container = Path(result.stdout.strip())
         if not container.is_absolute():
             raise ValueError("Simulator did not report an absolute app data path")
-        wait_for_ios_report(container / "Documents" / IOS_REPORT, streaming)
+        try:
+            wait_for_ios_report(container / "Documents" / IOS_REPORT, streaming)
+        except TimeoutError:
+            reports = Path.home() / "Library/Logs/DiagnosticReports"
+            crash = max(reports.glob(f"{IOS_SCHEME}-*.ips"), default=None)
+            if crash is not None:
+                # Limit diagnostics to exception type and faulting symbols.
+                try:
+                    info = json.loads(crash.read_text(encoding="utf-8").split("\n", 1)[1])
+                    print("Simulator exception", info.get("exception", {}).get("type"), flush=True)
+                    for thread in info.get("threads", []):
+                        if thread.get("triggered"):
+                            print([frame.get("symbol") for frame in thread["frames"][:12]], flush=True)
+                except (ValueError, IndexError, OSError, KeyError):
+                    print("Unable to read simulator crash metadata", flush=True)
+            raise
     finally:
         try:
             simctl("shutdown", simulator, check=False, timeout=60)

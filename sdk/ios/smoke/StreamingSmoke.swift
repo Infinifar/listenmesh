@@ -135,6 +135,7 @@ func checkStreaming() async throws {
     defer { adapter.apply(target: nil) }
     @MainActor
     func wait(_ name: String, _ phase: UInt64, _ position: UInt64, until done: (PlayerSample?) -> Bool) async throws {
+        checkpoint(name)
         let goal = PlaybackTarget(generation: phase, current: entry, next: nil, state: .playing,
                                   positionMs: position, nominalRate: 1_000_000, rate: 1_000_000, seek: true)
         let deadline = ProcessInfo.processInfo.systemUptime + 12
@@ -164,6 +165,7 @@ func checkStreaming() async throws {
         sample?.generation == 2 && sample?.ready == true && (sample?.positionMs ?? 0) >= 45_000
     }
     try check(LibraryFixture.rangedSeek, "Seek did not request an independent interval")
+    checkpoint("stream shutdown")
     adapter.apply(target: nil)
     let deadline = ProcessInfo.processInfo.systemUptime + 3
     while LibraryFixture.blocked > LibraryFixture.cancelled && ProcessInfo.processInfo.systemUptime < deadline {

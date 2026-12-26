@@ -29,10 +29,13 @@ final class SmokeSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 guard let vectors = Bundle.main.url(forResource: "v0", withExtension: "hex") else {
                     throw CocoaError(.fileNoSuchFile)
                 }
+                checkpoint("wire checks")
                 let summary = try Consumer.check(vectors: vectors)
+                checkpoint("local adapter")
                 try await checkAdapters()
                 var report = summary + "\nAVPlayer passed recovery, stale events, natural end and replay"
                 #if LISTENMESH_OPENSUBSONIC
+                checkpoint("stream initialization")
                 try await checkStreaming()
                 report += "\nAVPlayer passed authenticated streaming, denial, retry and ranged seek"
                 #endif
@@ -52,6 +55,13 @@ final class SmokeSceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
         }
     }
+}
+
+// Record only fixed test names, never media requests or credentials.
+func checkpoint(_ phase: String) {
+    let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("listenmesh-progress.txt")
+    try? phase.write(to: file, atomically: true, encoding: .utf8)
 }
 
 struct SmokeFailure: Error, CustomStringConvertible {
@@ -120,6 +130,7 @@ private func checkAdapters() async throws {
     // free for item preparation, notifications and asynchronous seek completion.
     @MainActor
     func wait(_ label: String, _ goal: PlaybackTarget, until done: (PlayerSample?) -> Bool) async throws {
+        checkpoint(label)
         let deadline = ProcessInfo.processInfo.systemUptime + 10
         while ProcessInfo.processInfo.systemUptime < deadline {
             adapter.apply(target: goal)
