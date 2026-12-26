@@ -36,10 +36,14 @@ def swift(sdk, work):
     module_map = f"-fmodule-map-file={bindings / 'ListenMeshFFI.modulemap'}"
     suffix = ".dylib" if sys.platform == "darwin" else ".so"
     sdk_library = work / f"libListenMesh{suffix}"
+    package = bindings / "ios"
+    sources = package / "Sources/ListenMesh" if package.exists() else bindings
+    adapters = sources if package.exists() else ROOT / "sdk/ios/Adapters"
     run(
         "swiftc", "-parse-as-library", "-module-name", "ListenMesh", "-emit-library",
         "-emit-module", "-emit-module-path", work / "ListenMesh.swiftmodule", "-o", sdk_library,
-        "-L", native, "-llmp_ffi", "-Xcc", module_map, bindings / "ListenMesh.swift",
+        "-L", native, "-llmp_ffi", "-Xcc", module_map, sources / "ListenMesh.swift",
+        adapters / "WebSocketRoom.swift", adapters / "AVRoomPlayer.swift",
     )
     client = work / "consumer"
     run(

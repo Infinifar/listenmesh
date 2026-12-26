@@ -60,6 +60,8 @@ def build_ios(swift, target_dir):
     sources = package / "Sources" / "ListenMesh"
     sources.mkdir(parents=True)
     shutil.copy2(swift / "ListenMesh.swift", sources)
+    for adapter in sorted((ROOT / "sdk/ios/Adapters").glob("*.swift")):
+        shutil.copy2(adapter, sources)
     shutil.copy2(ROOT / "sdk/ios/Package.swift", package)
     for license_file in LICENSE_FILES:
         shutil.copy2(ROOT / license_file, package)
@@ -110,6 +112,10 @@ def build_sdk(output, android, ios=False):
         with TemporaryDirectory(prefix="listenmesh-ios-", dir=output.parent) as target_dir:
             build_ios(output / "swift", target_dir)
     if android:
+        adapters = output / "kotlin/android"
+        adapters.mkdir()
+        for name in ("RoomConnection", "Media3RoomPlayer", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
+            shutil.copy2(ROOT / f"sdk/android/app/src/main/kotlin/{name}.kt", adapters)
         cargo(
             "ndk", "-t", "arm64-v8a", "-t", "x86_64", "-p", "23",
             "-o", output / "kotlin/jniLibs", "build", "--release", "--locked", "-p", "lmp-ffi", "--lib",

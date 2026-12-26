@@ -9,6 +9,23 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ## [Unreleased]
 
+### Added
+
+- The [Kotlin and Swift room SDK](sdk/room-client.md) joins WebSocket rooms,
+  follows the shared queue, schedules host commands and resumes membership
+  after a disconnect. Android and iOS connectors manage the socket and
+  timer. Applications can still supply their own transport.
+- [Media3 ExoPlayer](sdk/android/media3.md) and [AVPlayer](sdk/ios/adapters.md)
+  now have player adapters. The Android paired smoke test runs MediaPlayer
+  and ExoPlayer against the same TLS room.
+- [Room links](sdk/room-client.md#share-a-room) check the service and library
+  aliases selected on the receiving device. Credentials stay local.
+- `PlayerAdapter` connects playback targets with decoder feedback. The
+  [Android example](sdk/android/README.md#use-roomclient) uses the interface
+  for OpenSubsonic and Navidrome playback and retains its manual mode.
+- Rust apps can use `lmp_client::web::WebSession` without the QUIC feature.
+  These additions use the existing v0 wire format.
+
 ## [0.1.2] - 2026-12-25
 
 ### Fixed

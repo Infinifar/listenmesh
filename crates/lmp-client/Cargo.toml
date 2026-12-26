@@ -12,13 +12,17 @@ categories.workspace = true
 readme = "README.md"
 publish = false
 
+[features]
+default = ["quic"]
+quic = ["dep:getrandom", "dep:lmp-quic", "dep:quinn", "dep:tokio"]
+
 [dependencies]
-getrandom.workspace = true
+getrandom = { workspace = true, optional = true }
 lmp-core.workspace = true
-lmp-quic.workspace = true
-quinn.workspace = true
+lmp-quic = { workspace = true, optional = true }
+quinn = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 lmp-server.workspace = true

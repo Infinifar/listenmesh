@@ -162,7 +162,8 @@ android-sdk:
     - cargo ndk --version
     - python3.11 -B sdk/android/test_smoke.py
     - python3.11 -B sdk/build.py --android --out-dir target/listenmesh-sdk-android
-    - python3.11 -B sdk/android/smoke.py --sdk-dir target/listenmesh-sdk-android
+    - cargo build --locked -p lmp-cli
+    - python3.11 -B sdk/android/smoke.py --sdk-dir target/listenmesh-sdk-android --room-server target/debug/lmp
   artifacts:
     when: always
     name: "listenmesh-sdk-android-$CI_COMMIT_SHORT_SHA"

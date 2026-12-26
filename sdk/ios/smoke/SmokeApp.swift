@@ -1,4 +1,6 @@
 import UIKit
+import AVFoundation
+import ListenMesh
 
 @main
 final class SmokeAppDelegate: UIResponder, UIApplicationDelegate {}
@@ -14,6 +16,7 @@ final class SmokeSceneDelegate: UIResponder, UIWindowSceneDelegate {
             guard let vectors = Bundle.main.url(forResource: "v0", withExtension: "hex") else {
                 throw CocoaError(.fileNoSuchFile)
             }
+            try checkAdapters()
             result = try Consumer.check(vectors: vectors)
         } catch {
             result = "Swift smoke failed: \(error)"
@@ -41,4 +44,39 @@ final class SmokeSceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.window = window
         window.makeKeyAndVisible()
     }
+}
+
+@MainActor
+private func checkAdapters() throws {
+    let player = AVPlayer()
+    var resolutions = 0
+    let adapter = AVRoomPlayer(player: player) { content in
+        guard content.provider == "opensubsonic:home" else { return nil }
+        resolutions += 1
+        return AVPlayerItem(asset: AVMutableComposition())
+    }
+    try Consumer.checkRoomConnection(player: adapter)
+
+    func target(_ id: UInt64, _ provider: String = "opensubsonic:home") -> PlaybackTarget {
+        let song = Content(provider: provider, id: "song-1", durationHint: nil, fingerprint: nil)
+        return PlaybackTarget(generation: id, current: QueueEntry(entryId: id, content: song, addedBy: nil),
+                              next: nil, state: .paused, positionMs: 400, nominalRate: 0, rate: 0, seek: true)
+    }
+    adapter.apply(target: target(1))
+    guard let original = player.currentItem else { preconditionFailure("Missing player item") }
+    adapter.apply(target: target(1))
+    precondition(resolutions == 1 && player.currentItem === original && player.rate == 0)
+    adapter.apply(target: target(2))
+    precondition(resolutions == 2 && player.currentItem !== original)
+    adapter.apply(target: target(2))
+    guard let replacement = player.currentItem else { preconditionFailure("Missing replacement") }
+    NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: original)
+    precondition(player.currentItem === replacement && resolutions == 2)
+    let sample = adapter.sample()
+    precondition(sample?.generation == 2 && sample?.ended == false && sample?.ready == false)
+    adapter.apply(target: target(3, "opensubsonic:unknown"))
+    precondition(player.currentItem == nil && adapter.sample() == nil)
+    adapter.apply(target: target(4))
+    adapter.apply(target: nil)
+    precondition(player.currentItem == nil && adapter.sample() == nil && player.rate == 0)
 }

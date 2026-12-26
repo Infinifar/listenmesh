@@ -87,7 +87,13 @@ The interoperability runner uses the workspace's existing Tokio and QUIC stack.
 the typed native boundary and binding generation. Kotlin loads its native
 library through [JNA 5.18.1](https://central.sonatype.com/artifact/net.java.dev.jna/jna/5.18.1).
 The `lmp-core` crate owns the wire types, codec and timing algorithms.
-[ADR-0014](adr/0014-uniffi-sdk.md)
+The [room SDK](../sdk/room-client.md) reuses `lmp-client` with its default
+QUIC feature disabled. The app supplies WebSocket I/O and playback through
+callbacks. This keeps the native QUIC runtime out of standalone SDK builds.
+The Android connector uses [OkHttp 4.12.0](https://square.github.io/okhttp/).
+The optional ExoPlayer adapter uses [AndroidX Media3 1.11.2](https://developer.android.com/jetpack/androidx/releases/media3).
+The iOS package uses Foundation URLSession and AVFoundation.
+[ADR-0014](adr/0014-uniffi-sdk.md) and [ADR-0015](adr/0015-room-adapters.md)
 
 ## Local WAV playback (M1)
 

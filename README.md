@@ -32,6 +32,14 @@ for checking the downloads. To start or join a room, follow the
 
 ## Integrate ListenMesh
 
+The [RoomClient guide](sdk/room-client.md) covers the 0.1.3 development SDK
+for Kotlin and Swift. Use [Media3 ExoPlayer](sdk/android/media3.md),
+[Android MediaPlayer](sdk/android/README.md) or [AVPlayer](sdk/ios/adapters.md)
+with a managed WebSocket connection. Other players implement `PlayerAdapter`.
+The SDK handles membership, clock sync, readiness, scheduling, drift correction
+and reconnection. [Share a room link](sdk/room-client.md#share-a-room) using
+locally configured service and music library aliases.
+
 - **Rust** — Install [`lmp-core` 0.1.2](https://crates.io/crates/lmp-core/0.1.2)
   with `cargo add lmp-core@0.1.2`. The [Rust guide](crates/lmp-core/README.md)
   covers the wire codec, clocks, timeline projection and drift correction.

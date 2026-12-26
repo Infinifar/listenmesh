@@ -13,7 +13,7 @@ readme = "README.md"
 publish = false
 
 [dependencies]
-lmp-client.workspace = true
+lmp-client = { workspace = true, features = ["quic"] }
 lmp-core.workspace = true
 lmp-quic.workspace = true
 getrandom.workspace = true

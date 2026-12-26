@@ -1,27 +1,45 @@
 package io.github.infinifar.listenmesh.example
 
 import android.media.MediaPlayer
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import io.github.infinifar.listenmesh.*
 import java.io.Closeable
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
-/** One player per connection. Construct, update and close on the same playback looper. */
-class RoomPlayer(
+/** Construct, drive and close on one playback looper. Use only one of the two control paths. */
+class RoomPlayer private constructor(
     private val cache: File,
     private val account: OpenSubsonicAccount,
-    private val local: LocalClock,
-    private val clock: RoomClockEstimator,
-    private val send: (ClientEnvelope) -> Unit,
     private val onError: (String) -> Unit,
-    private val onEnded: (ULong) -> Unit = {},
-) : Closeable {
+    private val manual: Manual?,
+) : Closeable, PlayerAdapter {
+    /** Bind to RoomClient. The SDK owns the timeline, drift control, readiness and advancement. */
+    constructor(cache: File, account: OpenSubsonicAccount, onError: (String) -> Unit) :
+        this(cache, account, onError, null)
+
+    /** For callers that already drive room snapshots and clock probes themselves. */
+    constructor(cache: File, account: OpenSubsonicAccount, local: LocalClock, clock: RoomClockEstimator,
+                send: (ClientEnvelope) -> Unit, onError: (String) -> Unit, onEnded: (ULong) -> Unit = {}) :
+        this(cache, account, onError, Manual(local, clock, send, onEnded))
+
+    private class Manual(val local: LocalClock, val clock: RoomClockEstimator,
+                         val send: (ClientEnvelope) -> Unit, val onEnded: (ULong) -> Unit) {
+        val drift = PlaybackDriftController.audio()
+    }
+
+    // On Android 6, repeated setPlaybackParams calls during corrective seeks
+    // can block the playback looper in native code. Keep explicit speed changes
+    // and hard seeks, but use the unmodified room rate on this release.
+    private fun supportedRate(nominal: UInt, corrected: UInt) =
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.M) nominal else corrected
+
     private val handler = Handler(checkNotNull(Looper.myLooper()))
     private val workers = Executors.newFixedThreadPool(2)
-    private val drift = PlaybackDriftController.audio()
     private var head: Slot? = null
     private var next: Slot? = null
     private var epoch = 0uL
@@ -31,6 +49,11 @@ class RoomPlayer(
     private var lastReport: SetReady? = null
     private var closed = false
 
+    private var requested: PlaybackTarget? = null
+    private var align = false
+    private var feedback: PlayerSample? = null
+    private var measuredAt = 0L
+
     private inner class Slot(val entry: QueueEntry) : Closeable {
         val source = StreamingSource(cache)
         val media = MediaPlayer()
@@ -39,6 +62,7 @@ class RoomPlayer(
         var seekRevision: ULong? = null
         var buffering = false
         var ended = false
+        var generation: ULong? = null
         var speed = 1f
         var released = false
         val job = workers.submit {
@@ -55,20 +79,32 @@ class RoomPlayer(
         private fun prepare() {
             if (released) return
             try {
-                media.setOnPreparedListener { prepared = true }
+                media.setOnPreparedListener {
+                    if (!released) {
+                        prepared = true
+                        if (manual == null && this === head) scheduleRender()
+                    }
+                }
                 media.setOnErrorListener { _, _, _ -> fail(); true }
-                media.setOnCompletionListener { completed() }
+                if (manual != null) media.setOnCompletionListener { completed() }
                 media.setOnInfoListener { _, what, _ ->
+                    val wasBuffering = buffering
                     if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) buffering = true
                     if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) buffering = false
+                    if (manual == null && this === head && wasBuffering != buffering) scheduleRender()
                     false
                 }
                 media.setOnSeekCompleteListener {
                     seeking = false
                     if (!released && this === head) {
-                        drift.finishSeek()
-                        handler.removeCallbacks(tick)
-                        handler.post(tick)
+                        if (manual == null) {
+                            if (seekRevision != requested?.generation) align = true
+                            scheduleRender()
+                        } else {
+                            manual.drift.finishSeek()
+                            handler.removeCallbacks(tick)
+                            handler.post(tick)
+                        }
                     }
                 }
                 media.setDataSource(source)
@@ -78,24 +114,51 @@ class RoomPlayer(
             }
         }
 
-        fun completed() {
+        fun completed(forGeneration: ULong? = null) {
             // A callback may already be queued when playback is replaced or suspended.
+            if (released || this !== head || !prepared || seeking || ended) return
+            if (manual == null) {
+                val target = requested ?: return
+                if (target.generation != forGeneration || target.state != PlaybackState.PLAYING ||
+                    align || media.isPlaying) return
+                ended = true
+                scheduleRender()
+                return
+            }
             val timeline = active ?: return
-            if (released || this !== head || !prepared || seeking || ended || pending != timeline ||
-                timeline.rate == 0u || media.isPlaying) return
+            if (pending != timeline || timeline.rate == 0u || media.isPlaying) return
             ended = true
-            onEnded(entry.entryId)
+            manual.onEnded(entry.entryId)
         }
 
         fun matches(other: QueueEntry) = entry.entryId == other.entryId &&
             entry.content.provider == other.content.provider && entry.content.id == other.content.id &&
-            entry.content.fingerprint == null && other.content.fingerprint == null
+            // A fingerprint is unsupported by this adapter. Keep a failed slot instead
+            // of attempting to reopen the same rejected entry on every tick.
+            (entry.content.fingerprint == null) == (other.content.fingerprint == null)
 
         fun fail() {
             if (released) return
+            if (this === head) feedback = null
             close()
             onError(if (this === head) "Cannot play this track" else "Cannot preload the next track")
         }
+
+        fun play(rate: UInt) {
+            if (!media.isPlaying) media.start()
+            val desired = rate.toFloat() / 1_000_000f
+            if (speed != desired) {
+                media.playbackParams = media.playbackParams.setSpeed(desired)
+                speed = desired
+            }
+        }
+
+        // NuPlayer can wait for a read-ahead at the end of the downloaded prefix
+        // when seeking before start. Start a prepared stream first for offsets
+        // below DriftThresholds::AUDIO's hard seek threshold, then track drift.
+        fun startBeforeSeek(playing: Boolean, measured: ULong, target: ULong): Boolean =
+            playing && !source.complete && !media.isPlaying &&
+                maxOf(measured, target) - minOf(measured, target) < 220uL
 
         override fun close() {
             if (released) return
@@ -109,28 +172,11 @@ class RoomPlayer(
 
     /** Pass a coherent snapshot with its envelope version after the room reducer accepts it. */
     fun update(epoch: ULong, revision: ULong, snapshot: Snapshot) {
-        check(!closed && Looper.myLooper() == handler.looper)
+        check(manual != null && !closed && Looper.myLooper() == handler.looper)
         if (epoch < this.epoch || (epoch == this.epoch && revision < this.revision)) return
         require(snapshot.timeline.rev <= revision && snapshot.queueRev <= revision)
         require(snapshot.timeline.rate == 0u || snapshot.timeline.rate in 250_000u..4_000_000u)
-        val newHead = snapshot.queue.firstOrNull()?.let { entry ->
-            // Retry a failed preload once on promotion, never on every room update.
-            head?.takeIf { it.matches(entry) }
-                ?: next?.takeIf { !it.released && it.matches(entry) }
-                ?: Slot(entry)
-        }
-        val newNext = snapshot.queue.getOrNull(1)?.let { entry ->
-            next?.takeIf { it !== newHead && it.matches(entry) } ?: Slot(entry)
-        }
-        if (head !== newHead) {
-            head?.close()
-            active = null
-            drift.finishSeek()
-            lastReport = null
-        }
-        if (next !== newHead && next !== newNext) next?.close()
-        head = newHead
-        next = newNext
+        select(snapshot.queue.firstOrNull(), snapshot.queue.getOrNull(1))
         if (this.epoch != epoch || pending != snapshot.timeline) lastReport = null
         this.epoch = epoch
         this.revision = revision
@@ -139,11 +185,105 @@ class RoomPlayer(
         if (head != null) handler.post(tick)
     }
 
+    private fun select(current: QueueEntry?, preload: QueueEntry?) {
+        val newHead = current?.let { entry ->
+            // Retry a failed preload once on promotion, never on every room update.
+            head?.takeIf { it.matches(entry) }
+                ?: next?.takeIf { !it.released && it.matches(entry) }
+                ?: Slot(entry)
+        }
+        val newNext = preload?.let { entry ->
+            next?.takeIf { it !== newHead && it.matches(entry) } ?: Slot(entry)
+        }
+        if (head !== newHead) {
+            head?.close()
+            active = null
+            manual?.drift?.finishSeek()
+            lastReport = null
+        }
+        if (next !== newHead && next !== newNext) next?.close()
+        head = newHead
+        next = newNext
+    }
+
+    // RoomClient calls these methods while driving the room. Keep decoder operations and
+    // notifications outside the callbacks; a seek pulse must survive a pending prepare.
+    override fun apply(target: PlaybackTarget?) {
+        if (closed || manual != null) return
+        if (target == null || target.generation != requested?.generation) {
+            feedback = null
+            align = target != null && (align || target.seek)
+        }
+        requested = target
+        scheduleRender()
+    }
+
+    override fun sample(): PlayerSample? {
+        val target = requested ?: return null
+        val state = feedback ?: return PlayerSample(target.generation, 0uL, false, null, false)
+        if (!state.ready || target.state != PlaybackState.PLAYING) return state
+        // Project the last decoder reading to this tick rather than reporting a tick-old position.
+        val elapsed = SystemClock.elapsedRealtime() - measuredAt
+        val advance = elapsed.toULong() * supportedRate(target.nominalRate, target.rate).toULong() / 1_000_000uL
+        return state.copy(positionMs = state.positionMs + advance)
+    }
+
+    private fun scheduleRender() {
+        handler.removeCallbacks(render)
+        if (!closed) handler.post(render)
+    }
+
+    private val render = Runnable {
+        if (closed) return@Runnable
+        val target = requested
+        try {
+            select(target?.current, target?.next)
+            val slot = head ?: return@Runnable
+            if (target == null || !slot.prepared || slot.seeking) return@Runnable
+            val media = slot.media
+            val playing = target.state == PlaybackState.PLAYING && target.rate != 0u
+            if (target.generation != slot.generation) {
+                slot.generation = target.generation
+                slot.ended = false
+                val generation = target.generation
+                media.setOnCompletionListener { slot.completed(generation) }
+            }
+            // A corrective seek during playback keeps the decoder running.
+            // Repeated pause/start would introduce a new startup delay each time.
+            if (!playing && media.isPlaying) media.pause()
+            val duration = media.duration.takeIf { it > 0 }?.toULong()
+            val beyond = duration != null && target.positionMs >= duration
+            val measured = media.currentPosition.coerceAtLeast(0).toULong()
+            measuredAt = SystemClock.elapsedRealtime()
+            if (beyond) {
+                // A late join at EOF has no running decoder to produce a completion callback.
+                if (playing && !media.isPlaying) slot.ended = true
+            } else if (align && measured != target.positionMs &&
+                !slot.startBeforeSeek(playing, measured, target.positionMs)) {
+                if (target.positionMs > Int.MAX_VALUE.toULong()) return@Runnable
+                align = false
+                slot.seeking = true
+                slot.seekRevision = target.generation
+                media.seekTo(target.positionMs.toInt())
+                return@Runnable
+            } else if (playing && !slot.ended) {
+                slot.play(supportedRate(target.nominalRate, target.rate))
+            }
+            align = false
+            feedback = PlayerSample(target.generation, measured, !beyond && !slot.buffering && !slot.ended,
+                duration?.takeIf { slot.source.complete }, slot.ended)
+        } catch (_: Exception) {
+            feedback = null
+            head?.fail() ?: onError("Cannot prepare this track")
+        }
+    }
+
     private val tick = object : Runnable {
         override fun run() {
+            val driver = manual ?: return
             val slot = head ?: return
             val timeline = pending ?: return
-            val now = clock.localToRoom(local.nowNs())
+            val now = driver.clock.localToRoom(driver.local.nowNs())
             val due = now != null && now >= timeline.baseHostTime
             val changed = due && active != timeline
             if (due) active = timeline
@@ -168,7 +308,7 @@ class RoomPlayer(
             val report = SetReady(ready, until)
             if (!closed && due && report != lastReport) {
                 lastReport = report
-                send(ClientEnvelope(protocolVersion(), epoch, revision, ClientMessage.SetReady(report)))
+                driver.send(ClientEnvelope(protocolVersion(), epoch, revision, ClientMessage.SetReady(report)))
             }
             val delay = if (now == null || due) 80L else
                 ((timeline.baseHostTime - now) / 1_000_000uL).coerceIn(1uL, 80uL).toLong()
@@ -192,10 +332,10 @@ class RoomPlayer(
         if (slot.ended || target > Int.MAX_VALUE.toULong()) return false
         val measured = media.currentPosition.coerceAtLeast(0).toULong()
         val state = if (playing && media.isPlaying) PlaybackState.PLAYING else PlaybackState.PAUSED
-        val correction = drift.update(state, measured, target)
+        val correction = checkNotNull(manual).drift.update(state, measured, target)
         // A late join must start after the first seek. The moving target will
         // otherwise advance again while a paused decoder is settling.
-        if (correction is Correction.Seek || (!media.isPlaying &&
+        if (correction is Correction.Seek || (!media.isPlaying && !slot.startBeforeSeek(playing, measured, target) &&
             slot.seekRevision != timeline.rev && abs(measured.toLong() - target.toLong()) > 40)) {
             slot.seeking = true
             slot.seekRevision = timeline.rev
@@ -203,13 +343,8 @@ class RoomPlayer(
             return false
         }
         if (playing) {
-            if (!media.isPlaying) media.start()
             val delta = (correction as? Correction.Slew)?.rateDeltaMicros ?: 0
-            val speed = (timeline.rate.toInt() + delta) / 1_000_000f
-            if (slot.speed != speed) {
-                media.playbackParams = media.playbackParams.setSpeed(speed)
-                slot.speed = speed
-            }
+            slot.play(supportedRate(timeline.rate, (timeline.rate.toInt() + delta).toUInt()))
         }
         return !slot.buffering
     }
@@ -219,15 +354,21 @@ class RoomPlayer(
     internal val playbackSpeed get() = head?.takeIf { it.prepared }?.media?.playbackParams?.speed ?: 0f
     internal val nextPrepared get() = next?.prepared == true
     internal val fullyDownloaded get() = head?.source?.complete == true
-    internal val completionCallback get() = head?.let { it::completed }
+    internal val completionCallback get() = head?.let { slot ->
+        val generation = slot.generation
+        return@let { slot.completed(generation) }
+    }
 
     override fun close() {
         check(Looper.myLooper() == handler.looper)
         closed = true
+        feedback = null
+        requested = null
         handler.removeCallbacks(tick)
+        handler.removeCallbacks(render)
         head?.close()
         next?.close()
         workers.shutdownNow()
-        drift.close()
+        manual?.drift?.close()
     }
 }

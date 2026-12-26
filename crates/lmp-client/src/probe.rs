@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use lmp_core::clock::{ClockEstimator, ClockSample, Estimate, SampleError};
-use lmp_core::message::{Probe, ProbeReply};
+use lmp_core::message::{Probe, ProbeReply, ProbeTransport};
 
 const BURST_PROBES: u8 = 10;
 const COLD_START_INTERVAL_NS: u64 = 100_000_000;
@@ -54,6 +54,7 @@ struct PendingProbe {
 /// immediately and pass incoming replies back with their receive times.
 #[derive(Debug)]
 pub struct ProbeScheduler {
+    pub(crate) transport: ProbeTransport,
     phase: ProbePhase,
     estimator: ClockEstimator,
     pending: VecDeque<PendingProbe>,
@@ -68,7 +69,12 @@ impl ProbeScheduler {
     /// Starts a new scheduler in the cold-start phase.
     #[must_use]
     pub fn new() -> Self {
+        Self::for_transport(ProbeTransport::Datagram)
+    }
+
+    pub(crate) fn for_transport(transport: ProbeTransport) -> Self {
         Self {
+            transport,
             phase: ProbePhase::ColdStart { sent: 0 },
             estimator: ClockEstimator::new(Default::default()),
             pending: VecDeque::with_capacity(MAX_PENDING_PROBES),
@@ -172,7 +178,7 @@ impl ProbeScheduler {
         };
 
         let sample = ClockSample::from_timestamps(reply.t0, reply.t1, reply.t2, now_ns)?;
-        let estimate = self.estimator.add_sample(sample)?;
+        let estimate = self.estimator.add_sample_from(sample, self.transport)?;
         pending.timing = Some(Timing {
             rtt_ns: sample.rtt_ns,
             residual_rms_ns: estimate.residual_rms_ns,

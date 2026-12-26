@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 pub mod probe;
+#[cfg(feature = "quic")]
 pub mod quic;
 pub mod session;
 pub mod timeline;
+pub mod web;

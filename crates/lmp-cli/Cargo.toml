@@ -20,7 +20,7 @@ audioadapter-buffers.workspace = true
 cpal.workspace = true
 getrandom.workspace = true
 hound.workspace = true
-lmp-client.workspace = true
+lmp-client = { workspace = true, features = ["quic"] }
 lmp-core.workspace = true
 lmp-quic.workspace = true
 lmp-server.workspace = true

@@ -2,13 +2,38 @@
 
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
+import room_pair
 import smoke
+
+
+class RoomPairTest(unittest.TestCase):
+    def test_failed_cleanup_preserves_instrumentation_failure_and_log(self):
+        operations = []
+
+        def run(command, *, stdout, **kwargs):
+            operations.append(command[2])
+            if "instrument" in command:
+                print("decoder failed", file=stdout, flush=True)
+                raise subprocess.CalledProcessError(9, command)
+            if "--remove" in command:
+                raise subprocess.TimeoutExpired(command, 15)
+            if "uninstall" in command:
+                raise OSError("offline")
+
+        with TemporaryDirectory() as temp, patch.object(subprocess, "run", run), patch("sys.stderr"):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                room_pair.run_device(["adb", "device"], "app.apk", "app", "42", Path(temp), {})
+            self.assertEqual(error.exception.returncode, 9)
+            self.assertIn("decoder failed", (Path(temp) / "pair-device.log").read_text())
+            self.assertEqual(operations, ["install", "reverse", "shell", "reverse", "uninstall"])
 
 
 def elf(machine, alignment, relro_size=None):
@@ -34,6 +59,10 @@ class ApkAlignmentTest(unittest.TestCase):
         bindings = self.sdk / "kotlin/io/github/infinifar/listenmesh/lmp_ffi.kt"
         bindings.parent.mkdir(parents=True)
         bindings.touch()
+        adapters = self.sdk / "kotlin/android"
+        adapters.mkdir()
+        for name in ("RoomConnection", "Media3RoomPlayer", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
+            shutil.copy2(smoke.APP / f"src/main/kotlin/{name}.kt", adapters)
         for abi in smoke.ABIS:
             library = self.sdk / "kotlin/jniLibs" / abi / "liblmp_ffi.so"
             library.parent.mkdir(parents=True)
@@ -79,6 +108,11 @@ class ApkAlignmentTest(unittest.TestCase):
     def test_rejects_misaligned_native_library_entries_in_the_apk(self):
         with self.assertRaisesRegex(ValueError, "16 KB ZIP alignment"):
             self.build(zip_alignment=False)
+
+    def test_rejects_missing_packaged_connector_even_when_app_sources_exist(self):
+        (self.sdk / "kotlin/android/RoomConnection.kt").unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "RoomConnection.kt"):
+            self.build()
 
     def test_rejects_compressed_native_library_entries(self):
         with self.assertRaisesRegex(ValueError, "uncompressed"):
