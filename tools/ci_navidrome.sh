@@ -3,6 +3,10 @@
 set -euo pipefail
 dist=$(mktemp -d)
 trap 'rm -rf -- "$dist"' EXIT
+cached="$HOME/.cache/listenmesh/navidrome-0.65.0"
+if [[ -z "${NAVIDROME_BIN:-}" && -x "$cached" ]]; then
+  export NAVIDROME_BIN="$cached"
+fi
 if [[ -z "${NAVIDROME_BIN:-}" ]]; then
   archive=navidrome_0.65.0_linux_amd64.tar.gz
   curl --fail --silent --show-error --location --retry 3 --proto '=https' \
@@ -16,4 +20,10 @@ if [[ -z "${NAVIDROME_BIN:-}" ]]; then
 fi
 printf '5b2f75e996207354535dec7cc2bdeed3d8fd5321c9e08d814a837139f8ada8df  %s\n' "$NAVIDROME_BIN" | sha256sum -c -
 command -v ffmpeg >/dev/null
-"${1:-python3}" -B tools/test_navidrome_fixture.py
+python="${1:-python3}"
+if (( $# > 1 )); then
+  shift
+  "$python" -B "$@"
+else
+  "$python" -B tools/test_navidrome_fixture.py
+fi

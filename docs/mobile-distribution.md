@@ -129,9 +129,13 @@ manifest. Use the full release preparation step before publication.
 ## Version upgrade rehearsals
 
 Use [the standalone Gradle consumer](../sdk/android/maven-consumer/README.md)
-with the verified v0.1.3 AAR and a freshly built candidate. On GitLab set
-`LISTENMESH_BASELINE_AAR` to the absolute path to that cached original on
-the SDK runner. The test pins the SHA-256 of the original before use.
+with the verified v0.1.3 AAR and a freshly built candidate. Cache the
+originals on GitLab SDK runners under `$HOME/.cache/listenmesh/` as
+`listenmesh-sdk-android-0.1.3.aar` and `listenmesh-sdk-ios-0.1.3.zip`,
+or set `LISTENMESH_BASELINE_AAR` and `LISTENMESH_BASELINE_IOS` to the
+absolute paths of the two downloads. Both jobs pin the originals' SHA-256.
+The Linux SDK job also runs the HTTPS check below. The Android job runs
+the Maven upgrade test for branch builds.
 
 For iOS, start with the [direct v0.1.3 SDK](../sdk/README.md#install-a-mobile-sdk).
 On an Apple Silicon Mac with Xcode 16.4 and a simulator runtime, run the
@@ -144,6 +148,9 @@ python3 -B sdk/ios/version_smoke.py listenmesh-sdk-ios-0.1.3.zip \
 
 The harness builds an app outside the checkout, resolves exact Git versions
 from a temporary local mirror and checks the embedded framework version.
+The mirror replaces the generated manifest's verified URL and checksum
+with a path to the same extracted binary. Xcode tests the framework and
+version selection here. The HTTPS transfer is tested separately on Linux.
 It installs the original, the candidate and the original again on one
 disposable simulator. It checks live WSS join, playback, socket loss and
 recovery against the same server after each install. Only the simulator

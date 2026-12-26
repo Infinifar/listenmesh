@@ -66,7 +66,8 @@ timeline should retain its position. To roll back an upgrade, use the
 pre-upgrade snapshot and the previous server, as described in the
 [compatibility notes](../crates/lmp-cli/README.md#restart-a-room).
 
-Rotating the admission token blocks new joins with the old token. Existing
+The server reads the admission token once at startup. Replace the token
+file and restart the service to block new joins with the old token. Existing
 resume proofs can still authorize returning members. If membership data
 leaks, isolate that room and start a new room with fresh state and new
 credentials.

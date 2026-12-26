@@ -20,6 +20,11 @@ absolute path of that directory. Verify the archive before extracting it.
 NAVIDROME_BIN="$dist/navidrome" python3.11 -B tools/test_navidrome_fixture.py -v
 ```
 
+For offline GitLab jobs, cache the executable as
+`$HOME/.cache/listenmesh/navidrome-0.65.0` or set `NAVIDROME_BIN`.
+The [CI wrapper](../tools/ci_navidrome.sh) checks its SHA-256 before
+use and downloads the pinned archive only if neither is supplied.
+
 The [fixture](../tools/navidrome_fixture.py) starts a new server on
 `127.0.0.1` and a temporary port. It creates a setup administrator, two
 ordinary users, independent API keys and two libraries. The server's data

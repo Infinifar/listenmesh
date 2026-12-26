@@ -144,6 +144,10 @@ linux-sdk:
     - export JAVA_HOME="${LISTENMESH_SDK_JAVA_HOME:?Configure Java 17 on the SDK runner}"
     - export PATH="${LISTENMESH_SDK_PATH:?Configure Swift and Kotlin on the SDK runner}:$JAVA_HOME/bin:$PATH"
     - swift --version
+    - |
+      baseline="${LISTENMESH_BASELINE_IOS:-$HOME/.cache/listenmesh/listenmesh-sdk-ios-0.1.3.zip}"
+      printf '55275ffd57de42edc6f1f6bb6be5acd934ebe47d572b3f0e9c16f4597eda9e08  %s\n' "$baseline" | sha256sum -c -
+      python3.11 -B tools/test_swiftpm_https.py "$baseline" 0.1.3
     - kotlinc -version
     - python3.11 -B sdk/build.py --ios
     - swift package --package-path target/listenmesh-sdk/swift/ios --scratch-path target/listenmesh-sdk-swiftpm describe
@@ -185,11 +189,12 @@ android-sdk:
       python3.11 -B "$SDK_SOURCE/sdk/build.py" --android --out-dir target/listenmesh-sdk-android
       (cd "$SDK_SOURCE" && cargo build --locked -p lmp-cli)
       room_server="$SDK_SOURCE/target/debug/lmp"
-    - python3.11 -B sdk/android/smoke.py --sdk-dir target/listenmesh-sdk-android --room-server "$room_server"
+    - bash tools/ci_navidrome.sh python3.11 sdk/android/smoke.py --sdk-dir target/listenmesh-sdk-android --room-server "$room_server"
     - python3.11 -B sdk/android/package.py --sdk-dir target/listenmesh-sdk-android
-    - python3.11 -B sdk/android/smoke.py --aar target/listenmesh-android-dist/listenmesh.aar --output target/listenmesh-aar-smoke --room-server "$room_server"
+    - bash tools/ci_navidrome.sh python3.11 sdk/android/smoke.py --aar target/listenmesh-android-dist/listenmesh.aar --output target/listenmesh-aar-smoke --room-server "$room_server"
     - |
-      if [[ "$SDK_SOURCE" == . && -n "${LISTENMESH_BASELINE_AAR:-}" ]]; then
+      if [[ "$SDK_SOURCE" == . ]]; then
+        LISTENMESH_BASELINE_AAR="${LISTENMESH_BASELINE_AAR:-$HOME/.cache/listenmesh/listenmesh-sdk-android-0.1.3.aar}"
         python3.11 -B sdk/android/maven_smoke.py --baseline "$LISTENMESH_BASELINE_AAR" \
           --candidate target/listenmesh-android-dist/listenmesh.aar --room-server "$room_server" \
           --version "$(python3.11 -c 'import tomllib; print(tomllib.load(open("crates/lmp-core/Cargo.toml", "rb"))["package"]["version"])')"
