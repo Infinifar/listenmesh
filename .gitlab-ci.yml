@@ -32,6 +32,7 @@ linux-tests:
     - python3.11 -B crates/lmp-conformance/test_capacity_local.py
     - python3.11 -B tools/test_package_cli.py
     - python3.11 -B tools/test_prepare_release.py
+    - python3.11 -B tools/test_stage_mobile_sdk.py
     - python3.11 -B tools/test_m3_chaos.py
     - python3.11 -B tools/test_m2_check.py
     - |
@@ -164,6 +165,12 @@ android-sdk:
     - python3.11 -B sdk/build.py --android --out-dir target/listenmesh-sdk-android
     - cargo build --locked -p lmp-cli
     - python3.11 -B sdk/android/smoke.py --sdk-dir target/listenmesh-sdk-android --room-server target/debug/lmp
+    - python3.11 -B sdk/android/package.py --sdk-dir target/listenmesh-sdk-android
+    - python3.11 -B sdk/android/smoke.py --aar target/listenmesh-android-dist/listenmesh.aar --output target/listenmesh-aar-smoke
+    - |
+      cd target/listenmesh-android-dist
+      git rev-parse HEAD > revision
+      sha256sum listenmesh.aar > SHA256SUMS
   artifacts:
     when: always
     name: "listenmesh-sdk-android-$CI_COMMIT_SHORT_SHA"
@@ -172,6 +179,8 @@ android-sdk:
       - target/listenmesh-sdk-android/LICENSE-APACHE
       - target/listenmesh-sdk-android/LICENSE-MIT
       - target/listenmesh-android/
+      - target/listenmesh-android-dist/
+      - target/listenmesh-aar-smoke/
     expire_in: 14 days
 
 release-candidate:

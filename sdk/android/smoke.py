@@ -77,31 +77,46 @@ def verify_apk(apk, output, env):
         raise ValueError(f"{apk.name} failed 16 KB ZIP alignment. See {logfile}")
 
 
-def build_app(sdk, work, output, env):
+def add_sdk_sources(sdk, sources):
     kotlin = sdk / "kotlin"
     bindings = kotlin / "io/github/infinifar/listenmesh/lmp_ffi.kt"
     libraries = kotlin / "jniLibs"
     if not bindings.is_file() or not all((libraries / abi / "liblmp_ffi.so").is_file() for abi in ABIS):
         raise FileNotFoundError(f"Build the Android libraries in {sdk} with sdk/build.py --android")
 
-    project = work / "app"
-    shutil.copytree(APP, project)
-    sources = project / "src/main"
-    shutil.copy2(ROOT / "sdk/smoke/Consumer.kt", sources / "kotlin")
     shutil.copy2(bindings, sources / "kotlin")
     # Compile the shipped adapter sources, including any SDK packaging mistakes.
     for name in ("RoomConnection", "Media3RoomPlayer", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
         shutil.copy2(kotlin / f"android/{name}.kt", sources / "kotlin")
+    shutil.copytree(libraries, sources / "jniLibs")
+
+
+def build_app(sdk, work, output, env, aar=None):
+    project = work / "app"
+    sources = project / "src/main"
+    if aar:
+        # Keep the AAR consumer independent of the bindings, JNI files and SDK sources.
+        shutil.copytree(APP, project, ignore=shutil.ignore_patterns("kotlin"))
+        (sources / "kotlin").mkdir()
+        shutil.copy2(APP / "src/main/kotlin/Media3Smoke.kt", sources / "kotlin")
+        shutil.copy2(APP.parent / "binary/SdkInstrumentation.kt", sources / "kotlin")
+        shutil.copy2(aar, project / "listenmesh.aar")
+        variant = "release"
+    else:
+        shutil.copytree(APP, project)
+        add_sdk_sources(sdk, sources)
+        variant = "debug"
+    shutil.copy2(ROOT / "sdk/smoke/Consumer.kt", sources / "kotlin")
     (sources / "assets").mkdir()
     shutil.copy2(VECTORS, sources / "assets")
     if (work / "room.pem").exists():
         shutil.copy2(work / "room.pem", sources / "assets")
-    shutil.copytree(libraries, sources / "jniLibs")
     subprocess.run(
-        ["gradle", "--project-dir", project, "--no-daemon", "--console=plain", "--max-workers=8", "assembleDebug"],
+        ["gradle", "--project-dir", project, "--no-daemon", "--console=plain", "--max-workers=8",
+         f"assemble{variant.capitalize()}"],
         env=env, check=True, timeout=480,
     )
-    apk = project / "build/outputs/apk/debug/listenmesh-android-smoke-debug.apk"
+    apk = project / f"build/outputs/apk/{variant}/listenmesh-android-smoke-{variant}.apk"
     verify_apk(apk, output, env)
     return Path(shutil.copy2(apk, output / apk.name))
 
@@ -169,7 +184,7 @@ def expected_summary():
             f"{rejected} rejection cases, and clock/playback checks")
 
 
-def test_app(adb, apk, api, abi, output, env):
+def test_app(adb, apk, api, abi, output, env, binary=False):
     with (output / f"api{api}-{abi}.log").open("w", encoding="utf-8") as log:
         subprocess.run([*adb, "install", "--abi", abi, apk], env=env, check=True, timeout=90,
                        stdout=log, stderr=subprocess.STDOUT)
@@ -189,8 +204,11 @@ def test_app(adb, apk, api, abi, output, env):
             summary = expected_summary()
             expected = {"INSTRUMENTATION_CODE: -1", f"INSTRUMENTATION_RESULT: sdk={api}",
                         "INSTRUMENTATION_RESULT: media3=ExoPlayer playback, seek and completion passed",
-                        "INSTRUMENTATION_RESULT: player=streaming, scheduled playback, seek and preload passed",
                         f"INSTRUMENTATION_RESULT: summary={summary}"}
+            if binary:
+                expected.add("INSTRUMENTATION_RESULT: binary=RoomConnection and RoomPlayer initialized and closed")
+            else:
+                expected.add("INSTRUMENTATION_RESULT: player=streaming, scheduled playback, seek and preload passed")
             if not expected.issubset(report.splitlines()):
                 raise ValueError(f"Android API {api}, {abi} failed instrumentation:\n{report}")
             print(f"Android API {api}, {abi}: {summary}", flush=True)
@@ -219,7 +237,7 @@ def emulator_device(android_home, adb, api, output, env):
         yield target
 
 
-def smoke(sdk, android_home, output, work, room_server=None):
+def smoke(sdk, android_home, output, work, room_server=None, aar=None):
     with socket.socket() as port_probe:
         port_probe.bind(("127.0.0.1", 0))
         port = port_probe.getsockname()[1]
@@ -233,28 +251,32 @@ def smoke(sdk, android_home, output, work, room_server=None):
     if room_server:
         import room_pair
         room_pair.certificate(work)
-    apk = build_app(sdk, work, output, env)
+    apk = build_app(sdk, work, output, env, aar)
     adb = android_home / "platform-tools/adb"
     with background([adb, "nodaemon", "server"], output / "adb.log", env) as server:
         wait_for_adb(port, server)
         with ExitStack() as devices:
             older = devices.enter_context(emulator_device(android_home, adb, 23, output, env))
-            test_app(older, apk, 23, ABIS[0], output, env)
+            test_app(older, apk, 23, ABIS[0], output, env, binary=bool(aar))
             if not room_server:
                 devices.close()
             newer = devices.enter_context(emulator_device(android_home, adb, 35, output, env))
             for abi in ABIS:
-                test_app(newer, apk, 35, abi, output, env)
+                test_app(newer, apk, 35, abi, output, env, binary=bool(aar))
             if room_server:
                 room_pair.exercise(room_server, (older, newer), apk, PACKAGE, work, output, env, background)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sdk-dir", type=Path, default=ROOT / "target/listenmesh-sdk")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--sdk-dir", type=Path, default=ROOT / "target/listenmesh-sdk")
+    mode.add_argument("--aar", type=Path, help="Run an independent minified consumer of the release AAR")
     parser.add_argument("--room-server", type=Path, help="Path to lmp for the two-device WSS check")
     parser.add_argument("--output", type=Path, default=ROOT / "target/listenmesh-android")
     args = parser.parse_args()
+    if args.aar and args.room_server:
+        parser.error("Run the paired WSS test with --sdk-dir, and the binary consumer separately with --aar")
     android_home = os.environ.get("ANDROID_HOME")
     if not android_home:
         parser.error("Set ANDROID_HOME to the SDK with the API 23 and 35 Google APIs x86_64 images")
@@ -267,7 +289,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     try:
         with TemporaryDirectory(prefix="listenmesh-android-") as temp:
-            smoke(args.sdk_dir.resolve(), Path(android_home).resolve(), output, Path(temp), args.room_server)
+            smoke(args.sdk_dir.resolve(), Path(android_home).resolve(), output, Path(temp), args.room_server, args.aar)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise SystemExit(f"Android SDK verification failed: {error}") from error
 

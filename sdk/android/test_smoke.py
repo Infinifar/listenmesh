@@ -1,5 +1,6 @@
-"""Exercise the Android package checks with aligned and misaligned fixtures."""
+"""Exercise the Android AAR and APK checks with isolated fixtures."""
 
+from io import BytesIO
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
+import package
 import room_pair
 import smoke
 
@@ -46,6 +48,58 @@ def elf(machine, alignment, relro_size=None):
         return header + load
     relro = struct.pack("<II6Q", 0x6474E552, 4, 0, 0, 0, 0, relro_size, 1)
     return header + load + relro
+
+
+class AarTest(unittest.TestCase):
+    def verify(self, *, arm_machine=183, omit=None, extra=None):
+        prefix = "io/github/infinifar/listenmesh/"
+        classes = BytesIO()
+        with ZipFile(classes, "w") as jar:
+            for name in ("RoomClient", "PlayerAdapter", *("example/" + a for a in package.ADAPTERS)):
+                if name != omit:
+                    jar.writestr(f"{prefix}{name}.class", b"class")
+            if extra:
+                jar.writestr(f"{prefix}{extra}.class", b"class")
+            for license_file in package.LICENSES:
+                jar.writestr(f"META-INF/listenmesh/{license_file}", (smoke.ROOT / license_file).read_bytes())
+        aar = BytesIO()
+        with ZipFile(aar, "w") as archive:
+            archive.writestr("AndroidManifest.xml", b"<manifest />")
+            archive.writestr("classes.jar", classes.getvalue())
+            archive.writestr("proguard.txt", (package.LIBRARY / "consumer-rules.pro").read_bytes())
+            archive.writestr("jni/arm64-v8a/liblmp_ffi.so", elf(arm_machine, 16384))
+            archive.writestr("jni/x86_64/liblmp_ffi.so", elf(62, 16384))
+        package.verify_aar(aar)
+
+    def test_accepts_both_native_libraries_and_adapters(self):
+        self.verify()
+
+    def test_rejects_wrong_architecture_even_when_aligned(self):
+        with self.assertRaisesRegex(ValueError, "Wrong ELF architecture"):
+            self.verify(arm_machine=62)
+
+    def test_rejects_missing_adapter(self):
+        with self.assertRaisesRegex(KeyError, "RoomConnection"):
+            self.verify(omit="example/RoomConnection")
+
+    def test_rejects_instrumentation_in_library(self):
+        with self.assertRaisesRegex(ValueError, "SdkInstrumentation"):
+            self.verify(extra="verification/SdkInstrumentation")
+
+    def test_binary_consumer_does_not_copy_sdk_sources_or_native_files(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            aar = root / "published.aar"
+            aar.write_bytes(b"release")
+            with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "gradle")) as run:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    smoke.build_app(None, root, root, {}, aar)
+            self.assertIn("assembleRelease", run.call_args.args[0])
+            app = root / "app"
+            self.assertEqual((app / "listenmesh.aar").read_bytes(), aar.read_bytes())
+            self.assertFalse((app / "src/main/jniLibs").exists())
+            self.assertEqual({f.name for f in app.rglob("*.kt")},
+                             {"Consumer.kt", "Media3Smoke.kt", "SdkInstrumentation.kt"})
 
 
 class ApkAlignmentTest(unittest.TestCase):
