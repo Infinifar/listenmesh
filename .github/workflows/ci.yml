@@ -92,7 +92,10 @@ jobs:
       - run: python3 -B tools/test_stage_mobile_sdk.py
       - run: python3 -B tools/test_prepare_mobile_distribution.py
       - run: python3 -B sdk/android/test_maven_smoke.py
-      - run: python3 -B tools/test_navidrome_fixture.py
+      - name: Verify permissions and range reads with Navidrome
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          bash tools/ci_navidrome.sh
       - run: python3 -B tools/test_verify_mobile_sdk.py
       - run: python3 -B sdk/ios/test_package.py
       - run: python3 -B sdk/android/test_room_music.py

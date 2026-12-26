@@ -34,7 +34,7 @@ linux-tests:
     - python3.11 -B tools/test_prepare_release.py
     - python3.11 -B tools/test_stage_mobile_sdk.py
     - python3.11 -B tools/test_prepare_mobile_distribution.py
-    - python3.11 -B tools/test_navidrome_fixture.py
+    - bash tools/ci_navidrome.sh python3.11
     - python3.11 -B tools/test_verify_mobile_sdk.py
     - python3.11 -B sdk/ios/test_package.py
     - python3.11 -B tools/test_m3_chaos.py
