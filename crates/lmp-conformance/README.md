@@ -305,8 +305,6 @@ certificate SHA-256 and WSS membership per room. The verifier rejects
 inconsistent transports, identities and room mixes. Supply `--transport`
 to require a specific mode. Legacy CSVs are treated as QUIC.
 
-Licensed under either of MIT or Apache-2.0 at your option.
-
 ### Optional Linux resource sampling
 
 Run the coordinator through `capacity_metrics.py collect` with the new
@@ -352,3 +350,5 @@ Worker effective values are null for system defaults or WSS-only runs.
 TCP deltas cover the whole network namespace including unrelated traffic.
 Unavailable TCP extension counters are null. Admission retries come from
 each worker's readiness line before the latency interval.
+
+Licensed under either of MIT or Apache-2.0 at your option.

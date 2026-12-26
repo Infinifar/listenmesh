@@ -79,9 +79,9 @@ same Linux boot. These results measure loopback protocol recovery with
 simulated players. They do not measure physical audio output or a failover
 to another node.
 
-Licensed under either of MIT or Apache-2.0 at your option.
-
 Linux CI runs this drill via `bash tools/test_live_rooms.sh` after building the
 workspace. The same check starts disposable two-room nodes for native QUIC,
 mixed traffic and WSS. Each run verifies 48 timeline receipts across eight
 connections and a complete set of process measurements.
+
+Licensed under either of MIT or Apache-2.0 at your option.

@@ -60,7 +60,13 @@ Restoring the original ID, queue, position and player readiness took 1,221 ms
 for MediaPlayer and 1,011 ms for Media3. Both played the two occurrences of
 the repeated track in order. See the [fixture instructions](navidrome-fixture.md).
 
-These two observations measure software recovery. Cellular handover, incoming
+A later run with the routing changes in `5457a8c` passed both 4014 and
+4015 handling before admission. In the AAR run the two players paused at
+10,482 ms together, then 10,516 ms with the second host. The guests took
+1,159 ms (Media3) and 1,220 ms (MediaPlayer) to recover from the socket cut.
+The corresponding source run reported 1,089 ms and 1,501 ms.
+
+These observations measure software recovery. Cellular handover, incoming
 calls, physical screen locking, speaker and Bluetooth latency, and iOS 14
 runtime behavior remain untested.
 
