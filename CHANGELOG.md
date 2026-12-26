@@ -17,7 +17,9 @@ The **protocol** is versioned separately via the envelope `ver` field; see
   timer. Applications can still supply their own transport.
 - [Media3 ExoPlayer](sdk/android/media3.md) and [AVPlayer](sdk/ios/adapters.md)
   now have player adapters. The Android paired smoke test runs MediaPlayer
-  and ExoPlayer against the same TLS room.
+  and ExoPlayer against the same TLS room. The AVPlayer adapter reports
+  failed tracks separately from natural completion and can retry at the
+  latest room position, including after the app replaces a failed player.
 - [Room links](sdk/room-client.md#share-a-room) check the service and library
   aliases selected on the receiving device. Credentials stay local.
 - `PlayerAdapter` connects playback targets with decoder feedback. The

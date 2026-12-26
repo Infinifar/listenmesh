@@ -46,12 +46,33 @@ the resolver fast and nonblocking. Check the library alias and permissions
 locally. Treat an unavailable track as unready by returning nil. Never open
 a URL supplied by a room member.
 
-An unready sample alone cannot distinguish buffering from a failed item.
-Observe the current item's `status` and `AVPlayerItemFailedToPlayToEndTime`
-in the app to surface loading or decoding failures. Ignore callbacks for
-replaced items. A failed item does not automatically advance the room queue.
+## Recover a failed track
+
+Keep a reference to the adapter if your app offers a retry action. Assign
+`adapter.onFailure` before starting the room. It receives the queue entry
+and one of these reasons on the main queue, once per failed attempt.
+
+| Reason | Recovery |
+|---|---|
+| `.unavailable` | The resolver returned nil. Restore access to the track before retrying. |
+| `.itemFailed` | Loading or playback failed. Refresh the source and call `adapter.retry()`. |
+| `.playerFailed` | The [player itself failed](https://developer.apple.com/documentation/avfoundation/avplayer/status-swift.property). Give the app a fresh AVPlayer and call `adapter.retry(replacingPlayer: newPlayer)`. |
+
+The adapter keeps the latest room target while it waits. Each retry calls
+the resolver again, then seeks to the current room position. A true return
+value means a retry started. Wait for readiness before treating it as
+successful. Avoid unconditional retries inside the callback. Check the
+active entry before retrying after a long account refresh. Leaving the room
+or changing entries cancels pending work.
+
+Buffering does not raise a failure. A failed attempt returns no sample
+and cannot advance the room queue. Natural completion reports `ended`
+until a new timeline or queue entry arrives. RoomClient handles host
+advancement. Do not also skip from an AVPlayer notification.
 
 The adapter follows the current queue entry and reports player time, buffer
 coverage and completion. The app owns audio focus, AVAudioSession setup,
 background execution and any output-latency calibration. The iOS smoke app
-checks endpoint validation, item replacement, unavailable media and cleanup.
+plays a local silent WAV through AVPlayer. It checks missing-file recovery,
+replacement after an interrupted play, stale events, natural completion,
+replay, unavailable media and cleanup.

@@ -116,7 +116,8 @@ def wait_for_ios_report(report):
             if row.strip() and not row.startswith("#")]
     rejected = sum(".reject." in name for name in rows)
     expected = (f"Swift smoke passed {len(rows) - rejected} wire vectors, "
-                f"{rejected} rejection cases, and clock/playback checks")
+                f"{rejected} rejection cases, and clock/playback checks\n"
+                "AVPlayer passed recovery, stale events, natural end and replay")
     deadline = monotonic() + IOS_REPORT_SECONDS
     while not report.is_file():
         if monotonic() >= deadline:

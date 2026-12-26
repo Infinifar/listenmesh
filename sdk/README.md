@@ -209,7 +209,8 @@ python3 -B sdk/smoke.py ios
 ```
 
 The application consumes the local Swift package and runs the same Swift
-checks. The test links an unsigned device build, then builds and launches
+checks plus [AVPlayer recovery, natural end and replay](ios/adapters.md#recover-a-failed-track).
+The test links an unsigned device build, then builds and launches
 the app on a temporary simulator. It verifies the result written by the app
 and removes that simulator after the run. The hosted Apple Silicon job passed
 this check on iOS 18.5 at `fc7b9c5`. [Hosted iOS test](https://github.com/Infinifar/listenmesh/actions/runs/47307716013/job/144954869237)
