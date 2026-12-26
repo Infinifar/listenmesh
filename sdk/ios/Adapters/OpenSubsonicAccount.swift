@@ -55,9 +55,15 @@ public final class OpenSubsonicAccount {
         configuration.urlCache = nil
         configuration.timeoutIntervalForRequest = 15
         if !protocols.isEmpty { configuration.protocolClasses = protocols }
-        let session = URLSession(configuration: configuration, delegate: loader, delegateQueue: .main)
+        // AVFoundation can synchronously wait for asset metadata on the
+        // playback thread. Serialize both delegates away from that thread.
+        let io = DispatchQueue(label: "org.listenmesh.stream")
+        let callbacks = OperationQueue()
+        callbacks.maxConcurrentOperationCount = 1
+        callbacks.underlyingQueue = io
+        let session = URLSession(configuration: configuration, delegate: loader, delegateQueue: callbacks)
         loader.session = session
-        asset.resourceLoader.setDelegate(loader, queue: .main)
+        asset.resourceLoader.setDelegate(loader, queue: io)
         let item = AVPlayerItem(asset: asset)
         // AVAssetResourceLoader holds its delegate weakly. The item owns the
         // lifetime of the session, which retains the delegate until invalidated.
@@ -147,7 +153,7 @@ private final class SongRead {
     }
 }
 
-// Both delegates use the main queue. A cancelled task is removed before
+// Both delegates use the same serial I/O queue. A cancelled task is removed before
 // cancellation, so late responses cannot finish a replacement request.
 @available(iOS 14, macOS 11, *)
 private final class SongLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate, @unchecked Sendable {

@@ -6,27 +6,32 @@ import ListenMesh
 // This test session never leaves the simulator. Use the real URLSession and
 // AVPlayer with synthetic Navidrome responses, including incomplete reads.
 private final class LibraryFixture: URLProtocol, @unchecked Sendable {
-    @MainActor static var lookups = 0
-    @MainActor static var streams = 0
-    @MainActor static var prefixServed = false
-    @MainActor static var rangedSeek = false
-    @MainActor static var lastRange = "none"
-    @MainActor static var blocked = 0
-    @MainActor static var cancelled = 0
-    @MainActor static var failure: String?
-    @MainActor static let wave = silentWave(seconds: 60)
-    @MainActor private var stopped = false
-    @MainActor private var waiting = false
+    private static let queue = DispatchQueue(label: "org.listenmesh.fixture")
+    struct Observations {
+        var lookups = 0
+        var streams = 0
+        var prefixServed = false
+        var rangedSeek = false
+        var lastRange = "none"
+        var blocked = 0
+        var cancelled = 0
+        var failure: String?
+    }
+    private static var observations = Observations()
+    static var snapshot: Observations { queue.sync { observations } }
+    private static let wave = silentWave(seconds: 60)
+    private var stopped = false
+    private var waiting = false
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func startLoading() { DispatchQueue.main.async { self.serve() } }
+    override func startLoading() { Self.queue.async { self.serve() } }
     override func stopLoading() {
-        DispatchQueue.main.async {
+        Self.queue.async {
             self.stopped = true
             if self.waiting {
                 self.waiting = false
-                Self.cancelled += 1
+                Self.observations.cancelled += 1
             }
         }
     }
@@ -47,13 +52,11 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
         return nil
     }
 
-    @MainActor
     private func reject(_ message: String) {
-        Self.failure = message
+        Self.observations.failure = message
         client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
     }
 
-    @MainActor
     private func serve() {
         guard !stopped else { return }
         guard let url = request.url, url.scheme == "https", url.host == "music.invalid",
@@ -65,19 +68,19 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
         }
         let denied = fields.contains("apiKey=expired")
         if url.path == "/music/rest/getSong.view" {
-            Self.lookups += 1
+            Self.observations.lookups += 1
             let result = denied ? #"{"status":"failed","error":{"code":70}}"#
                                 : #"{"status":"ok","song":{"id":"song-42","suffix":"wav"}}"#
             let data = Data("{\"subsonic-response\":\(result)}".utf8)
             reply(url, 200, ["Content-Type": "application/json", "Content-Length": String(data.count)], data)
             return
         }
-        Self.streams += 1
+        Self.observations.streams += 1
         guard url.path == "/music/rest/stream.view", !denied, fields.contains("format=raw"),
               let range = request.value(forHTTPHeaderField: "Range"), range.hasPrefix("bytes=") else {
             return reject("Unexpected stream or unauthorized lookup")
         }
-        Self.lastRange = range
+        Self.observations.lastRange = range
         let interval = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
         let total = Self.wave.count
         guard interval.count == 2, let start = Int(interval[0]), (0..<total).contains(start) else {
@@ -91,10 +94,10 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
         let limit = start < 44 + 30 * 88_200 ? max(start, min(last + 1, prefix)) : last + 1
         if limit < last + 1 {
             waiting = true
-            Self.blocked += 1
+            Self.observations.blocked += 1
         }
-        if start < prefix && limit > 44 { Self.prefixServed = true }
-        if start >= 44 + 30 * 88_200 { Self.rangedSeek = true }
+        if start < prefix && limit > 44 { Self.observations.prefixServed = true }
+        if start >= 44 + 30 * 88_200 { Self.observations.rangedSeek = true }
         let headers = [
             "Content-Type": "audio/x-wav", "Content-Length": String(last - start + 1),
             "Content-Range": "bytes \(start)-\(last)/\(total)", "Accept-Ranges": "bytes",
@@ -102,7 +105,6 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
         reply(url, 206, headers, Self.wave.subdata(in: start..<limit))
     }
 
-    @MainActor
     private func reply(_ url: URL, _ status: Int, _ headers: [String: String], _ data: Data) {
         guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
                                              headerFields: headers) else { return reject("Invalid test response") }
@@ -120,7 +122,7 @@ func checkStreaming() async throws {
     }
     var account = try library("expired")
     let foreign = Content(provider: "opensubsonic:other", id: "song-42", durationHint: nil, fingerprint: nil)
-    try check(account.item(for: foreign) == nil && LibraryFixture.lookups == 0,
+    try check(account.item(for: foreign) == nil && LibraryFixture.snapshot.lookups == 0,
               "A foreign library was sent to the music server")
     let track = try account.reference(songID: "song-42")
     let entry = QueueEntry(entryId: 1, content: track, addedBy: nil)
@@ -142,36 +144,36 @@ func checkStreaming() async throws {
         while ProcessInfo.processInfo.systemUptime < deadline {
             adapter.apply(target: goal)
             let sample = adapter.sample()
-            if let error = LibraryFixture.failure { throw SmokeFailure(error) }
+            if let error = LibraryFixture.snapshot.failure { throw SmokeFailure(error) }
             if done(sample) { return }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
-        throw SmokeFailure("Timeout during \(name), requests \(LibraryFixture.lookups)/\(LibraryFixture.streams), " +
-                           "range \(LibraryFixture.lastRange), blocked \(LibraryFixture.blocked), " +
+        throw SmokeFailure("Timeout during \(name), requests \(LibraryFixture.snapshot.lookups)/\(LibraryFixture.snapshot.streams), " +
+                           "range \(LibraryFixture.snapshot.lastRange), blocked \(LibraryFixture.snapshot.blocked), " +
                            "status \(player.currentItem?.status.rawValue ?? -1)/\(player.timeControlStatus.rawValue), " +
                            "time \(player.currentTime().seconds), " +
                            "failure \(String(describing: adapter.failure))")
     }
     try await wait("denied access", 1, 0) { _ in adapter.failure == .itemFailed }
-    try check(LibraryFixture.lookups > 0 && LibraryFixture.streams == 0 && adapter.sample() == nil,
+    try check(LibraryFixture.snapshot.lookups > 0 && LibraryFixture.snapshot.streams == 0 && adapter.sample() == nil,
               "A failed getSong response was allowed to stream")
     account = try library("music+&=%")
     try check(adapter.retry(), "Cannot retry after replacing the account")
     try await wait("streamed playback", 1, 0) { sample in
         sample?.ready == true && (sample?.positionMs ?? 0) > 300
     }
-    try check(LibraryFixture.prefixServed, "AVPlayer never received the first part of the track")
+    try check(LibraryFixture.snapshot.prefixServed, "AVPlayer never received the first part of the track")
     try await wait("ranged seek", 2, 45_000) { sample in
         sample?.generation == 2 && sample?.ready == true && (sample?.positionMs ?? 0) >= 45_000
     }
-    try check(LibraryFixture.rangedSeek, "Seek did not request an independent interval")
+    try check(LibraryFixture.snapshot.rangedSeek, "Seek did not request an independent interval")
     checkpoint("stream shutdown")
     adapter.apply(target: nil)
     let deadline = ProcessInfo.processInfo.systemUptime + 3
-    while LibraryFixture.blocked > LibraryFixture.cancelled && ProcessInfo.processInfo.systemUptime < deadline {
+    while LibraryFixture.snapshot.blocked > LibraryFixture.snapshot.cancelled && ProcessInfo.processInfo.systemUptime < deadline {
         try await Task.sleep(nanoseconds: 25_000_000)
     }
-    try check(player.currentItem == nil && LibraryFixture.blocked == LibraryFixture.cancelled,
+    try check(player.currentItem == nil && LibraryFixture.snapshot.blocked == LibraryFixture.snapshot.cancelled,
               "Incomplete range request survived leaving the room")
 }
 #endif

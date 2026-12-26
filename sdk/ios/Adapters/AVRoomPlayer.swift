@@ -188,7 +188,9 @@ public final class AVRoomPlayer: PlayerAdapter {
     }
 
     private func measurement() -> PlayerSample? {
-        guard let target, let item = checkedItem() else { return nil }
+        // No clock or buffered ranges exist during an asset probe. Reading
+        // them synchronously can block playback and delay failure recovery.
+        guard let target, let item = checkedItem(), item.status == .readyToPlay else { return nil }
         let time = item.currentTime()
         let position = milliseconds(time)
         // Only the range containing the playhead counts. Data beyond a gap
@@ -197,7 +199,7 @@ public final class AVRoomPlayer: PlayerAdapter {
         let range = ranges.lazy.map { $0.timeRangeValue }.first {
             CMTimeRangeContainsTime($0, time: time)
         }
-        let ready = position != nil && item.status == .readyToPlay && !item.isPlaybackBufferEmpty
+        let ready = position != nil && !item.isPlaybackBufferEmpty
             && (ranges.isEmpty || range != nil) && !needsSeek && !seeking && !ended
             && (target.state != .playing || player.timeControlStatus == .playing)
         return PlayerSample(generation: target.generation, positionMs: position ?? 0, ready: ready,

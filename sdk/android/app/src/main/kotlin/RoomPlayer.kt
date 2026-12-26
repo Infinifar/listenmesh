@@ -61,6 +61,8 @@ class RoomPlayer private constructor(
         var prepared = false
         var seeking = false
         var seekRevision: ULong? = null
+        var startingRevision: ULong? = null
+        var startDeadline = 0L
         var buffering = false
         var ended = false
         var generation: ULong? = null
@@ -334,6 +336,15 @@ class RoomPlayer private constructor(
         if (changed) slot.ended = false
         if (slot.ended || target > Int.MAX_VALUE.toULong()) return false
         val measured = media.currentPosition.coerceAtLeast(0).toULong()
+        // start() returns before the first decoded sample on some NuPlayer
+        // devices. A zero position during startup is not measured drift.
+        // Do not seek into a blocked read-ahead while the clock is starting.
+        // A new timeline, pause or an actual position always takes priority.
+        if (playing && !slot.source.complete && measured == 0uL &&
+            slot.startingRevision == timeline.rev && SystemClock.elapsedRealtime() < slot.startDeadline) {
+            return false
+        }
+        slot.startingRevision = null
         val state = if (playing && media.isPlaying) PlaybackState.PLAYING else PlaybackState.PAUSED
         val correction = checkNotNull(manual).drift.update(state, measured, target)
         // A late join must start after the first seek. The moving target will
@@ -346,6 +357,10 @@ class RoomPlayer private constructor(
             return false
         }
         if (playing) {
+            if (measured == 0uL && slot.startBeforeSeek(true, measured, target)) {
+                slot.startingRevision = timeline.rev
+                slot.startDeadline = SystemClock.elapsedRealtime() + 500
+            }
             val delta = (correction as? Correction.Slew)?.rateDeltaMicros ?: 0
             slot.play(supportedRate(timeline.rate, (timeline.rate.toInt() + delta).toUInt()))
         }

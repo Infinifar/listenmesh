@@ -51,7 +51,12 @@ internal fun runPlayerSmoke(app: Instrumentation) {
                         check(expectError || error == null) { "$label failed: $error" }
                         SystemClock.sleep(20)
                     }
-                    error("Timeout waiting for $label")
+                    var status = ""
+                    app.runOnMainSync {
+                        status = "playing=" + player.isPlaying + " position=" + player.positionMs +
+                            " complete=" + player.fullyDownloaded + " preload=" + player.nextPrepared
+                    }
+                    error("Timeout waiting for $label ($status)")
                 }
                 try {
                     update(2uL, PlaybackState.PAUSED)
