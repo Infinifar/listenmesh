@@ -145,9 +145,17 @@ A manually started WSS worker needs `--transport wss` or `--transport mixed`,
 usual node address, TLS name, DER and token paths. All source IPs must be
 loopback addresses. The coordinator distributes connections across `--sources`
 addresses per worker to avoid TCP port exhaustion. Each WebSocket needs a
-file descriptor at both ends. Check per-process limits before increasing
-the run size and allow time for admission and orderly disconnects with
-`--timeout`.
+file descriptor at both ends. For live WSS and mixed runs on POSIX, the
+coordinator compares the soft `RLIMIT_NOFILE` limit with the socket counts
+on the node and busiest worker before creating the output directory.
+Allow additional headroom for storage, pipes and runtime descriptors.
+See the [100,000-connection example](../../docs/capacity-validation.md#reproduction)
+for per-process sizing. Allow time for admission and orderly disconnects
+with `--timeout`.
+
+Generators count the actual WSS and QUIC peers in each room before
+signaling readiness. A count mismatch or a mixed-room host on the wrong
+transport fails the run. The ready line and CSV use observed WSS counts.
 
 Use `--stagger` to fill generators one at a time, or `--parallel-workers N` to
 admit them in groups of up to N. Each group reports full membership before
@@ -337,7 +345,8 @@ at least 90% of its duration and contain at least 90% of the scheduled
 periodic samples, with a minimum of two. The first sample must arrive
 within half an interval and the last within one interval of the end.
 Gaps over 1.5 intervals fail. Older CSVs lack cadence metadata and retain
-the two-sample minimum with `coverage_checked=false`.
+the two-sample minimum with `coverage_checked=false`. A run ID is still
+checked when present. By itself it does not establish socket ownership.
 
 Worker CPU and RSS sum all generators. Combined peak RSS uses simultaneous
 samples. UDP drops cover participant socket inodes identified after

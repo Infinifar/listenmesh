@@ -161,12 +161,13 @@ def summarize(output):
         header = reader.fieldnames or []
         if len(set(header)) != len(header) or not set(FIELDS).issubset(header):
             raise ValueError("invalid metrics CSV header")
-        owned = "run_id" in header
+        # Legacy address-filtered samples can also identify their run.
+        has_run_id = "run_id" in header
         recorded = bool(set(SAMPLING).intersection(header))
-        if recorded and not (owned and set(SAMPLING).issubset(header)):
+        if recorded and not (has_run_id and set(SAMPLING).issubset(header)):
             raise ValueError("incomplete metrics sampling metadata")
         for row in reader:
-            if None in row or None in row.values() or (owned and row["run_id"] != str(release["run_id"])):
+            if None in row or None in row.values() or (has_run_id and row["run_id"] != str(release["run_id"])):
                 raise ValueError(f"invalid or mismatched metrics row {reader.line_num}")
             stamp = int(row["mono_ns"])
             if stamp <= previous:
@@ -216,7 +217,7 @@ def summarize(output):
                   interval_ms=sampling[0] if sampling else None, coverage_checked=sampling is not None,
                   sampled_fraction=round((last["mono_ns"] - first["mono_ns"]) / (end - start), 6),
                   peak_combined_rss_bytes=peak_combined,
-                  udp_scope="participant_socket_inodes" if owned else "legacy_loopback_address_filter",
+                  udp_scope="participant_socket_inodes" if sampling is not None else "legacy_loopback_address_filter",
                   peak_node_udp_rx_queue_bytes=peak_queue,
                   tcp_network_namespace_delta={key: delta(key) if key in first else None for key in TCP})
     for role in ("node", "worker"):

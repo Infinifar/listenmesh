@@ -9,9 +9,10 @@ import sys
 import tempfile
 from textwrap import dedent
 import unittest
+from unittest.mock import patch
 
 
-from capacity_local import wss_address
+from capacity_local import check_socket_limit, wss_address
 
 
 RUNNER = Path(__file__).with_name("capacity_local.py")
@@ -102,6 +103,47 @@ class CapacityLocalTest(unittest.TestCase):
                  for room in range(worker["first_room"], worker["first_room"] + worker["rooms"])]
         self.assertEqual(rooms, list(range(5000)))
         self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX descriptor limits")
+    def test_socket_limit_accounts_for_node_and_mixed_worker(self):
+        import resource
+        plan = dict(transport="mixed", workers=[dict(rooms=500, members=200)],
+                    wss_connections=50_000, sources_per_worker=64, udp_recv_sockets=8)
+        for limit in (1024, 50_009, 50_050, 50_064):
+            with self.subTest(limit=limit), patch("resource.getrlimit", return_value=(limit, 131072)):
+                with self.assertRaisesRegex(ValueError, "50009 node sockets.*50064 sockets per worker"):
+                    check_socket_limit(plan)
+        with patch("resource.getrlimit", return_value=(65536, 65536)):
+            check_socket_limit(plan)
+            plan.update(transport="wss", wss_connections=100_000)
+            with self.assertRaisesRegex(ValueError, "100009 node sockets"):
+                check_socket_limit(plan)
+        for high in (131072, resource.RLIM_INFINITY):
+            with patch("resource.getrlimit", return_value=(high, high)):
+                check_socket_limit(plan)
+        check_socket_limit({"wss_connections": 0})
+
+    @unittest.skipUnless(os.name == "posix", "POSIX descriptor limits")
+    def test_low_limit_fails_before_creating_any_files_but_allows_dry_run(self):
+        # Lower only the child coordinator's soft limit.
+        code = """
+import resource, runpy, sys
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (min(256, hard) if hard != resource.RLIM_INFINITY else 256, hard))
+sys.path.insert(0, sys.argv[1])
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        command = [sys.executable, "-B", "-c", code, RUNNER.parent, RUNNER,
+                   "--output", self.output, "--transport", "wss", "--rooms", "5",
+                   "--node", "/bin/false", "--worker", "/bin/false"]
+        for dry in (True, False):
+            run = subprocess.run([*command, *(["--dry-run"] if dry else [])],
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0 if dry else 2, run.stderr)
+            if not dry:
+                self.assertIn("RLIMIT_NOFILE", run.stderr)
+            self.assertFalse(self.output.exists())
 
     def test_wss_listener_must_be_loopback_with_a_concrete_port(self):
         self.assertEqual(wss_address("listening=127.0.0.1:7443 wss=127.0.0.1:9443,127.0.0.1:9444"),

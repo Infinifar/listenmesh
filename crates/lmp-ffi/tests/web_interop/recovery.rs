@@ -121,6 +121,7 @@ struct Room {
     native: QuicSession,
     expected: Snapshot,
     version: (Epoch, Rev),
+    controls_before: usize,
 }
 
 fn roster(snapshot: &Snapshot) -> Vec<ClientId> {
@@ -199,7 +200,15 @@ impl Room {
                 PlaybackState::Playing
             }
         );
+        // Record the actual WSS sends before shutdown. No more commands are
+        // requested during the drain, reconnect or observation window.
+        assert_eq!(guest.controls, 2);
+        assert_eq!(
+            host.controls,
+            1 + usize::from(expected.state == PlaybackState::Paused)
+        );
         Ok(Self {
+            controls_before: host.controls + guest.controls,
             host,
             guest,
             native,
@@ -250,9 +259,10 @@ impl Room {
         assert_eq!((self.host.connection, self.guest.connection), (2, 2));
         assert!(self.host.client.can_control()? && !self.guest.client.can_control()?);
         let paused = wanted.state == PlaybackState::Paused;
-        // Only two guest suggestions and the original host play / optional pause.
-        assert_eq!(self.guest.controls, 2);
-        assert_eq!(self.host.controls, 1 + usize::from(paused));
+        let replayed_controls = (self.host.controls + self.guest.controls)
+            .checked_sub(self.controls_before)
+            .ok_or("WSS send counter decreased")?;
+        assert_eq!(replayed_controls, 0, "WSS control sent again after restart");
 
         let target = |peer: &Peer| -> TestResult<u64> {
             let playback = peer.player.borrow();
@@ -279,7 +289,7 @@ impl Room {
         );
         writeln!(
             std::io::stdout().lock(),
-            "room={} state={:?} recovered_ms={elapsed} epoch={}->{} rev={}->{} host={} members=3 queue_entries=2 queue_rev={} timeline_rev={} replayed_controls=0 before_ms={before} expected_ms={expected} host_ms={} guest_ms={} quic_ms={} max_error_ms={error}",
+            "room={} state={:?} recovered_ms={elapsed} epoch={}->{} rev={}->{} host={} members=3 queue_entries=2 queue_rev={} timeline_rev={} replayed_controls={replayed_controls} before_ms={before} expected_ms={expected} host_ms={} guest_ms={} quic_ms={} max_error_ms={error}",
             wanted.room.0,
             wanted.state,
             old_epoch.0,

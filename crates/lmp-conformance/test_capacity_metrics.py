@@ -83,6 +83,7 @@ class SummaryTests(unittest.TestCase):
     def test_recorded_udp_settings_and_sample_span(self):
         self.recorded_samples()
         result = self.summary()
+        self.assertEqual(result["udp_scope"], "participant_socket_inodes")
         self.assertTrue(result["coverage_checked"])
         self.assertEqual(result["interval_ms"], 1000)
         self.assertEqual(result["sampled_fraction"], 0.9875)
@@ -140,13 +141,28 @@ class SummaryTests(unittest.TestCase):
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertEqual(json.loads(result.stdout)["p99_below_50_ms"], verdict == "true")
 
-    def test_matching_release_required(self):
+    def test_legacy_run_id_checked_without_claiming_socket_ownership(self):
         for row in self.rows:
             row["run_id"] = 17
-        self.assertEqual(self.summary()["udp_scope"], "participant_socket_inodes")
+        result = self.summary()
+        self.assertEqual(result["udp_scope"], "legacy_loopback_address_filter")
+        self.assertFalse(result["coverage_checked"])
+        self.assertIsNone(result["interval_ms"])
+        self.assertNotIn("udp_receive", result)
         self.rows[2]["run_id"] = 18
         with self.assertRaisesRegex(ValueError, "mismatched"):
             self.summary()
+
+    def test_reject_incomplete_sampler_metadata(self):
+        self.recorded_samples()
+        complete = self.rows
+        for missing in ("run_id", *metrics.SAMPLING):
+            with self.subTest(missing=missing):
+                self.rows = [row.copy() for row in complete]
+                for row in self.rows:
+                    del row[missing]
+                with self.assertRaisesRegex(ValueError, "incomplete metrics sampling metadata"):
+                    self.summary()
 
     def test_reject_invalid_samples(self):
         for field, invalid in (("mono_ns", 1), ("node_cpu_s", "nan"), ("worker_cpu_s", -1),

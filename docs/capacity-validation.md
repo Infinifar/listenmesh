@@ -18,6 +18,10 @@ Each room contained 200 simulated clients. QUIC used the native binding.
 WSS used TLS WebSockets with `lmp.v0` and the same room driver protocol as
 mobile clients. Mixed rooms contained 100 clients of each type, with a
 WSS host in even-numbered rooms and a QUIC host in odd-numbered rooms.
+For these runs the generator reported the assigned transport split.
+Worker logs and CSVs agree with the plan. These counts were not an
+independent socket census. The updated generator also checks the actual
+connected peer types and the host transport before reporting readiness.
 The test excludes WAN latency, audio transfers, decoding, physical device
 timing and mobile power limits.
 
@@ -117,7 +121,8 @@ and TCP receive-queue drop counters were wss-50000-c (TCPRcvQDrop +5).
 The UDP counts are deltas on loopback sockets selected by node
 address and port or the generator address range in `/proc/net/udp`.
 They have weaker attribution than the current sampler's process socket
-matching. RX is the largest sampled node receive queue on one socket.
+matching. The new sampler was exercised with eight clients per mode.
+Its overhead at 100,000 connections remains unmeasured. RX is the largest sampled node receive queue on one socket.
 Sampling can miss short peaks. The effective reported node receive buffer
 was 425,984 bytes per UDP socket. Transport drops and application receipts
 measure different layers. Successful receipt checks can coexist with
@@ -132,9 +137,14 @@ The replacement used the same persisted state and a new admission token.
 The WSS members switched between two listener ports on reconnect.
 Returning members used their resume proofs.
 New joins with the old token failed. All four rooms retained their hosts,
-members, ordered two-entry queues and timeline anchors, with no replayed
-controls. Paused positions were exact. The measured playing position was
-within 1 ms of the projected timeline.
+members, ordered two-entry queues and timeline anchors. The WSS clients
+sent no extra playback commands or suggestions. The checks counted their
+outbound frames and compared all three final snapshots in each room.
+They did not count duplicate inbound frames or native QUIC sends.
+
+Paused positions were exact. The largest observed error on a playing
+timeline was 2 ms in these eight trials. The automated restart test
+requires exact paused positions and allows up to 250 ms while playing.
 
 | Trial | Process exit ms | Listening ms | All verified ms |
 | --- | ---: | ---: | ---: |
@@ -145,6 +155,11 @@ within 1 ms of the projected timeline.
 | 5, with listener isolation | 195 | 203 | 1,320 |
 | 6, CI script | 194 | 200 | 1,372 |
 | 7, `a7e8fa7` | 208 | 217 | 1,373 |
+| 8, measured send deltas | 394 | 400 | 1,363 |
+
+The first seven trials checked total WSS send counts against the
+scripted sequence. Trial 8 recorded counters immediately before shutdown
+and verified their deltas after recovery. All four deltas were zero.
 
 Intervals start at SIGINT and include the recovery assertions in the final
 column. This drill covers graceful restart at 12 connections only. It
@@ -182,15 +197,35 @@ Check the full report at each level. Run one mode at a time. For the
 series D configuration, supply a fresh output name, the room count,
 the rounds and `quic`, `mixed` or `wss` as shell variables.
 
-```sh
-cargo build --release --locked -p lmp-cli -p lmp-conformance
+Check `ulimit -Sn` and `ulimit -Hn` first. The coordinator checks a lower
+bound on socket descriptors before starting a live WSS or mixed run.
+Leave extra descriptors for storage, pipes and the runtime. For the
+100,000-client runs, allow at least 65,536 for mixed or 131,072 for WSS.
+The Bash subshell below raises a low soft limit for the test only.
+If the inherited hard limit is too low, use an appropriately provisioned
+test host or reduce the load.
+
+```bash
+(
+set -eu
 umask 077
-taskset -c 240-287 python3.11 -B crates/lmp-conformance/capacity_metrics.py collect "$output" -- \
+cargo build --release --locked -p lmp-cli -p lmp-conformance
+workers=8
+cpus=240-287
+if [[ $rooms == 5 ]]; then workers=4; cpus=208-239; fi
+if [[ $rooms == 500 && $mode != quic ]]; then
+  limit=65536
+  if [[ $mode == wss ]]; then limit=131072; fi
+  soft=$(ulimit -Sn)
+  if [[ $soft != unlimited && $soft -lt $limit ]]; then ulimit -Sn "$limit"; fi
+fi
+taskset -c "$cpus" python3.11 -B crates/lmp-conformance/capacity_metrics.py collect "$output" -- \
   --rooms "$rooms" --members 200 --max-connections 100000 --transport "$mode" \
-  --workers 8 --node-cpus 16 --rounds "$rounds" --round-ms 1000 \
+  --workers "$workers" --node-cpus 16 --rounds "$rounds" --round-ms 1000 \
   --parallel-workers 2 --sources 64 --parallel-joins 1 --parallel-rooms 8 \
   --udp-recv-sockets 8 --timeout "$((rounds + 520))"
 python3.11 -B crates/lmp-conformance/capacity_metrics.py summary "$output"
+)
 ```
 
 For the smaller runs we set `--max-connections` to `rooms * 200`.

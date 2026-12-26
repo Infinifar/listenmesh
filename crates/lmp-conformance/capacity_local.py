@@ -63,6 +63,25 @@ def plan_run(args):
     }
 
 
+def check_socket_limit(plan):
+    # The node holds a TCP listener and every accepted WSS connection.
+    # Mixed workers also keep their own QUIC source sockets. These are
+    # lower bounds, excluding the runtime, files, pipes and storage.
+    if not plan["wss_connections"] or os.name != "posix":
+        return
+    import resource
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY:
+        return
+    node = plan["wss_connections"] + 1 + plan["udp_recv_sockets"]
+    largest = max(w["rooms"] * w["members"] for w in plan["workers"])
+    worker = largest if plan["transport"] == "wss" else largest // 2 + plan["sources_per_worker"]
+    if soft <= max(node, worker):
+        raise ValueError(f"RLIMIT_NOFILE soft limit {soft} is insufficient for "
+                         f"{node} node sockets and up to {worker} sockets per worker. "
+                         "Raise the per-process limit with headroom before launching.")
+
+
 def taskset(cpus):
     return ["taskset", "-c", ",".join(map(str, cpus))] if cpus else []
 
@@ -423,6 +442,10 @@ def main():
             parser.error(str(error))
         if counts is not None:
             plan["cpu_affinity"] = {"node": node_cpus, "workers": worker_cpus}
+    try:
+        check_socket_limit(plan)
+    except ValueError as error:
+        parser.error(str(error))
     try:
         return asyncio.run(run(args, plan, node_cpus, worker_cpus))
     except asyncio.CancelledError:

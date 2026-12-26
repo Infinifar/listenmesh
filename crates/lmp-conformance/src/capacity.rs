@@ -75,6 +75,29 @@ impl Transport {
             Self::Mixed => room.is_multiple_of(2) == member.is_multiple_of(2),
         }
     }
+
+    fn check_connections(
+        self,
+        room: u64,
+        members: usize,
+        quic: usize,
+        wss: usize,
+        wss_host: bool,
+    ) -> Result<()> {
+        let expected_wss = self.web_count(members);
+        let expected_quic = members - expected_wss;
+        if quic != expected_quic || wss != expected_wss {
+            return Err(format!(
+                "room {room} connected {quic} QUIC and {wss} WSS members, expected {expected_quic} QUIC and {expected_wss} WSS"
+            )
+            .into());
+        }
+        // Check the global room number independently of the member assignment in use_web.
+        if self == Self::Mixed && wss_host != room.is_multiple_of(2) {
+            return Err(format!("room {room} has the wrong mixed-room host transport").into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -612,6 +635,7 @@ fn peer_stopped(
 struct Room {
     number: u64,
     members: usize,
+    wss_members: usize,
     rev: Rev,
     commands: mpsc::Sender<PlayAction>,
     receipts: mpsc::Receiver<Receipt>,
@@ -661,6 +685,9 @@ impl Room {
         let (updates, receipts) = mpsc::channel(count);
         let mut peers = JoinSet::new();
         let mut rev = Rev(0);
+        let mut quic = 0;
+        let mut wss = 0;
+        let mut wss_host = false;
         for member in 0..count {
             let connect = load.connect(
                 usize::try_from(index)?,
@@ -681,7 +708,12 @@ impl Room {
                     snapshot.members.len(), member + 1, snapshot.host == Some(host_id),
                 ).into());
             }
+            match &session {
+                Peer::Quic(_) => quic += 1,
+                Peer::Web(_) => wss += 1,
+            }
             if member == 0 {
+                wss_host = matches!(session, Peer::Web(_));
                 require(
                     snapshot.queue.is_empty(),
                     "benchmark room already contains a track",
@@ -697,9 +729,13 @@ impl Room {
                     .map_err(|error| format!("member {member}: {error}").into())
             });
         }
+        load.config
+            .transport
+            .check_connections(number, count, quic, wss, wss_host)?;
         Ok(Self {
             number,
-            members: count,
+            members: quic + wss,
+            wss_members: wss,
             rev,
             commands,
             receipts,
@@ -751,7 +787,7 @@ impl Room {
         Ok(last - issued_at)
     }
 
-    async fn measure(mut self, schedule: Schedule) -> Result<(u64, Vec<Duration>)> {
+    async fn measure(mut self, schedule: Schedule) -> Result<(u64, usize, Vec<Duration>)> {
         let interval = Duration::from_millis(u64::from(schedule.round_ms));
         let mut seen = vec![false; self.members];
         let mut samples = Vec::with_capacity(usize::try_from(schedule.rounds)?);
@@ -773,7 +809,7 @@ impl Room {
         }
         self.stay_connected(schedule.disconnect_at(self.number)?)
             .await?;
-        Ok((self.number, samples))
+        Ok((self.number, self.wss_members, samples))
     }
 }
 
@@ -846,7 +882,7 @@ fn write_samples(
     path: &Path,
     load: &Load,
     schedule: Schedule,
-    samples: &[(u64, Vec<Duration>)],
+    samples: &[(u64, usize, Vec<Duration>)],
 ) -> Result<()> {
     let parent = path
         .parent()
@@ -881,7 +917,7 @@ fn write_samples(
         schedule.round_ms,
         load.config.members
     );
-    for (room, times) in samples {
+    for (room, wss_members, times) in samples {
         for (round, sample) in times.iter().enumerate() {
             write!(file, "{metadata},{room},{round},{}", sample.as_nanos())?;
             if let Some(total) = total_rooms {
@@ -896,11 +932,10 @@ fn write_samples(
             if let Some(web) = &load.web {
                 write!(
                     file,
-                    ",{},{},{},{}",
+                    ",{},{},{},{wss_members}",
                     load.config.transport.name(),
                     web.address,
-                    web.fingerprint,
-                    load.config.transport.web_count(load.config.members)
+                    web.fingerprint
                 )?;
             }
             writeln!(file)?;
@@ -979,13 +1014,17 @@ async fn measure(config: Config) -> Result<()> {
     }
     check_ready(&mut ready)?;
     let members = load.config.members;
+    let connected = ready.iter().map(|room| room.members).sum::<usize>();
+    require(
+        connected == rooms.checked_mul(members).ok_or("member count overflows")?,
+        "connected member count differs from the capacity plan",
+    )?;
     let load_report = format!(
-        "rooms={rooms} members_per_room={members} connected={} join_seconds={:.3} admission_retries={} parallel_rooms={parallel_rooms} transport={} wss_connected={}",
-        rooms.checked_mul(members).ok_or("member count overflows")?,
+        "rooms={rooms} members_per_room={members} connected={connected} join_seconds={:.3} admission_retries={} parallel_rooms={parallel_rooms} transport={} wss_connected={}",
         started.elapsed().as_secs_f64(),
         load.admission_retries.load(Ordering::Relaxed),
         load.config.transport.name(),
-        load.config.transport.web_count(members) * rooms,
+        ready.iter().map(|room| room.wss_members).sum::<usize>(),
     );
     let start_at = match load.config.start {
         Start::Automatic => None,
@@ -1012,7 +1051,10 @@ async fn measure(config: Config) -> Result<()> {
     if let Some(path) = &load.config.samples {
         write_samples(path, &load, schedule, &samples)?;
     }
-    let mut ordered: Vec<_> = samples.into_iter().flat_map(|(_, times)| times).collect();
+    let mut ordered: Vec<_> = samples
+        .into_iter()
+        .flat_map(|(_, _, times)| times)
+        .collect();
     ordered.sort_unstable();
     let intents = ordered.len();
     let max = ordered.last().ok_or("no intent samples")?;
@@ -1089,7 +1131,27 @@ mod tests {
             assert_eq!(web, 100);
             assert_eq!(mode.web_count(config.members), web);
         }
-        assert_ne!(mode.use_web(5, 0), mode.use_web(6, 0));
+        assert!(!mode.use_web(5, 0));
+        assert!(mode.use_web(6, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_wrong_peer_counts_and_swapped_mixed_hosts() -> Result<()> {
+        let mixed = Transport::Mixed;
+        mixed.check_connections(5, 4, 2, 2, false)?;
+        mixed.check_connections(6, 4, 2, 2, true)?;
+        assert!(mixed.check_connections(5, 4, 2, 2, true).is_err());
+        assert!(mixed.check_connections(6, 4, 2, 2, false).is_err());
+        assert!(mixed.check_connections(5, 4, 3, 1, false).is_err());
+        assert!(mixed.check_connections(5, 4, 1, 2, false).is_err());
+        assert!(mixed.check_connections(6, 4, 2, 1, true).is_err());
+        assert!(
+            Transport::Quic
+                .check_connections(5, 4, 3, 1, false)
+                .is_err()
+        );
+        assert!(Transport::Wss.check_connections(6, 4, 1, 3, true).is_err());
         Ok(())
     }
 
