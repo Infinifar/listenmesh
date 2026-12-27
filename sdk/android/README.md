@@ -133,8 +133,15 @@ reports completion once without replaying the track.
 
 When a prepared stream starts less than 220 ms from its target and the
 download is still in progress, the adapter starts playback before applying
-drift corrections. Seeking first can block on decoder read-ahead. Larger
-offsets and suspended group seeks still require positioning before playback.
+drift corrections. Seeking first can block on decoder read-ahead.
+
+When driving snapshots manually, a scheduled start within the first 220 ms
+of a track also uses this behavior if the first tick is less than 500 ms
+late and the decoder is still at zero. While the downloaded prefix stays
+unchanged, playback can advance with a temporary offset. Correction resumes
+when more bytes arrive or the download finishes. A new timeline takes
+priority. Larger initial offsets and suspended group seeks still require
+positioning before playback.
 
 ## Run the checks
 

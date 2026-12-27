@@ -14,7 +14,8 @@ internal class StreamingSource(cache: File) : MediaDataSource() {
     }
     private var closed = false
     private var length = -1L
-    private var available = 0L
+    @Volatile var available = 0L
+        private set
     @Volatile var complete = false
         private set
 

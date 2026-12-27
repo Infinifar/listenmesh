@@ -63,6 +63,7 @@ class RoomPlayer private constructor(
         var seekRevision: ULong? = null
         var startingRevision: ULong? = null
         var startDeadline = 0L
+        var startupPrefix = 0L
         var buffering = false
         var ended = false
         var generation: ULong? = null
@@ -336,20 +337,26 @@ class RoomPlayer private constructor(
         if (changed) slot.ended = false
         if (slot.ended || target > Int.MAX_VALUE.toULong()) return false
         val measured = media.currentPosition.coerceAtLeast(0).toULong()
-        // start() returns before the first decoded sample on some NuPlayer
-        // devices. A zero position during startup is not measured drift.
-        // Do not seek into a blocked read-ahead while the clock is starting.
-        // A new timeline, pause or an actual position always takes priority.
-        if (playing && !slot.source.complete && measured == 0uL &&
-            slot.startingRevision == timeline.rev && SystemClock.elapsedRealtime() < slot.startDeadline) {
-            return false
+        // NuPlayer can report zero before its first sample. Even after it
+        // advances, a corrective seek can block on read-ahead if the same
+        // partial stream is still waiting for the next network write.
+        if (playing && !slot.source.complete && slot.startingRevision == timeline.rev) {
+            if (measured == 0uL && SystemClock.elapsedRealtime() < slot.startDeadline) return false
+            if (media.isPlaying && slot.source.available == slot.startupPrefix) {
+                return measured > 0uL && !slot.buffering
+            }
         }
         slot.startingRevision = null
         val state = if (playing && media.isPlaying) PlaybackState.PLAYING else PlaybackState.PAUSED
         val correction = checkNotNull(manual).drift.update(state, measured, target)
+        // A delayed first tick can move a scheduled near-zero start across
+        // the seek threshold. Only allow this within the startup window.
+        val startFirst = slot.startBeforeSeek(playing, measured, target) ||
+            (changed && measured == 0uL && now - timeline.baseHostTime < 500_000_000uL &&
+                slot.startBeforeSeek(playing, measured, timeline.basePosMs))
         // A late join must start after the first seek. The moving target will
         // otherwise advance again while a paused decoder is settling.
-        if (correction is Correction.Seek || (!media.isPlaying && !slot.startBeforeSeek(playing, measured, target) &&
+        if (correction is Correction.Seek || (!media.isPlaying && !startFirst &&
             slot.seekRevision != timeline.rev && abs(measured.toLong() - target.toLong()) > 40)) {
             slot.seeking = true
             slot.seekRevision = timeline.rev
@@ -357,7 +364,8 @@ class RoomPlayer private constructor(
             return false
         }
         if (playing) {
-            if (measured == 0uL && slot.startBeforeSeek(true, measured, target)) {
+            if (measured == 0uL && startFirst) {
+                slot.startupPrefix = slot.source.available
                 slot.startingRevision = timeline.rev
                 slot.startDeadline = SystemClock.elapsedRealtime() + 500
             }
