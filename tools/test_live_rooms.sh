@@ -19,15 +19,34 @@ LMP_RECOVERY_CLI="$bin/lmp" cargo test --locked -p lmp-ffi --test web_interop \
 LMP_RECOVERY_CLI="$bin/lmp" cargo test --locked -p lmp-ffi --test web_interop \
   recovery::scoped_room_tokens -- --ignored --exact --nocapture
 
+report_capacity_failure() {
+  local mode=$1 path
+  # The run directory also contains room tokens and TLS private keys.
+  for path in "$work/$mode/report.txt" "$work/$mode/worker-1.csv"; do
+    if [[ -f "$path" ]]; then
+      printf '\n%s capacity diagnostics from %s\n' "$mode" "${path##*/}" >&2
+      cat -- "$path" >&2
+    fi
+  done
+}
+
 # Keep real TLS, the coordinator, the /proc sampler and the worker report in
 # one check. Mixed mode exercises a host of each transport in separate rooms.
 for mode in quic mixed wss; do
   "$python" -B crates/lmp-conformance/capacity_metrics.py collect "$work/$mode" \
     --interval-ms 250 -- --node "$bin/lmp" --worker "$bin/lmp-conformance" \
     --transport "$mode" --rooms 2 --members 4 --workers 1 --sources 4 \
-    --max-connections 8 --rounds 6 --round-ms 1000 --timeout 60
+    --max-connections 8 --rounds 6 --round-ms 1000 --timeout 60 || {
+      status=$?
+      report_capacity_failure "$mode"
+      exit "$status"
+    }
   "$python" -B crates/lmp-conformance/capacity_metrics.py summary "$work/$mode" --require-pass \
-    > "$work/$mode.json"
+    > "$work/$mode.json" || {
+      status=$?
+      report_capacity_failure "$mode"
+      exit "$status"
+    }
   "$python" -B - "$work/$mode.json" "$mode" <<'PY'
 import json
 from pathlib import Path

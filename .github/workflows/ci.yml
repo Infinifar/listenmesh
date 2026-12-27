@@ -133,8 +133,14 @@ jobs:
       - name: Install Kotlin and JNA for SDK tests
         shell: bash
         run: |
-          curl --fail --location --silent --show-error --retry 2 \
-            -o "$RUNNER_TEMP/kotlin.zip" https://github.com/JetBrains/kotlin/releases/download/v2.4.21/kotlin-compiler-2.4.21.zip
+          download_kotlin() {
+            curl --fail --location --proto '=https' --silent --show-error --retry 2 --max-time 120 \
+              --header 'Accept: application/octet-stream' --output "$RUNNER_TEMP/kotlin.zip" "$1"
+          }
+          # The public release page can deny direct downloads from shared runners.
+          # Both URLs refer to the same JetBrains release asset and use the same pin.
+          download_kotlin https://github.com/JetBrains/kotlin/releases/download/v2.4.21/kotlin-compiler-2.4.21.zip || \
+            download_kotlin https://api.github.com/repos/JetBrains/kotlin/releases/assets/621287401
           printf '%s  %s\n' 7cc140e76daf416a0424a5557f99afd7ca89ebd463ea1101261e3e01c33e75cd "$RUNNER_TEMP/kotlin.zip" | sha256sum --check
           unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
