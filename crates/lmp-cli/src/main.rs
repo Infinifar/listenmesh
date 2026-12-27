@@ -43,8 +43,10 @@ const USAGE: &str = "Usage:
             [--join-token-file <path>] [--state-dir <directory>]
             [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
   lmp serve-node <bind-addr> <catalog-dir> <node> <tls-name> <certificate.der>
-                 [--metrics-addr <addr>] [--join-token-file <path>] [--max-rooms <count>]
+                 [--metrics-addr <addr>] [--max-rooms <count>]
+                 [--join-token-file <path> | [--require-room-tokens] --room-token-file <room> <path> ...]
                  [--udp-recv-buffer <bytes>] [--udp-recv-sockets <count>]
+                 [--wss-bind <addr> ... --wss-origin <origin> --wss-cert <chain.pem> --wss-key <key.pem>]
                  [--checkpoint-revs <count>] [--checkpoint-ms <milliseconds>]
   lmp rebalance <catalog-dir> <nodes-file>
   lmp route <routing-file> <room>
@@ -66,6 +68,8 @@ The first client becomes host. --track starts a local track in an empty queue.
 --output-offset-ms adds a measured residual delay to the device prediction.
 --output-buffer-ms requests an audio callback buffer duration.
 A join token file contains exactly 32 raw bytes.
+Repeat --room-token-file once per room to set distinct join tokens on a node.
+--require-room-tokens refuses to start a node without an explicit room list.
 --state-dir persists the room and TLS identity across server restarts.
 --checkpoint-revs bounds crash loss in revisions (default 16).
 --checkpoint-ms sets the write-behind interval (default 1000).
@@ -130,40 +134,97 @@ enum ServerMode {
     Node,
 }
 
+struct WssOptions {
+    addresses: Vec<SocketAddr>,
+    origin: String,
+    certificate: PathBuf,
+    key: PathBuf,
+}
+
 #[derive(Default)]
 struct ServerOptions {
     metrics_addr: Option<SocketAddr>,
     join_token_file: Option<PathBuf>,
+    room_token_files: std::collections::HashMap<RoomId, PathBuf>,
     state_dir: Option<PathBuf>,
     max_rooms: Option<usize>,
     udp_recv_buffer: Option<NonZeroUsize>,
     udp_recv_sockets: Option<NonZeroU8>,
     policy: WriteBehindConfig,
     ws_only: bool,
+    wss: Option<WssOptions>,
 }
 
 fn server_options(
     mode: ServerMode,
     mut args: impl Iterator<Item = String>,
 ) -> AppResult<ServerOptions> {
+    use std::collections::hash_map::Entry;
+
+    const TOKEN_CONFLICT: &str = "--room-token-file and --join-token-file are mutually exclusive";
+
+    let mut require_room_tokens = false;
     let mut options = ServerOptions::default();
     let mut has_checkpoint_option = false;
+    let mut addresses = Vec::new();
+    let mut origin = None;
+    let mut certificate = None;
+    let mut key = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--metrics-addr" => {
                 options.metrics_addr = Some(option_value(&mut args, &arg)?.parse()?)
             }
             "--join-token-file" => {
+                if require_room_tokens {
+                    return Err(
+                        "--require-room-tokens and --join-token-file are mutually exclusive".into(),
+                    );
+                }
+                if !options.room_token_files.is_empty() {
+                    return Err(TOKEN_CONFLICT.into());
+                }
                 options.join_token_file = Some(option_value(&mut args, &arg)?.into())
             }
             "--state-dir" if mode == ServerMode::Node => {
                 return Err("serve-node uses its catalog directory for state".into());
             }
             "--state-dir" => options.state_dir = Some(option_value(&mut args, &arg)?.into()),
-            "--max-rooms" | "--udp-recv-buffer" | "--udp-recv-sockets"
+            "--max-rooms"
+            | "--udp-recv-buffer"
+            | "--udp-recv-sockets"
+            | "--wss-bind"
+            | "--wss-origin"
+            | "--wss-cert"
+            | "--wss-key"
+            | "--room-token-file"
+            | "--require-room-tokens"
                 if mode != ServerMode::Node =>
             {
                 return Err(format!("{arg} requires serve-node").into());
+            }
+            "--require-room-tokens" => {
+                if options.join_token_file.is_some() {
+                    return Err(
+                        "--require-room-tokens and --join-token-file are mutually exclusive".into(),
+                    );
+                }
+                require_room_tokens = true;
+            }
+            "--room-token-file" => {
+                if options.join_token_file.is_some() {
+                    return Err(TOKEN_CONFLICT.into());
+                }
+                let name = option_value(&mut args, &arg)?;
+                let room = cluster::routed_room(if name == "--" {
+                    value(&mut args, "literal room ID")?
+                } else {
+                    name
+                })?;
+                let Entry::Vacant(entry) = options.room_token_files.entry(room) else {
+                    return Err("duplicate --room-token-file for the same room".into());
+                };
+                entry.insert(option_value(&mut args, "path for --room-token-file")?.into());
             }
             "--max-rooms" => options.max_rooms = Some(option_value(&mut args, &arg)?.parse()?),
             "--udp-recv-buffer" => {
@@ -171,6 +232,15 @@ fn server_options(
             }
             "--udp-recv-sockets" => {
                 options.udp_recv_sockets = Some(option_value(&mut args, &arg)?.parse()?)
+            }
+            "--wss-bind" => addresses.push(option_value(&mut args, &arg)?.parse()?),
+            "--wss-origin" if origin.is_none() => origin = Some(option_value(&mut args, &arg)?),
+            "--wss-cert" if certificate.is_none() => {
+                certificate = Some(option_value(&mut args, &arg)?.into())
+            }
+            "--wss-key" if key.is_none() => key = Some(option_value(&mut args, &arg)?.into()),
+            "--wss-origin" | "--wss-cert" | "--wss-key" => {
+                return Err(format!("duplicate {arg}").into());
             }
             "--ws-only" if mode == ServerMode::WebRoom => options.ws_only = true,
             "--ws-only" => return Err("--ws-only requires serve-web".into()),
@@ -185,6 +255,21 @@ fn server_options(
             }
             _ => return Err(format!("unexpected server argument {arg}").into()),
         }
+    }
+    if require_room_tokens && options.room_token_files.is_empty() {
+        return Err("--require-room-tokens requires at least one --room-token-file".into());
+    }
+    match (origin, certificate, key) {
+        (None, None, None) if addresses.is_empty() => {}
+        (Some(origin), Some(certificate), Some(key)) if !addresses.is_empty() => {
+            options.wss = Some(WssOptions {
+                addresses,
+                origin,
+                certificate,
+                key,
+            });
+        }
+        _ => return Err("WSS requires --wss-bind, --wss-origin, --wss-cert and --wss-key".into()),
     }
     // --state-dir can appear after either checkpoint option.
     if mode == ServerMode::NativeRoom && has_checkpoint_option && options.state_dir.is_none() {
@@ -217,11 +302,32 @@ fn option_value(args: &mut impl Iterator<Item = String>, name: &str) -> AppResul
     // Only exact option names are reserved. Negative offsets and paths such as
     // --demo.wav are valid values. Use ./--audio for a file named --audio.
     match input.as_str() {
-        "--metrics-addr" | "--join-token-file" | "--state-dir" | "--max-rooms"
-        | "--udp-recv-buffer" | "--udp-recv-sockets" | "--ws-only" | "--checkpoint-revs"
-        | "--checkpoint-ms" | "--audio" | "--wav" | "--reclaim-host" | "--output-device"
-        | "--output-offset-ms" | "--output-buffer-ms" | "--track" | "--seek-after"
-        | "--pause-after" | "--resume-after" | "--seconds" => Err(format!("missing {name}").into()),
+        "--metrics-addr"
+        | "--join-token-file"
+        | "--room-token-file"
+        | "--require-room-tokens"
+        | "--state-dir"
+        | "--max-rooms"
+        | "--udp-recv-buffer"
+        | "--udp-recv-sockets"
+        | "--ws-only"
+        | "--checkpoint-revs"
+        | "--wss-bind"
+        | "--wss-origin"
+        | "--wss-cert"
+        | "--wss-key"
+        | "--checkpoint-ms"
+        | "--audio"
+        | "--wav"
+        | "--reclaim-host"
+        | "--output-device"
+        | "--output-offset-ms"
+        | "--output-buffer-ms"
+        | "--track"
+        | "--seek-after"
+        | "--pause-after"
+        | "--resume-after"
+        | "--seconds" => Err(format!("missing {name}").into()),
         _ => Ok(input),
     }
 }
@@ -320,6 +426,10 @@ async fn read_join_token(path: Option<&Path>) -> AppResult<Option<MembershipSecr
     let Some(path) = path else {
         return Ok(None);
     };
+    Ok(Some(read_token_file(path, "--join-token-file").await?))
+}
+
+async fn read_token_file(path: &Path, flag: &str) -> AppResult<MembershipSecret> {
     let mut bytes = Vec::with_capacity(33);
     tokio::fs::File::open(path)
         .await?
@@ -328,8 +438,8 @@ async fn read_join_token(path: Option<&Path>) -> AppResult<Option<MembershipSecr
         .await?;
     let secret = bytes
         .try_into()
-        .map_err(|_| "join token file must contain exactly 32 bytes")?;
-    Ok(Some(MembershipSecret::new(secret)))
+        .map_err(|_| format!("{flag} requires a file containing exactly 32 bytes"))?;
+    Ok(MembershipSecret::new(secret))
 }
 
 async fn run_server(
@@ -949,6 +1059,59 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{AppResult, ServerMode, connection_args, join_options, server_options};
+
+    #[test]
+    fn node_accepts_a_token_file_for_each_room() -> AppResult {
+        let options = server_options(
+            ServerMode::Node,
+            [
+                "--room-token-file",
+                "room one",
+                "first.token",
+                "--max-rooms",
+                "2",
+                "--room-token-file",
+                "二",
+                "--second.token",
+                "--require-room-tokens",
+                "--room-token-file",
+                "--",
+                "--state-dir",
+                "third.token",
+            ]
+            .map(str::to_owned)
+            .into_iter(),
+        )?;
+        assert!(options.join_token_file.is_none());
+        assert_eq!(options.max_rooms, Some(2));
+        assert_eq!(
+            options.room_token_files,
+            std::collections::HashMap::from([
+                (super::RoomId("room one".into()), "first.token".into()),
+                (super::RoomId("二".into()), "--second.token".into()),
+                (super::RoomId("--state-dir".into()), "third.token".into()),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn node_validates_token_room_ids_before_reading_the_path() -> AppResult {
+        let max = lmp_quic::MAX_ROUTED_ROOM_BYTES;
+        for room in [String::new(), "é".repeat(max / 2 + 1)] {
+            let error = server_options(
+                ServerMode::Node,
+                ["--room-token-file".into(), room].into_iter(),
+            )
+            .err()
+            .ok_or("invalid room ID was accepted")?;
+            assert_eq!(
+                error.to_string(),
+                format!("room ID must have 1–{max} UTF-8 bytes")
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn option_values_keep_signed_offsets_and_flag_like_paths() -> AppResult {

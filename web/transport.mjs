@@ -130,9 +130,12 @@ async function webSocket(url, signal) {
     try {
         await abortable(new Promise((resolve, reject) => {
             socket.addEventListener("open", resolve, { once: true });
-            closed.then(() => reject(new Error("WebSocket handshake failed")));
+            // An expired membership gets one direct fresh connection. Preserve
+            // its close code so discovery can distinguish an outage from denial.
+            closed.then(({ code }) => reject(Object.assign(new Error("WebSocket handshake failed"), { code })));
         }), signal);
         if (socket.protocol !== SOCKET_PROTOCOL) throw new Error("server did not select lmp.v0");
+        if (socket.url !== url.href) throw new Error("unexpected WebSocket destination");
     } catch (error) {
         socket.close();
         throw error;
@@ -152,6 +155,15 @@ async function webSocket(url, signal) {
         },
         close: ({ leave = false } = {}) => socket.close(leave ? 1000 : 4002),
     };
+}
+
+// A discovered endpoint offers only WSS. Never try WebTransport against it.
+export async function connectWss(origin, room, signal) {
+    const url = new URL(origin);
+    if (url.protocol !== "wss:" || url.origin !== origin) throw new Error("expected a WSS origin");
+    signal.throwIfAborted();
+    url.pathname = roomPath(room);
+    return webSocket(url, signal);
 }
 
 export async function connectTransport(origin, room, { signal, serverCertificateHashes } = {}) {

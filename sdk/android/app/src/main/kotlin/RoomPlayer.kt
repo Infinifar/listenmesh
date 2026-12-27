@@ -56,10 +56,14 @@ class RoomPlayer private constructor(
 
     private inner class Slot(val entry: QueueEntry) : Closeable {
         val source = StreamingSource(cache)
+        val transfer = account.Transfer(entry.content)
         val media = MediaPlayer()
         var prepared = false
         var seeking = false
         var seekRevision: ULong? = null
+        var startingRevision: ULong? = null
+        var startDeadline = 0L
+        var startupPrefix = 0L
         var buffering = false
         var ended = false
         var generation: ULong? = null
@@ -67,7 +71,7 @@ class RoomPlayer private constructor(
         var released = false
         val job = workers.submit {
             try {
-                account.stream(entry.content) { input, length ->
+                transfer.stream { input, length ->
                     source.receive(input, length) { handler.post { prepare() } }
                 }
             } catch (_: Exception) {
@@ -164,6 +168,7 @@ class RoomPlayer private constructor(
             if (released) return
             released = true
             prepared = false
+            transfer.cancel()
             job.cancel(true)
             source.close() // Unblock MediaDataSource.readAt before release waits on the decoder.
             media.release()
@@ -332,11 +337,26 @@ class RoomPlayer private constructor(
         if (changed) slot.ended = false
         if (slot.ended || target > Int.MAX_VALUE.toULong()) return false
         val measured = media.currentPosition.coerceAtLeast(0).toULong()
+        // NuPlayer can report zero before its first sample. Even after it
+        // advances, a corrective seek can block on read-ahead if the same
+        // partial stream is still waiting for the next network write.
+        if (playing && !slot.source.complete && slot.startingRevision == timeline.rev) {
+            if (measured == 0uL && SystemClock.elapsedRealtime() < slot.startDeadline) return false
+            if (media.isPlaying && slot.source.available == slot.startupPrefix) {
+                return measured > 0uL && !slot.buffering
+            }
+        }
+        slot.startingRevision = null
         val state = if (playing && media.isPlaying) PlaybackState.PLAYING else PlaybackState.PAUSED
         val correction = checkNotNull(manual).drift.update(state, measured, target)
+        // A delayed first tick can move a scheduled near-zero start across
+        // the seek threshold. Only allow this within the startup window.
+        val startFirst = slot.startBeforeSeek(playing, measured, target) ||
+            (changed && measured == 0uL && now - timeline.baseHostTime < 500_000_000uL &&
+                slot.startBeforeSeek(playing, measured, timeline.basePosMs))
         // A late join must start after the first seek. The moving target will
         // otherwise advance again while a paused decoder is settling.
-        if (correction is Correction.Seek || (!media.isPlaying && !slot.startBeforeSeek(playing, measured, target) &&
+        if (correction is Correction.Seek || (!media.isPlaying && !startFirst &&
             slot.seekRevision != timeline.rev && abs(measured.toLong() - target.toLong()) > 40)) {
             slot.seeking = true
             slot.seekRevision = timeline.rev
@@ -344,6 +364,11 @@ class RoomPlayer private constructor(
             return false
         }
         if (playing) {
+            if (measured == 0uL && startFirst) {
+                slot.startupPrefix = slot.source.available
+                slot.startingRevision = timeline.rev
+                slot.startDeadline = SystemClock.elapsedRealtime() + 500
+            }
             val delta = (correction as? Correction.Slew)?.rateDeltaMicros ?: 0
             slot.play(supportedRate(timeline.rate, (timeline.rate.toInt() + delta).toUInt()))
         }

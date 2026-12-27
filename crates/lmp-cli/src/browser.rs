@@ -14,6 +14,18 @@ use super::{
     AppResult, ServerMode, export_metrics, read_join_token, server_options, server_shutdown, value,
 };
 
+pub(crate) fn read_tls(
+    certificate: PathBuf,
+    key: PathBuf,
+) -> Result<
+    (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>),
+    quinn::rustls::pki_types::pem::Error,
+> {
+    let chain = CertificateDer::pem_file_iter(certificate)?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(key)?;
+    Ok((chain, key))
+}
+
 pub(crate) async fn serve_command(mut args: impl Iterator<Item = String>) -> AppResult {
     let address = value(&mut args, "bind socket address")?.parse()?;
     let room = RoomId(value(&mut args, "room")?);
@@ -25,8 +37,7 @@ pub(crate) async fn serve_command(mut args: impl Iterator<Item = String>) -> App
     let shutdown = server_shutdown()?;
     let join_token = read_join_token(options.join_token_file.as_deref()).await?;
     let (chain, key, store) = tokio::task::spawn_blocking(move || {
-        let chain = CertificateDer::pem_file_iter(certificate)?.collect::<Result<Vec<_>, _>>()?;
-        let key = PrivateKeyDer::from_pem_file(key)?;
+        let (chain, key) = read_tls(certificate, key)?;
         Ok::<_, Box<dyn Error + Send + Sync>>((chain, key, RoomStore::open(directory)?))
     })
     .await?

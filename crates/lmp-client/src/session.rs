@@ -569,10 +569,16 @@ impl Session {
         Ok(true)
     }
 
-    #[cfg(feature = "quic")]
-    pub(crate) fn next_probe_at(&self) -> Option<u64> {
-        self.snapshot.as_ref()?;
-        self.probes.next_probe_at()
+    /// Earliest clock probe or playback transition in local monotonic nanoseconds.
+    /// Recheck after handling incoming frames and keep a separate liveness timer.
+    #[must_use]
+    pub fn next_poll_at(&self) -> Option<u64> {
+        self.snapshot
+            .as_ref()
+            .and_then(|_| self.probes.next_probe_at())
+            .into_iter()
+            .chain(self.next_playback_at())
+            .min()
     }
 
     /// Maps local monotonic nanoseconds to room time once a clock probe succeeds.
@@ -794,8 +800,7 @@ impl Session {
         true
     }
 
-    #[cfg(feature = "quic")]
-    pub(crate) fn next_playback_at(&self) -> Option<u64> {
+    fn next_playback_at(&self) -> Option<u64> {
         let estimate = self.probes.estimate()?;
         if let Some(playback) = &self.playback {
             return playback.next_transition_at(&estimate);

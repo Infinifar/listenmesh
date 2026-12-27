@@ -9,6 +9,27 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ## [Unreleased]
 
+### Added
+
+- [QUIC, WSS and mixed load tests](docs/capacity-validation.md) for up to
+  100,000 connections on one node, with Linux resource sampling and
+  a separate multi-room restart drill.
+- Android and iOS connectors expose wrong-node and room-storage errors.
+  [Choose a trusted route](sdk/room-client.md#recover-from-a-routing-error-014-preview)
+  to resume the membership without replaying commands.
+- Media3 and AVPlayer can stream OpenSubsonic tracks using each local
+  account. New tests cover permissions, cancellation, range requests,
+  late joins and repeated tracks with a [Navidrome fixture](docs/navidrome-fixture.md).
+- Media3 and AVPlayer now support optional next-track preparation and
+  explicit interruption recovery. The two-Android test drops the guest's
+  room connection and checks identity and position after reconnecting.
+- [Maven and remote SwiftPM preparation](docs/mobile-distribution.md) with
+  version-pinned consumer examples and upgrade and rollback checks.
+- A single leased node can serve multiple WSS listeners and native QUIC
+  rooms. Browser clients can [select and retry trusted listeners](docs/room-discovery.md)
+  for the same room owner. The node can restrict admission to
+  [listed rooms with individual tokens](crates/lmp-cli/README.md#share-rooms-with-mobile-and-web-clients).
+
 ### Changed
 
 - Mobile release checks record both the source and packaging commits,

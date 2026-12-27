@@ -51,7 +51,12 @@ internal fun runPlayerSmoke(app: Instrumentation) {
                         check(expectError || error == null) { "$label failed: $error" }
                         SystemClock.sleep(20)
                     }
-                    error("Timeout waiting for $label")
+                    var status = ""
+                    app.runOnMainSync {
+                        status = "playing=" + player.isPlaying + " position=" + player.positionMs +
+                            " complete=" + player.fullyDownloaded + " preload=" + player.nextPrepared
+                    }
+                    error("Timeout waiting for $label ($status)")
                 }
                 try {
                     update(2uL, PlaybackState.PAUSED)
@@ -63,13 +68,19 @@ internal fun runPlayerSmoke(app: Instrumentation) {
                     }
                     check(ended.isEmpty())
                     val start = local.nowNs() + 500_000_000uL
-                    // Simulate a late wake-up while the stream tail is still unavailable.
-                    // Seeking before starting for this small offset can stall the decoder.
+                    // The player is prepared, but the stream tail is still unavailable.
                     update(3uL, PlaybackState.PLAYING, ms = 120uL, at = start)
                     SystemClock.sleep(100)
                     await("future start") { !player.isPlaying && local.nowNs() < start }
+                    // Delay the playback looper until the 120 ms start has drifted
+                    // past 220 ms. An early seek may report its requested position
+                    // while the decoder is stalled. Require actual advancement.
+                    app.runOnMainSync {
+                        val now = local.nowNs()
+                        if (now < start) SystemClock.sleep(((start - now) / 1_000_000uL).toLong() + 135)
+                    }
                     await("playing before EOF") {
-                        player.isPlaying && (player.positionMs ?: 0) > 120 && !player.fullyDownloaded
+                        player.isPlaying && (player.positionMs ?: 0) > 1_000 && !player.fullyDownloaded
                     }
                     server.finishStream.countDown()
                     update(4uL, PlaybackState.SUSPENDING, 2_000uL)

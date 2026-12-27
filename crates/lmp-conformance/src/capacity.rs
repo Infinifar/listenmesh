@@ -1,4 +1,6 @@
-//! Measure live reference clients on a single authenticated QUIC node.
+//! Measure live QUIC and loopback WSS clients on one authenticated node.
+
+mod web;
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -13,9 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use lmp_client::quic::{QuicClientError, QuicSession};
 use lmp_client::session::Session;
 use lmp_core::message::{
-    ClientId, ClientMessage, Content, Intent, PlayAction, RoomId, Suggest, Timeline,
+    ClientId, ClientMessage, Content, Intent, PlayAction, RoomId, Snapshot, Suggest, Timeline,
 };
-use lmp_core::time::{Rate, Rev};
+use lmp_core::time::{Epoch, Rate, Rev};
 use lmp_quic::{MembershipSecret, client_endpoint, client_endpoint_with_udp_recv_buffer};
 use quinn::{ConnectionError, Endpoint, TransportErrorCode, rustls::pki_types::CertificateDer};
 use ring::digest::{SHA256, digest};
@@ -29,6 +31,7 @@ const USAGE: &str = "Usage: lmp-conformance capacity ADDRESS TLS_NAME CERT_DER T
     [--first-room N] [--total-rooms N] [--parallel-rooms N] [--parallel-joins N]
     [--loopback-sources N | --source-ip IP ...] [--udp-recv-buffer BYTES]
     [--rounds N] [--round-ms N] [--start-at UNIX_SECONDS | --wait-for-start RUN_ID]
+    [--transport quic|wss|mixed] [--wss-address LOOPBACK:PORT --wss-cert-der CERT]
     [--samples CSV]";
 const SAMPLE_COLUMNS: &str =
     "node,certificate_sha256,start_unix_ns,round_ms,members,room,round,latency_ns";
@@ -39,6 +42,63 @@ const MIN_ROOM_DISCONNECT_SLOT_MS: u64 = 20;
 const SOURCE_BURST: usize = 32;
 const SOURCE_INTERVAL: Duration = Duration::from_millis(125);
 const MAX_ADMISSION_RETRIES: u32 = 6;
+const MAX_CONNECTIONS: usize = 100_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Quic,
+    Wss,
+    Mixed,
+}
+
+impl Transport {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Quic => "quic",
+            Self::Wss => "wss",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    fn web_count(self, members: usize) -> usize {
+        match self {
+            Self::Quic => 0,
+            Self::Wss => members,
+            Self::Mixed => members / 2,
+        }
+    }
+
+    fn use_web(self, room: u64, member: usize) -> bool {
+        match self {
+            Self::Quic => false,
+            Self::Wss => true,
+            Self::Mixed => room.is_multiple_of(2) == member.is_multiple_of(2),
+        }
+    }
+
+    fn check_connections(
+        self,
+        room: u64,
+        members: usize,
+        quic: usize,
+        wss: usize,
+        wss_host: bool,
+    ) -> Result<()> {
+        let expected_wss = self.web_count(members);
+        let expected_quic = members - expected_wss;
+        if quic != expected_quic || wss != expected_wss {
+            return Err(format!(
+                "room {room} connected {quic} QUIC and {wss} WSS members, expected {expected_quic} QUIC and {expected_wss} WSS"
+            )
+            .into());
+        }
+        // Check the global room number independently of the member assignment in use_web.
+        if self == Self::Mixed && wss_host != room.is_multiple_of(2) {
+            return Err(format!("room {room} has the wrong mixed-room host transport").into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Start {
@@ -50,6 +110,8 @@ enum Start {
 struct Config {
     address: SocketAddr,
     tls_name: String,
+    transport: Transport,
+    web: Option<(SocketAddr, PathBuf)>,
     certificate: PathBuf,
     token: PathBuf,
     rooms: u32,
@@ -88,6 +150,8 @@ impl Config {
         let mut config = Self {
             address: string(address)?.parse()?,
             tls_name: string(tls_name)?,
+            transport: Transport::Quic,
+            web: None,
             certificate: certificate.into(),
             token: token.into(),
             rooms: string(rooms)?.parse()?,
@@ -104,6 +168,8 @@ impl Config {
             samples: None,
         };
         let mut loopback_sources = None;
+        let mut web_address: Option<SocketAddr> = None;
+        let mut web_cert = None;
         let mut start_at = None;
         let mut wait_for_start = None;
         for option in options.chunks(2) {
@@ -111,6 +177,16 @@ impl Config {
                 return Err(format!("missing value for {:?}", option[0]).into());
             };
             match name.to_str() {
+                Some("--transport") => {
+                    config.transport = match value.to_str() {
+                        Some("quic") => Transport::Quic,
+                        Some("wss") => Transport::Wss,
+                        Some("mixed") => Transport::Mixed,
+                        _ => return Err("expected quic, wss or mixed".into()),
+                    }
+                }
+                Some("--wss-address") => web_address = Some(string(value)?.parse()?),
+                Some("--wss-cert-der") => web_cert = Some(PathBuf::from(value)),
                 Some("--first-room") => config.first_room = string(value)?.parse()?,
                 Some("--total-rooms") => config.total_rooms = Some(string(value)?.parse()?),
                 Some("--parallel-rooms") => config.parallel_rooms = string(value)?.parse()?,
@@ -154,6 +230,25 @@ impl Config {
         } else if matches!(config.start, Start::Coordinated(_)) {
             return Err("--wait-for-start requires --total-rooms".into());
         }
+        let total = config.total_rooms.unwrap_or(config.rooms);
+        // Other workers can have different occupancy. The coordinator checks
+        // the whole plan. Even a standalone worker must never exceed the cap.
+        let minimum = if config.transport == Transport::Mixed {
+            2
+        } else {
+            1
+        };
+        let other = usize::try_from(total - config.rooms)?
+            .checked_mul(minimum)
+            .ok_or("member count overflows")?;
+        require(
+            config
+                .members
+                .checked_mul(usize::try_from(config.rooms)?)
+                .and_then(|count| count.checked_add(other))
+                .is_some_and(|count| count <= MAX_CONNECTIONS),
+            "capacity limit is 100000 live connections",
+        )?;
         require(
             config.parallel_joins > 0 && config.parallel_joins <= Semaphore::MAX_PERMITS,
             "invalid parallel join count",
@@ -166,8 +261,38 @@ impl Config {
             config.rounds > 0 && config.round_ms > 0,
             "invalid intent schedule",
         )?;
+        match (config.transport, web_address, web_cert) {
+            (Transport::Quic, None, None) => {}
+            (Transport::Quic, ..) => {
+                return Err("WSS settings require --transport wss or mixed".into());
+            }
+            (_, Some(address), Some(certificate)) => {
+                require(
+                    config.tls_name == web::TLS_NAME
+                        && address.is_ipv4()
+                        && address.ip().is_loopback()
+                        && address.port() != 0
+                        && config.address.ip() == address.ip()
+                        && config.address.port() != 0,
+                    "WSS requires the local test TLS identity and the same IPv4 loopback host",
+                )?;
+                require(
+                    config.transport != Transport::Mixed || config.members.is_multiple_of(2),
+                    "mixed rooms require an even number of members",
+                )?;
+                if loopback_sources.is_none() && config.source_addresses.is_empty() {
+                    config.source_addresses.push(Ipv4Addr::LOCALHOST.into());
+                }
+                config.web = Some((address, certificate));
+            }
+            _ => return Err("missing --wss-address or --wss-cert-der".into()),
+        }
         config.source_addresses =
             source_addresses(config.address, loopback_sources, config.source_addresses)?;
+        require(
+            config.web.is_none() || config.source_addresses.iter().all(IpAddr::is_loopback),
+            "capacity WebSockets require loopback sources",
+        )?;
         Ok(config)
     }
 }
@@ -233,7 +358,8 @@ pub(crate) fn run(args: &[OsString]) -> Result<()> {
 }
 
 struct Source {
-    endpoint: Endpoint,
+    address: IpAddr,
+    endpoint: Option<Endpoint>,
     next_room: Mutex<Instant>,
 }
 
@@ -252,19 +378,28 @@ struct Load {
     namespace: u64,
     fingerprint: String,
     sources: Vec<Source>,
+    web: Option<web::Endpoint>,
     token: MembershipSecret,
     joins: Semaphore,
     admission_retries: AtomicUsize,
 }
 
+fn fingerprint(certificate: &[u8]) -> String {
+    digest(&SHA256, certificate)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 impl Load {
     fn new(config: Config) -> Result<Self> {
         let certificate = CertificateDer::from(std::fs::read(&config.certificate)?);
-        let fingerprint = digest(&SHA256, certificate.as_ref())
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let fingerprint = fingerprint(certificate.as_ref());
+        let web = match &config.web {
+            Some((address, path)) => Some(web::Endpoint::new(*address, std::fs::read(path)?)?),
+            None => None,
+        };
         let namespace = match config.start {
             Start::At(namespace) | Start::Coordinated(namespace) => namespace,
             Start::Automatic => {
@@ -282,6 +417,13 @@ impl Load {
             .iter()
             .copied()
             .map(|ip| -> Result<_> {
+                if config.transport == Transport::Wss {
+                    return Ok(Source {
+                        address: ip,
+                        endpoint: None,
+                        next_room: Mutex::new(Instant::now()),
+                    });
+                }
                 let bind = SocketAddr::new(ip, 0);
                 let endpoint = match config.udp_recv_buffer {
                     Some(requested) => {
@@ -295,12 +437,13 @@ impl Load {
                 }
                 .map_err(|error| format!("could not bind source {ip}: {error}"))?;
                 Ok(Source {
-                    endpoint,
+                    address: ip,
+                    endpoint: Some(endpoint),
                     next_room: Mutex::new(Instant::now()),
                 })
             })
             .collect::<Result<_>>()?;
-        if config.udp_recv_buffer.is_some() {
+        if config.udp_recv_buffer.is_some() && config.transport != Transport::Wss {
             progress(&format!(
                 "udp_recv_buffer_bytes={effective_buffer} udp_recv_sockets={}",
                 sources.len()
@@ -312,6 +455,7 @@ impl Load {
             namespace,
             fingerprint,
             sources,
+            web,
             token: MembershipSecret::new(token),
             admission_retries: AtomicUsize::new(0),
         })
@@ -323,9 +467,18 @@ impl Load {
         member: usize,
         room: &RoomId,
         id: ClientId,
-    ) -> Result<QuicSession> {
+    ) -> Result<Peer> {
+        let number = self.config.first_room + u64::try_from(index)?;
+        let use_web = self.config.transport.use_web(number, member);
         let sources = self.sources.len();
-        let source = &self.sources[(index % sources + member % sources) % sources];
+        // In mixed rooms give each QUIC/WSS pair the same source. Otherwise
+        // parity would confine all WSS users to half the addresses.
+        let slot = if self.config.transport == Transport::Mixed {
+            member / 2
+        } else {
+            member
+        };
+        let source = &self.sources[(index % sources + slot % sources) % sources];
         let pace_room_open =
             member == 0 && usize::try_from(self.config.rooms)? > sources * SOURCE_BURST;
         if member >= sources * SOURCE_BURST {
@@ -339,32 +492,83 @@ impl Load {
                 } else {
                     self.joins.acquire().await?
                 };
-                QuicSession::connect_session_with_token(
-                    &source.endpoint,
-                    self.config.address,
-                    &self.config.tls_name,
-                    Session::new(room.clone(), id),
-                    Some(self.token),
-                )
-                .await
-            };
-            match result {
-                Ok(session) => return Ok(session),
-                Err(error) if retry < MAX_ADMISSION_RETRIES && admission_busy(&error) => {
-                    retry += 1;
-                    self.admission_retries.fetch_add(1, Ordering::Relaxed);
-                    sleep(SOURCE_INTERVAL * retry).await;
+                if use_web {
+                    let endpoint = self.web.as_ref().ok_or("missing capacity WSS listener")?;
+                    timeout(
+                        Duration::from_secs(5),
+                        endpoint.join(source.address, room, id, self.token),
+                    )
+                    .await??
+                    .map(|peer| Peer::Web(Box::new(peer)))
+                } else {
+                    match QuicSession::connect_session_with_token(
+                        source
+                            .endpoint
+                            .as_ref()
+                            .ok_or("missing capacity QUIC endpoint")?,
+                        self.config.address,
+                        &self.config.tls_name,
+                        Session::new(room.clone(), id),
+                        Some(self.token),
+                    )
+                    .await
+                    {
+                        Ok(session) => Some(Peer::Quic(Box::new(session))),
+                        Err(QuicClientError::AdmissionRateLimited) => None,
+                        Err(QuicClientError::Connection(ConnectionError::ConnectionClosed(
+                            close,
+                        ))) if close.error_code == TransportErrorCode::CONNECTION_REFUSED => None,
+                        Err(error) => return Err(error.into()),
+                    }
                 }
-                Err(error) => return Err(error.into()),
+            };
+            if let Some(session) = result {
+                return Ok(session);
             }
+            require(
+                retry < MAX_ADMISSION_RETRIES,
+                "capacity admission rate limited",
+            )?;
+            retry += 1;
+            self.admission_retries.fetch_add(1, Ordering::Relaxed);
+            sleep(SOURCE_INTERVAL * retry).await;
         }
     }
 }
 
-fn admission_busy(error: &QuicClientError) -> bool {
-    matches!(error, QuicClientError::AdmissionRateLimited)
-        || matches!(error, QuicClientError::Connection(ConnectionError::ConnectionClosed(close))
-            if close.error_code == TransportErrorCode::CONNECTION_REFUSED)
+enum Peer {
+    Quic(Box<QuicSession>),
+    Web(Box<web::Peer>),
+}
+
+impl Peer {
+    fn version(&self) -> Option<(Epoch, Rev)> {
+        match self {
+            Self::Quic(peer) => peer.version(),
+            Self::Web(peer) => peer.session.session().version(),
+        }
+    }
+
+    fn snapshot(&self) -> Option<&Snapshot> {
+        match self {
+            Self::Quic(peer) => peer.snapshot(),
+            Self::Web(peer) => peer.session.session().snapshot(),
+        }
+    }
+
+    async fn send(&mut self, message: ClientMessage) -> Result<()> {
+        match self {
+            Self::Quic(peer) => Ok(peer.send(message).await?),
+            Self::Web(peer) => peer.send(message).await,
+        }
+    }
+
+    async fn drive(&mut self) -> Result<()> {
+        match self {
+            Self::Quic(peer) => Ok(peer.drive().await?),
+            Self::Web(peer) => peer.drive().await,
+        }
+    }
 }
 
 struct Receipt {
@@ -374,7 +578,7 @@ struct Receipt {
 }
 
 async fn drive_member(
-    mut session: QuicSession,
+    mut session: Peer,
     member: usize,
     mut commands: Option<mpsc::Receiver<PlayAction>>,
     receipts: mpsc::Sender<Receipt>,
@@ -431,6 +635,7 @@ fn peer_stopped(
 struct Room {
     number: u64,
     members: usize,
+    wss_members: usize,
     rev: Rev,
     commands: mpsc::Sender<PlayAction>,
     receipts: mpsc::Receiver<Receipt>,
@@ -444,7 +649,7 @@ fn client_id(room: u64, member: usize) -> Result<ClientId> {
     Ok(ClientId(bytes))
 }
 
-async fn prepare_track(session: &mut QuicSession) -> Result<()> {
+async fn prepare_track(session: &mut Peer) -> Result<()> {
     timeout(Duration::from_secs(5), async {
         session
             .send(ClientMessage::Suggest(Suggest {
@@ -463,7 +668,7 @@ async fn prepare_track(session: &mut QuicSession) -> Result<()> {
         {
             session.drive().await?;
         }
-        Ok::<_, lmp_client::quic::QuicClientError>(())
+        Result::Ok(())
     })
     .await??;
     Ok(())
@@ -480,6 +685,9 @@ impl Room {
         let (updates, receipts) = mpsc::channel(count);
         let mut peers = JoinSet::new();
         let mut rev = Rev(0);
+        let mut quic = 0;
+        let mut wss = 0;
+        let mut wss_host = false;
         for member in 0..count {
             let connect = load.connect(
                 usize::try_from(index)?,
@@ -500,7 +708,12 @@ impl Room {
                     snapshot.members.len(), member + 1, snapshot.host == Some(host_id),
                 ).into());
             }
+            match &session {
+                Peer::Quic(_) => quic += 1,
+                Peer::Web(_) => wss += 1,
+            }
             if member == 0 {
+                wss_host = matches!(session, Peer::Web(_));
                 require(
                     snapshot.queue.is_empty(),
                     "benchmark room already contains a track",
@@ -516,9 +729,13 @@ impl Room {
                     .map_err(|error| format!("member {member}: {error}").into())
             });
         }
+        load.config
+            .transport
+            .check_connections(number, count, quic, wss, wss_host)?;
         Ok(Self {
             number,
-            members: count,
+            members: quic + wss,
+            wss_members: wss,
             rev,
             commands,
             receipts,
@@ -570,7 +787,7 @@ impl Room {
         Ok(last - issued_at)
     }
 
-    async fn measure(mut self, schedule: Schedule) -> Result<(u64, Vec<Duration>)> {
+    async fn measure(mut self, schedule: Schedule) -> Result<(u64, usize, Vec<Duration>)> {
         let interval = Duration::from_millis(u64::from(schedule.round_ms));
         let mut seen = vec![false; self.members];
         let mut samples = Vec::with_capacity(usize::try_from(schedule.rounds)?);
@@ -592,7 +809,7 @@ impl Room {
         }
         self.stay_connected(schedule.disconnect_at(self.number)?)
             .await?;
-        Ok((self.number, samples))
+        Ok((self.number, self.wss_members, samples))
     }
 }
 
@@ -665,7 +882,7 @@ fn write_samples(
     path: &Path,
     load: &Load,
     schedule: Schedule,
-    samples: &[(u64, Vec<Duration>)],
+    samples: &[(u64, usize, Vec<Duration>)],
 ) -> Result<()> {
     let parent = path
         .parent()
@@ -685,6 +902,12 @@ fn write_samples(
     if run_id.is_some() {
         write!(file, ",run_id")?;
     }
+    if load.web.is_some() {
+        write!(
+            file,
+            ",transport,wss_node,wss_certificate_sha256,wss_members"
+        )?;
+    }
     writeln!(file)?;
     let metadata = format!(
         "{},{},{},{},{}",
@@ -694,7 +917,7 @@ fn write_samples(
         schedule.round_ms,
         load.config.members
     );
-    for (room, times) in samples {
+    for (room, wss_members, times) in samples {
         for (round, sample) in times.iter().enumerate() {
             write!(file, "{metadata},{room},{round},{}", sample.as_nanos())?;
             if let Some(total) = total_rooms {
@@ -705,6 +928,15 @@ fn write_samples(
             }
             if let Some(run_id) = run_id {
                 write!(file, ",{run_id}")?;
+            }
+            if let Some(web) = &load.web {
+                write!(
+                    file,
+                    ",{},{},{},{wss_members}",
+                    load.config.transport.name(),
+                    web.address,
+                    web.fingerprint
+                )?;
             }
             writeln!(file)?;
         }
@@ -782,11 +1014,17 @@ async fn measure(config: Config) -> Result<()> {
     }
     check_ready(&mut ready)?;
     let members = load.config.members;
+    let connected = ready.iter().map(|room| room.members).sum::<usize>();
+    require(
+        connected == rooms.checked_mul(members).ok_or("member count overflows")?,
+        "connected member count differs from the capacity plan",
+    )?;
     let load_report = format!(
-        "rooms={rooms} members_per_room={members} connected={} join_seconds={:.3} admission_retries={} parallel_rooms={parallel_rooms}",
-        rooms.checked_mul(members).ok_or("member count overflows")?,
+        "rooms={rooms} members_per_room={members} connected={connected} join_seconds={:.3} admission_retries={} parallel_rooms={parallel_rooms} transport={} wss_connected={}",
         started.elapsed().as_secs_f64(),
-        load.admission_retries.load(Ordering::Relaxed)
+        load.admission_retries.load(Ordering::Relaxed),
+        load.config.transport.name(),
+        ready.iter().map(|room| room.wss_members).sum::<usize>(),
     );
     let start_at = match load.config.start {
         Start::Automatic => None,
@@ -813,7 +1051,10 @@ async fn measure(config: Config) -> Result<()> {
     if let Some(path) = &load.config.samples {
         write_samples(path, &load, schedule, &samples)?;
     }
-    let mut ordered: Vec<_> = samples.into_iter().flat_map(|(_, times)| times).collect();
+    let mut ordered: Vec<_> = samples
+        .into_iter()
+        .flat_map(|(_, _, times)| times)
+        .collect();
     ordered.sort_unstable();
     let intents = ordered.len();
     let max = ordered.last().ok_or("no intent samples")?;
@@ -828,4 +1069,107 @@ async fn measure(config: Config) -> Result<()> {
         p99 < TARGET,
     ))?;
     require(p99 < TARGET, "measured P99 is at least 50 ms")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOCAL: &str = "127.0.0.1:7443 capacity.listenmesh.test node.der token";
+    const WSS: &str = "--wss-address 127.0.0.1:9443 --wss-cert-der wss.der";
+
+    fn parse(args: &str) -> Result<Config> {
+        Config::parse(
+            &args
+                .split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn default_quic_and_local_wss_sources() -> Result<()> {
+        let normal = parse(&format!("{LOCAL} 1 3"))?;
+        assert!(normal.transport == Transport::Quic && normal.web.is_none());
+        let web = parse(&format!(
+            "{LOCAL} 1 3 --transport wss {WSS} --loopback-sources 4"
+        ))?;
+        assert!(web.transport == Transport::Wss && web.web.is_some());
+        assert_eq!(web.source_addresses.len(), 4);
+        assert!(web.source_addresses.iter().all(IpAddr::is_loopback));
+        let default = parse(&format!("{LOCAL} 1 1 --transport wss {WSS}"))?;
+        assert_eq!(default.source_addresses, [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_test_wss_endpoints_and_loopback_sources_are_allowed() {
+        let good = format!("{LOCAL} 1 2 --transport wss {WSS}");
+        for invalid in [
+            good.replace("capacity.listenmesh.test", "other.test"),
+            good.replace("127.0.0.1", "192.0.2.1"),
+            good.replace("127.0.0.1:9443", "127.0.0.2:9443"),
+            good.replace(":9443", ":0"),
+            good.replace(" --wss-cert-der wss.der", ""),
+            good.replace(" --wss-address 127.0.0.1:9443", ""),
+            good.replace(" --transport wss", ""),
+            format!("{good} --source-ip 192.0.2.1"),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn mixed_rooms_split_evenly_and_alternate_hosts() -> Result<()> {
+        assert!(parse(&format!("{LOCAL} 2 3 --transport mixed {WSS}")).is_err());
+        let config = parse(&format!("{LOCAL} 2 200 --transport mixed {WSS}"))?;
+        let mode = config.transport;
+        for room in 5..=6 {
+            let web = (0..config.members)
+                .filter(|&member| mode.use_web(room, member))
+                .count();
+            assert_eq!(web, 100);
+            assert_eq!(mode.web_count(config.members), web);
+        }
+        assert!(!mode.use_web(5, 0));
+        assert!(mode.use_web(6, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_wrong_peer_counts_and_swapped_mixed_hosts() -> Result<()> {
+        let mixed = Transport::Mixed;
+        mixed.check_connections(5, 4, 2, 2, false)?;
+        mixed.check_connections(6, 4, 2, 2, true)?;
+        assert!(mixed.check_connections(5, 4, 2, 2, true).is_err());
+        assert!(mixed.check_connections(6, 4, 2, 2, false).is_err());
+        assert!(mixed.check_connections(5, 4, 3, 1, false).is_err());
+        assert!(mixed.check_connections(5, 4, 1, 2, false).is_err());
+        assert!(mixed.check_connections(6, 4, 2, 1, true).is_err());
+        assert!(
+            Transport::Quic
+                .check_connections(5, 4, 3, 1, false)
+                .is_err()
+        );
+        assert!(Transport::Wss.check_connections(6, 4, 1, 3, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn live_limit_precedes_file_access_and_includes_other_rooms() {
+        for options in [
+            String::new(),
+            format!("--transport mixed {WSS}"),
+            format!("--transport wss {WSS}"),
+        ] {
+            assert!(parse(&format!("{LOCAL} 500 200 {options}")).is_ok());
+            assert!(parse(&format!("{LOCAL} 501 200 {options}")).is_err());
+            assert!(
+                parse(&format!(
+                    "{LOCAL} 500 200 {options} --total-rooms 501 --wait-for-start 1"
+                ))
+                .is_err()
+            );
+        }
+    }
 }

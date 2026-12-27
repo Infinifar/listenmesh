@@ -1,4 +1,4 @@
-//! Dispatch a native listener to independent room actors on this node.
+//! Dispatch a node's QUIC and optional WSS listeners to independent room actors on this node.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -10,7 +10,7 @@ use lmp_core::clock::MonotonicClock;
 use lmp_core::message::RoomId;
 use lmp_core::time::HostTime;
 use lmp_quic::{
-    ADMISSION_RATE_LIMITED_CLOSE_CODE, MembershipProof, RESTART_CLOSE_CODE,
+    ADMISSION_RATE_LIMITED_CLOSE_CODE, MembershipProof, MembershipSecret, RESTART_CLOSE_CODE,
     RESUME_EXPIRED_CLOSE_CODE, ROOM_UNAVAILABLE_CLOSE_CODE, WRONG_NODE_CLOSE_CODE,
 };
 use quinn::{Endpoint, VarInt};
@@ -20,15 +20,15 @@ use tokio::time::timeout;
 
 use super::durability::{self, Store, Writer};
 use super::{
-    HANDSHAKE_TIMEOUT, Handshake, QuicServerError, RoomIngress, close_protocol, handshake,
-    reject_pending, serve_room,
+    HANDSHAKE_TIMEOUT, Handshake, QuicServerError, RoomIngress, handshake, reject_pending,
+    serve_room, web,
 };
 use crate::limits::{AdmissionLimits, SOURCE_ADMISSION};
 use crate::room::RoomConfig;
 use crate::sharding::{ShardNode, Topology};
 use crate::storage::WriteBehindConfig;
 
-const MAX_PENDING_NODE_HANDSHAKES: usize = 128;
+pub(super) const MAX_PENDING_NODE_HANDSHAKES: usize = 128;
 const ROOM_JOIN_INBOX: usize = 16;
 
 struct Route {
@@ -69,10 +69,80 @@ pub async fn serve_node(
     config: NodeConfig,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), QuicServerError> {
+    serve_node_inner(endpoint, node, config, None, None, shutdown).await
+}
+
+/// Accepts QUIC and WSS peers through one dispatcher, catalog lease and set
+/// of room actors. All listener addresses share the same admission budgets.
+/// # Errors
+/// Returns an error on node storage or shutdown failure. An accept error
+/// temporarily backs off just the affected WSS listener.
+pub async fn serve_node_with_wss(
+    endpoint: Endpoint,
+    node: ShardNode,
+    config: NodeConfig,
+    wss: web::NodeListener,
+    shutdown: impl Future<Output = io::Result<()>>,
+) -> Result<(), QuicServerError> {
+    serve_node_inner(endpoint, node, config, Some(wss), None, shutdown).await
+}
+
+/// Serve only the listed rooms. Each room's token replaces the default
+/// fresh-join token for all listeners. An empty map denies every room.
+/// Restart with a new map to change admission. Existing resume proofs stay
+/// valid for listed rooms until their normal expiry.
+/// # Errors
+/// Returns an error if node storage or shutdown fails.
+pub async fn serve_node_with_room_tokens(
+    endpoint: Endpoint,
+    node: ShardNode,
+    config: NodeConfig,
+    wss: Option<web::NodeListener>,
+    tokens: HashMap<RoomId, MembershipSecret>,
+    shutdown: impl Future<Output = io::Result<()>>,
+) -> Result<(), QuicServerError> {
+    serve_node_inner(endpoint, node, config, wss, Some(tokens), shutdown).await
+}
+
+struct NodePolicy {
+    defaults: NodeConfig,
+    tokens: Option<HashMap<RoomId, MembershipSecret>>,
+}
+
+impl NodePolicy {
+    fn for_room(&self, room: &RoomId) -> Option<NodeConfig> {
+        let mut config = self.defaults;
+        if let Some(tokens) = &self.tokens {
+            config.room.join_token = Some(*tokens.get(room)?);
+        }
+        Some(config)
+    }
+}
+
+async fn serve_node_inner(
+    endpoint: Endpoint,
+    node: ShardNode,
+    config: NodeConfig,
+    wss: Option<web::NodeListener>,
+    tokens: Option<HashMap<RoomId, MembershipSecret>>,
+    shutdown: impl Future<Output = io::Result<()>>,
+) -> Result<(), QuicServerError> {
     let id = node.id.clone();
     let topology = node.topology.clone();
     let worker = durability::start(Store::Node(node)).await?;
-    let result = dispatch_rooms(endpoint, &id, &topology, config, &worker.writer, shutdown).await;
+    let result = dispatch_rooms(
+        endpoint,
+        &id,
+        &topology,
+        NodePolicy {
+            defaults: config,
+            tokens,
+        },
+        &worker.writer,
+        wss,
+        shutdown,
+    )
+    .await;
     let storage = worker.stop().await;
     result.and(storage)
 }
@@ -81,12 +151,16 @@ async fn dispatch_rooms(
     endpoint: Endpoint,
     node: &str,
     topology: &Topology,
-    config: NodeConfig,
+    policy: NodePolicy,
     writer: &Writer,
+    mut wss: Option<web::NodeListener>,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), QuicServerError> {
     let mut routes = HashMap::<RoomId, Route>::new();
-    let mut peers = JoinSet::new();
+    let mut peers = JoinSet::<Option<Handshake>>::new();
+    // Rejected WSS peers need a short async write to convey their close code.
+    // Give them a bounded queue and charge every write to the handshake cap.
+    let (reject, mut rejected) = mpsc::channel::<web::Rejected>(MAX_PENDING_NODE_HANDSHAKES);
     let mut rooms = JoinSet::new();
     let mut room_tasks = HashMap::<Id, RoomId>::new();
     let cold_opens = MonotonicClock::new();
@@ -99,24 +173,57 @@ async fn dispatch_rooms(
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break Ok(()) };
                 if peers.len() < MAX_PENDING_NODE_HANDSHAKES {
-                    peers.spawn(async { timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await.ok().flatten() });
+                    peers.spawn(async { timeout(HANDSHAKE_TIMEOUT, handshake(incoming)).await.ok().flatten().map(Into::into) });
                 } else {
+                    metrics::counter!("listenmesh_node_handshake_refusals_total", "transport" => "quic").increment(1);
                     incoming.refuse();
                 }
+            }
+            incoming = async {
+                match &mut wss {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if peers.len() < MAX_PENDING_NODE_HANDSHAKES {
+                    peers.spawn(incoming.handshake(reject.clone()));
+                } else {
+                    metrics::counter!("listenmesh_node_handshake_refusals_total", "transport" => "wss").increment(1);
+                }
+            }
+            Some(peer) = rejected.recv(), if peers.len() < MAX_PENDING_NODE_HANDSHAKES => {
+                peers.spawn(async move { peer.flush().await; None });
             }
             result = peers.join_next(), if !peers.is_empty() => {
                 let Some(Ok(Some(mut peer))) = result else { continue };
                 let Some(room) = peer.room.take() else {
-                    close_protocol(&peer.connection);
+                    peer.reject(1, b"missing LMP room route");
                     continue;
                 };
-                if topology.owner(&room).0 != node {
-                    peer.connection.close(VarInt::from_u32(WRONG_NODE_CLOSE_CODE), b"room assigned to another node");
+                // Resolve the same admission policy before revealing ownership,
+                // accepting a resume or creating an actor for either transport.
+                let Some(config) = policy.for_room(&room) else {
+                    peer.reject(1, b"invalid LMP connection");
+                    continue;
+                };
+                let owner = topology.owner(&room).0 == node;
+                let proof = peer.proof();
+                // A resume-only proof can be validated only on the owner. Do
+                // not reveal a protected route or expire a secret elsewhere.
+                if let Some(required) = config.room.join_token
+                    && !proof.join.is_some_and(|offered| required.matches(&offered))
+                    && (!owner || proof.resume.is_none())
+                {
+                    peer.reject(1, b"invalid LMP connection");
+                    continue;
+                }
+                if !owner {
+                    peer.reject(WRONG_NODE_CLOSE_CODE, b"room assigned to another node");
                     continue;
                 }
                 if let Some(route) = routes.get(&room) {
                     if !route.active.load(Ordering::Acquire)
-                        && !opening_limits.take(peer.source, HostTime(cold_opens.now_ns()))
+                        && !opening_limits.take(peer.hello.source, HostTime(cold_opens.now_ns()))
                     {
                         busy(peer);
                         continue;
@@ -127,7 +234,7 @@ async fn dispatch_rooms(
                     continue;
                 }
                 if routes.len() >= config.max_rooms
-                    || !opening_limits.take(peer.source, HostTime(cold_opens.now_ns()))
+                    || !opening_limits.take(peer.hello.source, HostTime(cold_opens.now_ns()))
                 {
                     busy(peer);
                     continue;
@@ -158,6 +265,8 @@ async fn dispatch_rooms(
             }
         }
     };
+    drop(wss);
+    drop(rejected);
     peers.shutdown().await;
     stop.send_replace(true);
     while let Some(completed) = rooms.join_next().await {
@@ -189,34 +298,23 @@ async fn open_routed_room(
     };
     let mut first = Some(first);
     while let Some(peer) = first.take().or_else(|| recv.try_recv().ok()) {
-        if peer.connection.close_reason().is_some() {
+        if peer.hello.link.ended() {
             continue;
         }
-        let proof = peer
-            .admission
-            .as_ref()
-            .map_or(MembershipProof::default(), |admission| admission.proof);
-        if proof.resume.is_none()
-            && let Some(required) = config.room.join_token
-            && !proof.join.is_some_and(|offered| required.matches(&offered))
-        {
-            close_protocol(&peer.connection);
-            continue;
-        }
+        let proof = peer.proof();
         let restored = writer
             .open_room(
                 id.clone(),
                 config.room,
                 config.write_behind,
-                Some((peer.client_id, proof)),
+                Some((peer.hello.client_id, proof)),
             )
             .await;
         let restored = match restored {
             Ok(value) => value,
             Err(error) => {
                 let reason = b"room state unavailable";
-                peer.connection
-                    .close(VarInt::from_u32(ROOM_UNAVAILABLE_CLOSE_CODE), reason);
+                peer.reject(ROOM_UNAVAILABLE_CLOSE_CODE, reason);
                 reject_pending(&mut recv, ROOM_UNAVAILABLE_CLOSE_CODE, reason).await;
                 return Err(error);
             }
@@ -231,12 +329,9 @@ async fn open_routed_room(
             return serve_room(ingress, room, clock, config.room, Some(durable), stop).await;
         }
         if proof.resume.is_some() {
-            peer.connection.close(
-                VarInt::from_u32(RESUME_EXPIRED_CLOSE_CODE),
-                b"room membership expired",
-            );
+            peer.reject(RESUME_EXPIRED_CLOSE_CODE, b"room membership expired");
         } else {
-            close_protocol(&peer.connection);
+            peer.reject(1, b"invalid LMP connection");
         }
     }
     reject_pending(
@@ -248,9 +343,49 @@ async fn open_routed_room(
     Ok(())
 }
 
+impl Handshake {
+    fn proof(&self) -> MembershipProof {
+        self.hello
+            .admission
+            .as_ref()
+            .map_or(MembershipProof::default(), |admission| admission.proof)
+    }
+}
+
 fn busy(peer: Handshake) {
-    peer.connection.close(
-        VarInt::from_u32(ADMISSION_RATE_LIMITED_CLOSE_CODE),
-        b"room or node is busy",
-    );
+    peer.reject(ADMISSION_RATE_LIMITED_CLOSE_CODE, b"room or node is busy");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashMap, MembershipSecret, NodeConfig, NodePolicy, RoomId};
+
+    #[test]
+    fn scoped_admission_never_falls_back_to_shared_token() {
+        let room = RoomId("listed".into());
+        let shared = MembershipSecret::new([1; 32]);
+        let scoped = MembershipSecret::new([2; 32]);
+        let mut defaults = NodeConfig::default();
+        defaults.room.join_token = Some(shared);
+        let mut policy = NodePolicy {
+            defaults,
+            tokens: Some(HashMap::new()),
+        };
+        assert!(policy.for_room(&room).is_none());
+        policy.tokens = Some(HashMap::from([(room.clone(), scoped)]));
+        assert!(policy.for_room(&RoomId("other".into())).is_none());
+        assert!(
+            policy
+                .for_room(&room)
+                .and_then(|c| c.room.join_token)
+                .is_some_and(|token| token.matches(&scoped))
+        );
+        policy.tokens = None;
+        assert!(
+            policy
+                .for_room(&room)
+                .and_then(|c| c.room.join_token)
+                .is_some_and(|token| token.matches(&shared))
+        );
+    }
 }

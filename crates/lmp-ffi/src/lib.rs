@@ -16,8 +16,8 @@ pub use envelope::{
 pub use error::LmpError;
 pub use playback::{PlaybackDriftController, position_at};
 pub use room::{
-    PlaybackTarget, PlayerAdapter, PlayerSample, RoomClient, RoomError, RoomStatus, RoomTransport,
-    room_from_invite, room_invite_link,
+    PlaybackTarget, PlayerAdapter, PlayerSample, RoomClient, RoomError, RoomRouteIssue, RoomStatus,
+    RoomTransport, room_from_invite, room_invite_link,
 };
 #[doc(hidden)]
 pub use wire_types::ClientIdParts;

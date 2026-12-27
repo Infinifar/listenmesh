@@ -1,5 +1,6 @@
 """Exercise the Android AAR and APK checks with isolated fixtures."""
 
+from contextlib import nullcontext
 from io import BytesIO
 import os
 from pathlib import Path
@@ -7,8 +8,9 @@ import shutil
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import package
@@ -17,6 +19,49 @@ import smoke
 
 
 class RoomPairTest(unittest.TestCase):
+    def test_both_tunnels_precede_playback_and_late_guest_waits_for_render(self):
+        catalog = Mock(first_play=Event(), upstream=None)
+        forwards = set()
+        order = []
+
+        def run(command, *, stdout, **kwargs):
+            who = command[1]
+            if command[2] == "reverse" and command[3] != "--remove":
+                forwards.add((who, command[3]))
+            if "instrument" in command:
+                self.assertEqual(len(forwards), 4)
+                order.append(who)
+                if who == "host":
+                    self.assertIn("solo", command)
+                    catalog.first_play.set()
+                else:
+                    self.assertTrue(catalog.first_play.is_set())
+                recovery = 1 if who == "guest" else 0
+                print(f"INSTRUMENTATION_RESULT: pair={who} 1200 {recovery}", file=stdout)
+                print("INSTRUMENTATION_CODE: -1", file=stdout, flush=True)
+
+        devices = [["adb", "guest"], ["adb", "host"]]
+        with TemporaryDirectory() as tmp, patch.object(subprocess, "run", run), \
+                patch.object(room_pair, "room_service", return_value=nullcontext("42")), \
+                patch.object(room_pair, "music_server", return_value=nullcontext((8080, catalog))):
+            self.assertEqual(room_pair.session(None, devices, "app.apk", "app", None, Path(tmp),
+                                               {}, None, devices[1]), devices[0])
+        self.assertEqual(order, ["host", "guest"])
+        catalog.verify.assert_called_once()
+
+    def test_preparation_timeout_cleans_tunnels_and_package_without_launch(self):
+        operations = []
+
+        def timeout():
+            raise TimeoutError("missing peer")
+
+        with TemporaryDirectory() as temp, patch.object(subprocess, "run",
+                lambda cmd, **kwargs: operations.append(cmd[2])):
+            with self.assertRaisesRegex(TimeoutError, "missing peer"):
+                room_pair.run_device(["adb", "device"], "app.apk", "app", "42",
+                                     Path(temp), {}, 8080, before_start=timeout)
+        self.assertEqual(operations, ["install", "reverse", "reverse", "reverse", "reverse", "uninstall"])
+
     def test_failed_cleanup_preserves_instrumentation_failure_and_log(self):
         operations = []
 
@@ -32,10 +77,10 @@ class RoomPairTest(unittest.TestCase):
 
         with TemporaryDirectory() as temp, patch.object(subprocess, "run", run), patch("sys.stderr"):
             with self.assertRaises(subprocess.CalledProcessError) as error:
-                room_pair.run_device(["adb", "device"], "app.apk", "app", "42", Path(temp), {})
+                room_pair.run_device(["adb", "device"], "app.apk", "app", "42", Path(temp), {}, 8080)
             self.assertEqual(error.exception.returncode, 9)
             self.assertIn("decoder failed", (Path(temp) / "pair-device.log").read_text())
-            self.assertEqual(operations, ["install", "reverse", "shell", "reverse", "uninstall"])
+            self.assertEqual(operations, ["install", "reverse", "reverse", "shell", "reverse", "reverse", "uninstall"])
 
 
 def elf(machine, alignment, relro_size=None):
@@ -83,6 +128,10 @@ class AarTest(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "RoomConnection"):
             self.verify(omit="example/RoomConnection")
 
+    def test_rejects_missing_media3_source(self):
+        with self.assertRaisesRegex(KeyError, "OpenSubsonicMedia3"):
+            self.verify(omit="example/OpenSubsonicMedia3")
+
     def test_rejects_smoke_app_kotlin_module(self):
         with self.assertRaisesRegex(ValueError, "Kotlin module"):
             self.verify(module="listenmesh-android-smoke")
@@ -121,7 +170,7 @@ class ApkAlignmentTest(unittest.TestCase):
         bindings.touch()
         adapters = self.sdk / "kotlin/android"
         adapters.mkdir()
-        for name in ("RoomConnection", "Media3RoomPlayer", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
+        for name in ("RoomConnection", "Media3RoomPlayer", "OpenSubsonicMedia3", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
             shutil.copy2(smoke.APP / f"src/main/kotlin/{name}.kt", adapters)
         for abi in smoke.ABIS:
             library = self.sdk / "kotlin/jniLibs" / abi / "liblmp_ffi.so"

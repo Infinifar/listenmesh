@@ -2,6 +2,8 @@
 """Check the numeric gates for a saved M2 acceptance run."""
 
 from array import array
+from contextlib import redirect_stdout
+from io import StringIO
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -14,6 +16,7 @@ import wave
 import m2_check
 from m1_audio import SAMPLE_RATE, make_fixture, read_pcm
 from m2_check import canary_stats, resampling_stats
+from replay_playback import M1_RANGES, check_m1, check_timing
 
 
 def histogram(room, counts, bounds=("0", "14", "15", "+Inf")):
@@ -156,6 +159,37 @@ class M2RecordingTests(unittest.TestCase):
         m2_check.check_recording(path, range(1, 5), 1800)
         with self.assertRaisesRegex(ValueError, "host.*5\\.333 ms"):
             m2_check.check_recording(path, range(1, 5), 1800, check_continuity=True)
+
+
+class PlaybackReplayTests(unittest.TestCase):
+    def test_timing_counter_must_exist_once_with_callbacks_and_no_xruns(self):
+        valid = "audio_timing playing_callbacks=12 output_xruns=0 realtime_denied=true"
+        self.assertEqual(check_timing(valid), valid)
+        for invalid in ("", valid + "\n" + valid, valid + " output_xruns=2",
+                        valid.replace("12", "0"), valid.replace("xruns=0", "xruns=1")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                check_timing(invalid)
+
+    def test_m1_gates_use_each_channel_and_exclude_the_control_gaps(self):
+        # Synthetic decoded onsets, one frame per millisecond.
+        onsets = {marker: (marker + (6 if marker >= 22 else 0)) * 1000
+                  for interval in M1_RANGES for marker in interval}
+        samples = array("h", [700]) * (2 * (onsets[653] + 250))
+        for frame in (onsets[21] + 500, onsets[54] + 500):
+            samples[frame * 2:frame * 2 + 20] = array("h", [0]) * 20
+        with redirect_stdout(StringIO()):
+            check_m1(samples, 1000, onsets, onsets)
+            with self.assertRaisesRegex(ValueError, "P95"):
+                check_m1(samples, 1000, onsets, {key: value + 15 for key, value in onsets.items()})
+            with self.assertRaisesRegex(ValueError, "maximum skew"):
+                check_m1(samples, 1000, onsets, {**onsets, 6: onsets[6] + 50})
+            bad_pause = {**onsets, 22: onsets[22] - 101}
+            with self.assertRaisesRegex(ValueError, "pause"):
+                check_m1(samples, 1000, bad_pause, bad_pause)
+            start = 2 * (onsets[90] + 20) + 1
+            samples[start:start + 10:2] = array("h", [0]) * 5
+            with self.assertRaisesRegex(ValueError, "guest.*pilot gap"):
+                check_m1(samples, 1000, onsets, onsets)
 
 
 if __name__ == "__main__":

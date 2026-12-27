@@ -1,4 +1,5 @@
 import { RoomClock, localNow } from "./clock.mjs";
+import { maySwitch, RoomDiscovery } from "./discovery.mjs";
 import { clientFrame, credential, hex, membershipFrame, name, serverFrame } from "./protocol.mjs";
 import { abortable, connectTransport } from "./transport.mjs";
 
@@ -7,6 +8,7 @@ const PROBE_LIFETIME = 2_000_000_000n;
 const SILENCE_TIMEOUT_MS = 5_000;
 
 const superseded = code => code === 10 || code === 4010;
+const rateLimited = code => code === 4012 || code === 4013;
 const resumeExpired = code => code === 11 || code === 4011;
 
 function delay(ms, signal) {
@@ -43,6 +45,8 @@ export class RoomClient extends EventTarget {
     #stop = new AbortController();
     #identity = crypto.getRandomValues(new Uint8Array(16));
     #transport = null;
+    #activeOrigin = null;
+    #discovery;
     #resume = null;
     #resync = false;
     #highestEpoch = 0n;
@@ -53,8 +57,12 @@ export class RoomClient extends EventTarget {
     #retry = 0;
     #started = false;
 
-    constructor(origin, room, { joinToken, serverCertificateHashes } = {}) {
+    constructor(origin, room, { joinToken, serverCertificateHashes, discovery } = {}) {
         super();
+        if (discovery != null) {
+            if (serverCertificateHashes != null) throw new Error("WSS discovery requires browser-trusted TLS");
+            this.#discovery = new RoomDiscovery(origin, discovery);
+        }
         this.origin = origin;
         this.room = room;
         this.joinToken = joinToken == null ? null : credential(joinToken).slice();
@@ -65,6 +73,7 @@ export class RoomClient extends EventTarget {
     get version() { return { epoch: this.#epoch, rev: this.#rev }; }
     get snapshot() { return this.#snapshot; }
     get clock() { return this.#clock; }
+    get activeOrigin() { return this.#transport ? this.#activeOrigin : null; }
     get transport() { return this.#transport?.kind ?? null; }
     get canControl() { return this.#transport !== null && !this.#resync && this.#snapshot.host === this.id; }
 
@@ -114,24 +123,36 @@ export class RoomClient extends EventTarget {
         this.#resync = false;
     }
 
-    async #open() {
+    async #open(previous) {
+        if (!this.#discovery) return this.#admit(this.origin);
+        await this.#discovery.join(this.room, this.#stop.signal, previous,
+            (origin, transport) => this.#admit(origin, transport));
+    }
+
+    async #admit(origin, transport) {
         try {
-            await this.#joinOnce();
+            await this.#joinOnce(origin, transport);
         } catch (error) {
             if (!this.#resume || !resumeExpired(error.code)) throw error;
+            // An expired secret permits exactly one fresh attempt at the same listener.
             this.#resume = null;
-            await this.#joinOnce();
+            await this.#joinOnce(origin);
         }
     }
 
-    async #joinOnce() {
+    async #joinOnce(origin, transport) {
         const signal = this.#stop.signal;
-        const transport = await connectTransport(this.origin, this.room, { signal, serverCertificateHashes: this.serverCertificateHashes });
-        const handshake = AbortSignal.any([signal, AbortSignal.timeout(4_000)]);
+        let handshake;
         try {
+            transport ??= this.#discovery
+                ? await this.#discovery.open(origin, this.room, signal)
+                : await connectTransport(origin, this.room, { signal, serverCertificateHashes: this.serverCertificateHashes });
+            handshake = AbortSignal.any([signal, AbortSignal.timeout(this.#discovery?.timeoutMs ?? 4_000)]);
+            signal.throwIfAborted();
             const { epoch, rev } = this.version;
             const hello = clientFrame(1, epoch, rev, { id: this.#identity, probe: transport.probe });
             await abortable(transport.send(hello), handshake);
+            handshake.throwIfAborted();
             await abortable(transport.send(membershipFrame(epoch, rev, this.#resume, this.joinToken)), handshake);
             const first = await abortable(transport.read(), handshake);
             if (!first) throw closedTransport(await closeInfo(transport));
@@ -151,14 +172,17 @@ export class RoomClient extends EventTarget {
             this.#resume = secret;
             this.#clock = new RoomClock();
             this.#transport = transport;
+            this.#activeOrigin = origin;
             this.#retry = 0;
             this.#update();
         } catch (error) {
-            if (error.code === undefined && !handshake.aborted) {
+            if (transport && error.code === undefined && !handshake?.aborted) {
                 const info = await closeInfo(transport);
                 if (info.code !== null) error = closedTransport(info);
             }
-            transport.close();
+            transport?.close();
+            // Use only the locally selected listener, never a peer-supplied address.
+            if (rateLimited(error.code)) error.retryOrigin = origin;
             throw error;
         }
     }
@@ -179,14 +203,29 @@ export class RoomClient extends EventTarget {
             this.#update();
             this.dispatchEvent(new CustomEvent("disconnect", { detail: info }));
             if (superseded(info.code)) throw closedTransport(info);
+            const previous = this.#activeOrigin;
+            let retryOrigin;
+            if (this.#discovery) {
+                if (resumeExpired(info.code)) this.#resume = null;
+                if (resumeExpired(info.code) || rateLimited(info.code)) retryOrigin = previous;
+                else if (!maySwitch(info)) throw closedTransport(info);
+            }
             let backoff = info.code === RESTART ? (this.#retry || 1_000) : Math.max(this.#retry, 500);
             for (;;) {
                 await delay(backoff + Math.floor(Math.random() * 250), signal);
                 try {
-                    await this.#open();
+                    if (retryOrigin) {
+                        const origin = retryOrigin;
+                        retryOrigin = null;
+                        await this.#admit(origin);
+                    } else await this.#open(previous);
                     break;
                 } catch (error) {
                     if (superseded(error.code) || signal.aborted) throw error;
+                    if (this.#discovery) {
+                        if (rateLimited(error.code)) retryOrigin = error.retryOrigin;
+                        else if (!maySwitch(error)) throw error;
+                    }
                 }
                 backoff = Math.min(backoff * 2, 4_000);
             }

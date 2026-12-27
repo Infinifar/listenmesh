@@ -169,6 +169,67 @@ nodes and provide it to the client.
 ./target/debug/lmp join-cluster ./cluster/routing.conf demo listenmesh.test ./pins --audio ./sample.wav
 ```
 
+### Share rooms with mobile and web clients
+
+To let SDK clients and native players join the same rooms, start each node
+with a TCP entry point alongside its UDP listener. For example, start
+`alpha` with the following command in place of the earlier one. Provision a
+trusted PEM certificate chain and private key for the public WSS hostname
+and distinct private 32-byte binary tokens for two rooms, `demo` and `friends`.
+
+```sh
+./target/debug/lmp serve-node 127.0.0.1:4433 ./cluster alpha listenmesh.test ./pins/alpha.der \
+  --wss-bind 127.0.0.1:8443 --wss-bind 127.0.0.1:9443 \
+  --wss-origin https://player.example --wss-cert ./chain.pem --wss-key ./key.pem \
+  --require-room-tokens --room-token-file demo ./demo.bin --room-token-file friends ./friends.bin
+```
+
+The positional DER file still exports the native pin. The PEM files are
+inputs for WSS. Set the exact page or SDK Origin without a trailing slash.
+The four `--wss-*` options enable WSS together. Repeat `--wss-bind` for
+additional TCP addresses, or use port zero for a test listener. Startup
+prints `wss=ip:port,ip:port` in argument order.
+
+Choose the same fresh-join policy on every node, including for rooms
+assigned to other owners. The policy applies to QUIC and all WSS ports.
+Only a node that can check a token may tell its holder that another node
+owns that room. A missing list entry on the wrong node stops discovery
+with an admission error. Replicating the list puts all nodes in one trust
+domain. Use separate catalogs and listener groups if they cannot share
+room secrets.
+
+- For private rooms, repeat `--room-token-file <room> <path>` once per
+  permitted room. With any such option present, unlisted rooms refuse
+  both joins and resumes. Keep `--require-room-tokens` in the fixed
+  part of deployment scripts so an empty generated list stops startup.
+  For a literal option name or `--` as an ID, insert `--` before it,
+  for example `--room-token-file -- --state-dir ./private.bin`.
+  Room names are exact UTF-8 IDs. Supply separate 32-byte random files.
+  The CLI rejects repeated rooms, reused token bytes
+  and combining this mode with `--join-token-file`. Give each client only
+  its own room's file and use the usual `--join-token-file` on the client.
+- The legacy `--join-token-file <path>` on the **node** lets anyone with
+  the shared token join every room that node serves.
+- Omitting all token options opens all rooms to fresh joins. Origin
+  validation alone cannot authenticate a native app.
+
+The node reads these files at startup. Restart to change the list or
+rotate tokens. Rotation preserves valid membership proofs in listed rooms.
+Removing a room denies access but leaves its state on disk. Re-enabling it
+can restore unexpired memberships. To start with a new membership set,
+use a new room ID and a new token.
+
+Look up the owner with `lmp route` and distribute its trusted WSS endpoints
+alongside the UDP routing table. Each endpoint on that owner serves all
+its rooms. For `demo`, the SDK requests `/rooms/64656d6f` with subprotocol
+`lmp.v0`. Credentials travel inside the encrypted membership handshake.
+Keep them out of URLs and logs. All ports share a single room limit, rate
+limits and storage. They can offer alternate paths to the same node.
+Changing the owner still requires a coordinated rebalance. The single-room
+`serve-web` command continues to support WebTransport and WSS.
+
+### Move rooms between nodes
+
 Stop all nodes before applying an updated `nodes.txt` with `rebalance`.
 Rebalance copies the saved rooms to a new generation and publishes
 `routing.conf` atomically. Keep the published generation and distribute the new

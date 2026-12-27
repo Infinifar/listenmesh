@@ -5,12 +5,15 @@ import argparse
 import asyncio
 from contextlib import redirect_stdout, suppress
 from io import StringIO
+import hashlib
 import json
 import os
 from pathlib import Path
 import secrets
 import signal
 import socket
+import ssl
+import subprocess
 import sys
 import time
 
@@ -19,6 +22,8 @@ from capacity_report import MAX_U32, measure
 
 ROOT = Path(__file__).resolve().parents[2]
 TLS_NAME = "capacity.listenmesh.test"
+MAX_CONNECTIONS = 100_000
+ORIGIN = "https://player.example"
 READY_INTERVAL = 0.05
 START_LEAD_SECONDS = 4
 SHUTDOWN_SECONDS = 20
@@ -37,15 +42,44 @@ def plan_run(args):
             workers.append({"first_room": first_room, "rooms": count_for_worker, "members": members})
             first_room += count_for_worker
     room_sizes = {members for _, members, _ in groups}
+    if args.transport == "mixed" and any(size % 2 for size in room_sizes):
+        raise ValueError("mixed rooms require an even number of members")
+    connections = sum(rooms * members for rooms, members, _ in groups)
+    web = {"quic": 0, "wss": connections, "mixed": connections // 2}[args.transport]
     return {
         "rooms": first_room,
         "members": next(iter(room_sizes)) if len(room_sizes) == 1 else None,
-        "connections": sum(rooms * members for rooms, members, _ in groups),
+        "connections": connections,
+        "transport": args.transport,
+        "wss_connections": web,
+        "quic_connections": connections - web,
+        "sources_per_worker": args.sources,
         "rounds": args.rounds,
         "round_ms": args.round_ms,
+        "udp_recv_sockets": args.udp_recv_sockets,
+        "udp_recv_buffer": args.udp_recv_buffer,
         "worker_udp_recv_buffer": args.worker_udp_recv_buffer,
         "workers": workers,
     }
+
+
+def check_socket_limit(plan):
+    # The node holds a TCP listener and every accepted WSS connection.
+    # Mixed workers also keep their own QUIC source sockets. These are
+    # lower bounds, excluding the runtime, files, pipes and storage.
+    if not plan["wss_connections"] or os.name != "posix":
+        return
+    import resource
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY:
+        return
+    node = plan["wss_connections"] + 1 + plan["udp_recv_sockets"]
+    largest = max(w["rooms"] * w["members"] for w in plan["workers"])
+    worker = largest if plan["transport"] == "wss" else largest // 2 + plan["sources_per_worker"]
+    if soft <= max(node, worker):
+        raise ValueError(f"RLIMIT_NOFILE soft limit {soft} is insufficient for "
+                         f"{node} node sockets and up to {worker} sockets per worker. "
+                         "Raise the per-process limit with headroom before launching.")
 
 
 def taskset(cpus):
@@ -124,13 +158,42 @@ async def init_node(args, output):
     return address, catalog
 
 
-async def wait_for_worker(log, children, rooms, members, run_id):
+def wss_options(output):
+    cert, key = output / "wss.pem", output / "wss-key.pem"
+    command = [
+        "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-nodes", "-days", "1", "-subj", f"/CN={TLS_NAME}", "-addext", f"subjectAltName=DNS:{TLS_NAME}",
+        "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "extendedKeyUsage=serverAuth",
+        "-keyout", key, "-out", cert,
+    ]
+    subprocess.run(command, stdin=subprocess.DEVNULL, check=True, timeout=15)
+    key.chmod(0o600)
+    (output / "wss.der").write_bytes(ssl.PEM_cert_to_DER_cert(cert.read_text(encoding="ascii")))
+    return ["--wss-bind", "127.0.0.1:0", "--wss-origin", ORIGIN, "--wss-cert", cert, "--wss-key", key]
+
+
+def wss_address(line):
+    fields = [field[4:] for field in line.split() if field.startswith("wss=")]
+    if len(fields) != 1:
+        raise ValueError("expected WSS listener in node startup report")
+    listeners = fields[0].split(",")
+    for listener in listeners:
+        host, _, port = listener.partition(":")
+        if host != "127.0.0.1" or not port.isdecimal() or not 0 < int(port) <= 65535:
+            raise ValueError("expected a private IPv4 loopback WSS listener")
+    return listeners[0]
+
+
+async def wait_for_worker(log, children, rooms, members, run_id, transport):
     line = await wait_for_line(log, b"ready ", children)
     ready = dict(field.split("=", 1) for field in line.split()[1:])
     for key, value in (("rooms", rooms), ("members_per_room", members),
                        ("connected", rooms * members), ("run_id", run_id)):
         if ready.get(key) != str(value):
             raise RuntimeError(f"unexpected {key} in readiness report; see {log}")
+    planned = {"quic": 0, "wss": rooms * members, "mixed": rooms * members // 2}[transport]
+    if ready.get("transport", "quic") != transport or ready.get("wss_connected", "0") != str(planned):
+        raise RuntimeError(f"unexpected transport in readiness report; see {log}")
     print(f"{log.stem} {line}", flush=True)
 
 
@@ -161,12 +224,14 @@ async def wait_for_results(node, workers):
     return statuses
 
 
-async def run_workers(args, plan, address, certificate, token, node, worker_cpus, workers):
+async def run_workers(args, plan, address, certificate, token, node, worker_cpus, workers, web):
     output = args.output
     run_id = secrets.randbits(64)
     reports = []
     admitting = []
     parallel_workers = plan["parallel_workers"]
+    transport = (["--transport", args.transport, "--wss-address", web, "--wss-cert-der", output / "wss.der"]
+                 if web else [])
     worker_buffer = (
         ["--udp-recv-buffer", str(args.worker_udp_recv_buffer)]
         if args.worker_udp_recv_buffer is not None else []
@@ -183,7 +248,7 @@ async def run_workers(args, plan, address, certificate, token, node, worker_cpus
             "--first-room", str(allocation["first_room"]), "--total-rooms", str(plan["rooms"]),
             "--parallel-joins", str(args.parallel_joins), "--parallel-rooms", str(args.parallel_rooms),
             "--rounds", str(args.rounds), "--round-ms", str(args.round_ms),
-            "--wait-for-start", str(run_id), "--samples", samples, *worker_buffer, *sources,
+            "--wait-for-start", str(run_id), "--samples", samples, *worker_buffer, *sources, *transport,
         ], log, stdin=asyncio.subprocess.PIPE)
         workers.append((process, log))
         reports.append(samples)
@@ -192,7 +257,7 @@ async def run_workers(args, plan, address, certificate, token, node, worker_cpus
         if len(admitting) == parallel_workers or index == len(plan["workers"]):
             children = [node, *workers]
             for ready_log, ready_rooms, ready_members in admitting:
-                await wait_for_worker(ready_log, children, ready_rooms, ready_members, run_id)
+                await wait_for_worker(ready_log, children, ready_rooms, ready_members, run_id, args.transport)
             admitting.clear()
 
     require_live([node, *workers])
@@ -200,7 +265,8 @@ async def run_workers(args, plan, address, certificate, token, node, worker_cpus
     start = now // 1_000_000_000 + START_LEAD_SECONDS
     start_monotonic = time.monotonic_ns() + start * 1_000_000_000 - now
     release = dict(run_id=run_id, start_at=start, start_monotonic_ns=start_monotonic,
-                   connected=plan["connections"])
+                   connected=plan["connections"], transport=plan["transport"],
+                   wss_connected=plan["wss_connections"], quic_connected=plan["quic_connections"])
     (output / "release.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
     print(f"release run_id={run_id} start_at={start} start_monotonic_ns={start_monotonic} "
           f"connected={plan['connections']}", flush=True)
@@ -227,6 +293,7 @@ async def run(args, plan, node_cpus, worker_cpus):
     with os.fdopen(os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as secret:
         secret.write(secrets.token_bytes(32))
     certificate = output / "node.der"
+    web_options = wss_options(output) if args.transport != "quic" else []
     workers = []
     node = None
     try:
@@ -236,7 +303,7 @@ async def run(args, plan, node_cpus, worker_cpus):
             process = await spawn([
                 *taskset(node_cpus), args.node, "serve-node", address, catalog, "bench", TLS_NAME, certificate,
                 "--join-token-file", token, "--udp-recv-buffer", str(args.udp_recv_buffer),
-                "--udp-recv-sockets", str(args.udp_recv_sockets),
+                "--udp-recv-sockets", str(args.udp_recv_sockets), *web_options,
             ], node_log)
             node = (process, node_log)
             node_log.with_suffix(".pid").write_text(str(process.pid), encoding="ascii")
@@ -245,9 +312,10 @@ async def run(args, plan, node_cpus, worker_cpus):
                 raise RuntimeError(f"node bound an unexpected address; see {node_log}")
             if f"udp_recv_sockets={args.udp_recv_sockets}" not in line.split():
                 raise RuntimeError(f"node reported an unexpected receive socket count; see {node_log}")
+            web = wss_address(line) if web_options else None
             print(line, flush=True)
             reports, start, run_id = await run_workers(
-                args, plan, address, certificate, token, node, worker_cpus, workers,
+                args, plan, address, certificate, token, node, worker_cpus, workers, web,
             )
     finally:
         await asyncio.gather(*(stop(process) for process, _ in workers))
@@ -266,7 +334,9 @@ async def run(args, plan, node_cpus, worker_cpus):
     with redirect_stdout(summary):
         passed = measure(reports, 0, plan["rooms"], min(membership.values()), args.rounds, start,
                          total_rooms=plan["rooms"], round_ms=args.round_ms, run_id=run_id,
-                         expected_members=membership)
+                         expected_members=membership, transport=args.transport,
+                         expected_wss=(web, hashlib.sha256((output / "wss.der").read_bytes()).hexdigest())
+                         if web else None)
     report = summary.getvalue()
     (output / "report.txt").write_text(report, encoding="utf-8")
     print(report, end="")
@@ -306,7 +376,9 @@ def main():
                            help="repeat to assign different room sizes across workers")
     parser.add_argument("--members", type=positive, help="members per room with --rooms (default: 200)")
     parser.add_argument("--workers", type=positive, help="worker count with --rooms (default: 1)")
-    parser.add_argument("--max-connections", type=positive, help="reject a run above this connection count")
+    parser.add_argument("--transport", choices=("quic", "wss", "mixed"), default="quic",
+                        help="mixed uses half QUIC and half WSS in every room")
+    parser.add_argument("--max-connections", type=positive, help="optional lower cap, live runs max 100000")
     parser.add_argument("--rounds", type=positive, default=3)
     parser.add_argument("--round-ms", type=positive, default=10_000)
     parser.add_argument("--parallel-joins", type=positive, default=1)
@@ -339,6 +411,8 @@ def main():
         parser.error("UDP receive socket count or buffer size is out of range")
     if args.max_connections is not None and plan["connections"] > args.max_connections:
         parser.error(f"{plan['connections']} connections exceeds the connection limit of {args.max_connections}")
+    if not args.dry_run and plan["connections"] > MAX_CONNECTIONS:
+        parser.error(f"{plan['connections']} connections exceeds the connection limit of {MAX_CONNECTIONS}")
     worker_count = len(plan["workers"])
     parallel_workers = 1 if args.stagger else args.parallel_workers or worker_count
     plan["parallel_workers"] = min(parallel_workers, worker_count)
@@ -369,6 +443,10 @@ def main():
         if counts is not None:
             plan["cpu_affinity"] = {"node": node_cpus, "workers": worker_cpus}
     try:
+        check_socket_limit(plan)
+    except ValueError as error:
+        parser.error(str(error))
+    try:
         return asyncio.run(run(args, plan, node_cpus, worker_cpus))
     except asyncio.CancelledError:
         print("capacity run terminated", file=sys.stderr)
@@ -377,7 +455,7 @@ def main():
         return 130
     except TimeoutError:
         print(f"capacity run timed out after {args.timeout} seconds", file=sys.stderr)
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"capacity run failed: {error}", file=sys.stderr)
     return 1
 

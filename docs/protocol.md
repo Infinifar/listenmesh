@@ -129,11 +129,11 @@ its room by UDP endpoint. See [ADR-0007](adr/0007-quinn-tokio-room-transport.md)
 and the [padded request vector](../crates/lmp-quic/tests/golden/probe-v0.1.hex)
 for `Probe{seq: 1, t0: 1000000007}` at epoch 3, revision 5.
 
-A sharded listener requires the `x.lmp.room-route` capability in `Hello` and
+A sharded native QUIC listener requires the `x.lmp.room-route` capability in `Hello` and
 its matching reliable extension after the optional membership proof. Use the
 `Hello` epoch and revision. The payload is the opaque room ID as 1–512 UTF-8
 bytes. The native client can route to the indicated node before connecting.
-A node receiving a request for a room assigned elsewhere closes with QUIC
+A node receiving an authorized request for a room assigned elsewhere closes with QUIC
 application code 14. Clients can resolve the room against their latest trusted
 routing table before retrying. Code 15 signals that the owner could not open
 the requested room. See [ADR-0012](adr/0012-native-room-shards.md)
@@ -177,13 +177,24 @@ over either binding. It must keep the secret private.
 | Resume expired | 11 | 4011 |
 | Admission rate limit | 12 | 4012 |
 | Control rate limit | 13 | 4013 |
+| Room assigned to another node | — | 4014 |
+| Room storage unavailable | — | 4015 |
 | Planned restart (§6.8) | 1012 | 1012 |
 
 WebTransport sends the application code in the HTTP/3 session close capsule.
 When a resume expires, the browser can retry with the same client ID and its
 admission token, omitting the expired secret.
-The browser listener serves a single room and uses UDP and TCP on the same
-port. See [ADR-0013](adr/0013-browser-transport.md).
+The single-room browser listener uses UDP and TCP on the same port.
+See [ADR-0013](adr/0013-browser-transport.md).
+
+The sharded node's optional WSS listeners use the same canonical room path,
+subprotocol and membership handshake. Only native QUIC needs the route
+extension. A node checks both transports against the same placement ring.
+When a join token is configured, a non-owner reports a routing error only
+with a valid join token. Otherwise it returns a generic admission error
+(QUIC 1 or WSS 1002). The owner can also verify a resume secret on its own.
+Use a trusted directory of endpoints for the current owner before presenting
+credentials. A routing error carries no redirect address.
 
 ---
 

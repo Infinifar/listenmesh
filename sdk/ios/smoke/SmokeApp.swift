@@ -29,9 +29,22 @@ final class SmokeSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 guard let vectors = Bundle.main.url(forResource: "v0", withExtension: "hex") else {
                     throw CocoaError(.fileNoSuchFile)
                 }
+                checkpoint("wire checks")
                 let summary = try Consumer.check(vectors: vectors)
+                checkpoint("local adapter")
                 try await checkAdapters()
-                result = summary + "\nAVPlayer passed recovery, stale events, natural end and replay"
+                var report = summary + "\nAVPlayer passed recovery, stale events, natural end and replay"
+                #if LISTENMESH_OPENSUBSONIC
+                checkpoint("stream initialization")
+                try await checkStreaming()
+                report += "\nAVPlayer passed authenticated streaming, denial, retry and ranged seek"
+                #endif
+                #if LISTENMESH_AV_LIFECYCLE
+                checkpoint("preloading and interruption")
+                try await checkPlaybackLifecycle()
+                report += "\nAVPlayer passed preloading, cancellation and interruption recovery"
+                #endif
+                result = report
             } catch {
                 result = "Swift smoke failed: \(error)"
             }
@@ -49,19 +62,26 @@ final class SmokeSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 }
 
-private struct SmokeFailure: Error, CustomStringConvertible {
+// Record only fixed test names, never media requests or credentials.
+func checkpoint(_ phase: String) {
+    let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("listenmesh-progress.txt")
+    try? phase.write(to: file, atomically: true, encoding: .utf8)
+}
+
+struct SmokeFailure: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }
 }
 
-private func check(_ condition: Bool, _ message: String) throws {
+func check(_ condition: Bool, _ message: String) throws {
     if !condition { throw SmokeFailure(message) }
 }
 
 // Two seconds of silent mono PCM. The test exercises the real AVPlayer clock
 // without requiring a network service, a media library or audible output.
-private func silentWave() -> Data {
-    let size: UInt32 = 2 * 44_100 * 2
+func silentWave(seconds: UInt32 = 2) -> Data {
+    let size = seconds * 44_100 * 2
     var data = Data("RIFF".utf8)
     func append<T: FixedWidthInteger>(_ value: T) {
         withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
@@ -115,6 +135,7 @@ private func checkAdapters() async throws {
     // free for item preparation, notifications and asynchronous seek completion.
     @MainActor
     func wait(_ label: String, _ goal: PlaybackTarget, until done: (PlayerSample?) -> Bool) async throws {
+        checkpoint(label)
         let deadline = ProcessInfo.processInfo.systemUptime + 10
         while ProcessInfo.processInfo.systemUptime < deadline {
             adapter.apply(target: goal)

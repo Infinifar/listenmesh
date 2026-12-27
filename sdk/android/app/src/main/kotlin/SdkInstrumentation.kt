@@ -8,19 +8,19 @@ import android.util.Log
 import runSdkSmoke
 
 class SdkInstrumentation : Instrumentation() {
-    private var pair = false
+    private var pair: String? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
-        pair = arguments?.getString("pair") == "true"
+        pair = arguments?.getString("pair")
         start()
     }
 
     override fun onStart() {
         val report = Bundle().apply { putInt("sdk", Build.VERSION.SDK_INT) }
         try {
-            if (pair) {
-                report.putString("pair", runRoomPair(this))
+            if (pair != null) {
+                report.putString("pair", runRoomPair(this, solo = pair == "solo"))
                 finish(Activity.RESULT_OK, report)
                 return
             }

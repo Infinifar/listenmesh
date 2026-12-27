@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
-import { createSocket } from "node:dgram";
+import { listenRelay } from "./browser-tests/relay.mjs";
 import { once } from "node:events";
 import { closeSync, openSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -15,6 +15,7 @@ import { text } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
+let occupyUdp = process.argv.includes("--occupy-udp");
 const audioFallback = process.argv.includes("--audio-fallback");
 const audio = process.argv.includes("--audio") || audioFallback;
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -45,6 +46,12 @@ async function stop(process) {
 async function serve(origin, label, wsOnly = false, addr = "127.0.0.1:0") {
     const args = ["serve-web", addr, room, origin, cert, key, "--state-dir", join(scratch, label), "--join-token-file", tokenPath];
     if (wsOnly) args.push("--ws-only");
+    const { process, line } = await startServer(args);
+    const address = /listening=(\S+)/.exec(line)[1];
+    return { process, address, url: "https://" + address };
+}
+
+async function startServer(args) {
     const process = spawn(binary, args, { stdio: ["ignore", "pipe", "inherit"] });
     children.add(process);
     process.once("exit", () => children.delete(process));
@@ -52,8 +59,7 @@ async function serve(origin, label, wsOnly = false, addr = "127.0.0.1:0") {
         once(process.stdout, "data"),
         once(process, "exit").then(() => { throw new Error("browser room server exited before binding"); }),
     ]);
-    const address = /listening=(\S+)/.exec(result.toString())[1];
-    return { process, address, url: `https://${address}` };
+    return { process, line: result.toString() };
 }
 
 async function launch(pin, { sink } = {}) {
@@ -69,7 +75,7 @@ async function launch(pin, { sink } = {}) {
     return browser;
 }
 
-async function tcpOnly(address) {
+async function createRelay(address, withUdp = false) {
     const active = new Map();
     const proxy = createTcpServer(socket => {
         const target = connect(Number(address.split(":")[1]), "127.0.0.1");
@@ -83,12 +89,21 @@ async function tcpOnly(address) {
         target.on("close", () => socket.destroy());
         socket.pipe(target).pipe(socket);
     });
+    const { url, socket, conflict } = await listenRelay(proxy, { withUdp, occupyUdp });
+    if (conflict) {
+        console.log("UDP EADDRINUSE on TCP port %d, replacement TCP/UDP port %d.", conflict, socket.address().port);
+        occupyUdp = false;
+    }
+    const cutUdp = socket && relayUdp(address, socket);
     listeners.push(proxy);
-    proxy.listen(0, "127.0.0.1");
-    await once(proxy, "listening");
     return {
-        url: `https://127.0.0.1:${proxy.address().port}`,
+        url, cutUdp,
         drop: () => active.forEach((_, socket) => socket.destroy()),
+        shutdown() {
+            proxy.close();
+            listeners.splice(listeners.indexOf(proxy), 1);
+            this.drop();
+        },
         block() {
             const blocked = [...active];
             for (const [socket, target] of blocked) {
@@ -100,9 +115,8 @@ async function tcpOnly(address) {
     };
 }
 
-async function relayUdp(address, url) {
+function relayUdp(address, socket) {
     const targetPort = Number(new URL(`https://${address}`).port);
-    const socket = createSocket("udp4");
     let clientPort;
     let forwarding = true;
     socket.on("message", (bytes, remote) => {
@@ -114,28 +128,31 @@ async function relayUdp(address, url) {
             if (remote.port === clientPort) socket.send(bytes, targetPort, "127.0.0.1");
         }
     });
-    socket.bind(Number(new URL(url).port), "127.0.0.1");
-    await once(socket, "listening");
     listeners.push(socket);
     return () => { forwarding = false; };
 }
 
-async function preparePeer(browser, origin, url, hash) {
+async function preparePeer(browser, origin, url, hash, allowedOrigins) {
     const page = await browser.newPage();
     const errors = [];
     page.on("pageerror", error => errors.push(error));
     await page.goto(origin);
-    await page.evaluate(async ({ url, room, token, hash }) => {
+    await page.evaluate(async ({ url, room, token, hash, allowedOrigins }) => {
         const { RoomClient } = await import("/client.mjs");
-        window.client = new RoomClient(url, room, {
-            joinToken: Uint8Array.from(token),
-            serverCertificateHashes: [{ algorithm: "sha-256", value: Uint8Array.from(hash) }],
-        });
         window.disconnects = [];
+        const options = allowedOrigins ? {
+            discovery: {
+                serviceId: "test", ownerId: "node", allowedOrigins,
+                resolve: async ({ serviceId, ownerId }) => ({
+                    serviceId, ownerId, origins: disconnects.length ? allowedOrigins : [allowedOrigins[0]],
+                }),
+            },
+        } : { serverCertificateHashes: [{ algorithm: "sha-256", value: Uint8Array.from(hash) }] };
+        window.client = new RoomClient(url, room, { joinToken: Uint8Array.from(token), ...options });
         window.restarts = [];
         window.client.addEventListener("disconnect", event => window.disconnects.push(event.detail.code));
         window.client.addEventListener("restart", event => window.restarts.push(event.detail));
-    }, { url, room, token: [...token], hash });
+    }, { url, room, token: [...token], hash, allowedOrigins });
     return { page, errors };
 }
 
@@ -149,7 +166,7 @@ async function joinPeer(page, expected) {
 }
 
 async function rejectForeignOrigin(browser, origin, serverUrl, hash) {
-    const foreign = await tcpOnly(new URL(origin).host);
+    const foreign = await createRelay(new URL(origin).host);
     const page = await browser.newPage();
     try {
         await page.goto(foreign.url.replace(/^https:/, "http:"));
@@ -183,7 +200,7 @@ async function rejectForeignOrigin(browser, origin, serverUrl, hash) {
 
 async function negotiation(origin, pin, hash) {
     const dual = await serve(origin, "dual");
-    const relay = await tcpOnly(dual.address);
+    const relay = await createRelay(dual.address);
     const transportBrowser = await launch(pin);
     const socketBrowser = await launch(pin);
     const hostPeer = await preparePeer(transportBrowser, origin, dual.url, hash);
@@ -259,9 +276,9 @@ function playbackSample(page) {
 
 async function liveFallback(origin, pin, hash) {
     const server = await serve(origin, "live-fallback");
-    const hostRelay = await tcpOnly(server.address);
-    const guestRelay = await tcpOnly(server.address);
-    const cutUdp = await relayUdp(server.address, guestRelay.url);
+    const hostRelay = await createRelay(server.address);
+    const guestRelay = await createRelay(server.address, true);
+    const { cutUdp } = guestRelay;
     const browser = await launch(pin);
     const hostPeer = await preparePeer(browser, origin, hostRelay.url, hash);
     const guestPeer = await preparePeer(browser, origin, guestRelay.url, hash);
@@ -299,6 +316,63 @@ async function liveFallback(origin, pin, hash) {
     console.log(`Live UDP loss recovered over WebSocket in ${elapsed.toFixed(0)} ms with the same membership and timeline. Position error ${positionError.toFixed(1)} ms.`);
     await browser.close();
     assert.equal(await stop(server.process), 0);
+}
+
+async function trustedWssFallback(origin, pin) {
+    const catalog = join(scratch, "wss-catalog");
+    const topology = join(scratch, "nodes.txt");
+    // WSS uses only the owner ID from the ring. Bind every actual socket on port zero.
+    await writeFile(topology, "node 127.0.0.1:7443\n");
+    execFileSync(binary, ["rebalance", catalog, topology]);
+    const { process, line } = await startServer([
+        "serve-node", "127.0.0.1:0", catalog, "node", "localhost", join(scratch, "node.der"),
+        "--join-token-file", tokenPath, "--wss-origin", origin, "--wss-cert", cert, "--wss-key", key,
+        "--wss-bind", "127.0.0.1:0", "--wss-bind", "127.0.0.1:0",
+    ]);
+    const addresses = / wss=(\S+)/.exec(line)[1].split(",");
+    assert.equal(new Set(addresses).size, 2);
+    for (const address of addresses) assert.match(address, /^127\.0\.0\.1:\d+$/);
+    const browser = await launch(pin);
+    const [hostLink, guestLink] = await Promise.all(addresses.map(value => createRelay(value)));
+    const [hostOrigin, guestOrigin] = [hostLink, guestLink].map(link => link.url.replace(/^https:/, "wss:"));
+    const [first, second] = addresses.map(address => "wss://" + address);
+    const hostPeer = await preparePeer(browser, origin, hostLink.url, null, [hostOrigin, second]);
+    const guestPeer = await preparePeer(browser, origin, guestLink.url, null, [guestOrigin, first]);
+    const { page: host } = hostPeer;
+    const { page: guest } = guestPeer;
+    await joinPeer(host, "WebSocket");
+    await joinPeer(guest, "WebSocket");
+    assert.equal(await host.evaluate(() => client.activeOrigin), hostOrigin);
+    assert.equal(await guest.evaluate(() => client.activeOrigin), guestOrigin);
+    await guest.evaluate(() => client.suggest({ provider: "local", id: "two WSS listeners" }));
+    await host.waitForFunction(() => client.snapshot.queue[0]?.id === "two WSS listeners");
+    await host.evaluate(() => client.intent(0));
+    await guest.waitForFunction(() => client.snapshot.timeline.rate === 1_000_000);
+    async function switchListener(page, link, survivor) {
+        const before = await playbackSample(page);
+        link.shutdown();
+        await page.waitForFunction(target => disconnects.length === 1 && client.activeOrigin === target &&
+            client.clock.estimate?.count >= 3, survivor, { timeout: 10_000 });
+        assert.deepEqual((await playbackSample(page)).state, before.state);
+    }
+    // A disconnected guest can receive 4011 and rejoin with the admission token.
+    await switchListener(guest, guestLink, first);
+    assert.deepEqual(await host.evaluate(() => disconnects), []);
+    // The host retains membership during its silence interval. Clearing the
+    // token proves that it returns with only the in-memory resume secret.
+    await host.evaluate(() => { client.joinToken = null; });
+    await switchListener(host, hostLink, second);
+    const ids = await Promise.all([host, guest].map(page => page.evaluate(() => client.id)));
+    for (const page of [host, guest]) {
+        const roster = await page.evaluate(() => client.snapshot.members.map(member => member.id).sort());
+        assert.deepEqual(roster, [...ids].sort());
+    }
+    await host.evaluate(() => client.intent(1));
+    await guest.waitForFunction(() => client.snapshot.timeline.rate === 0);
+    assert.deepEqual([...hostPeer.errors, ...guestPeer.errors], []);
+    await browser.close();
+    assert.equal(await stop(process), 0);
+    console.log("Both WSS clients switched listeners with the same IDs and timeline, then applied pause.");
 }
 
 function pulse(...args) {
@@ -531,9 +605,8 @@ async function playback(origin, pin, hash) {
     let guestUrl = server.url;
     let cutUdp;
     if (audioFallback) {
-        hostUrl = (await tcpOnly(server.address)).url;
-        guestUrl = (await tcpOnly(server.address)).url;
-        cutUdp = await relayUdp(server.address, guestUrl);
+        hostUrl = (await createRelay(server.address)).url;
+        ({ url: guestUrl, cutUdp } = await createRelay(server.address, true));
     }
     const sink = `listenmesh_browser_${process.pid}`;
     modules.push(pulse("load-module", "module-null-sink", `sink_name=${sink}`, "rate=48000", "channels=2",
@@ -611,7 +684,7 @@ const pages = createServer(async (request, response) => {
     try {
         const html = request.url === "/";
         const path = html ? join(root, "web/index.html") :
-            /^\/(?:app|protocol|transport|clock|client|audio|opensubsonic|stream|stream-worker|remote)\.mjs$/.test(request.url)
+            /^\/(?:app|protocol|transport|clock|client|discovery|audio|opensubsonic|stream|stream-worker|remote)\.mjs$/.test(request.url)
                 ? join(root, "web", request.url) : null;
         if (!path) return response.writeHead(404).end();
         response.setHeader("Content-Type", html ? "text/html; charset=utf-8" : "text/javascript");
@@ -634,6 +707,8 @@ try {
     const origin = `http://127.0.0.1:${pages.address().port}`;
     await negotiation(origin, pin, hash);
     await liveFallback(origin, pin, hash);
+    assert.equal(occupyUdp, false, "requested UDP conflict was never exercised");
+    await trustedWssFallback(origin, pin);
     const args = [helper, "make-fixture", fixture, "--seconds", "40"];
     if (audioFallback) args.push("--continuous");
     execFileSync("python3", args);

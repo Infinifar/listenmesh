@@ -57,6 +57,13 @@ def swift(sdk, work):
     search = os.pathsep.join((str(work), str(native)))
     run(client, VECTORS, env={**os.environ, key: search})
 
+    # Exercise the shipped range validator without relying on AVPlayer's probe order.
+    intervals = work / "song-response"
+    adapters = package / "Sources/ListenMesh" if package.exists() else ROOT / "sdk/ios/Adapters"
+    validator = adapters / "SongResponse.swift"
+    run("swiftc", "-parse-as-library", validator, CONSUMERS / "SongResponseTests.swift", "-o", intervals)
+    run(intervals)
+
 
 def prepare_ios(sdk, output):
     package = (sdk / "swift/ios").resolve()
@@ -121,17 +128,23 @@ def create_simulator(name, runtime, device_type):
     return simulator
 
 
-def wait_for_ios_report(report):
+def wait_for_ios_report(report, streaming, lifecycle):
     rows = [row.split()[0] for row in VECTORS.read_text(encoding="utf-8").splitlines()
             if row.strip() and not row.startswith("#")]
     rejected = sum(".reject." in name for name in rows)
     expected = (f"Swift smoke passed {len(rows) - rejected} wire vectors, "
                 f"{rejected} rejection cases, and clock/playback checks\n"
                 "AVPlayer passed recovery, stale events, natural end and replay")
+    if streaming:
+        expected += "\nAVPlayer passed authenticated streaming, denial, retry and ranged seek"
+    if lifecycle:
+        expected += "\nAVPlayer passed preloading, cancellation and interruption recovery"
     deadline = monotonic() + IOS_REPORT_SECONDS
     while not report.is_file():
         if monotonic() >= deadline:
-            raise TimeoutError(f"The iOS app did not write its smoke test result within {IOS_REPORT_SECONDS}s")
+            progress = report.with_name("listenmesh-progress.txt")
+            phase = progress.read_text(encoding="utf-8") if progress.exists() else "before app checks"
+            raise TimeoutError(f"No iOS smoke result within {IOS_REPORT_SECONDS}s, last phase: {phase}")
         sleep(0.25)
     result = report.read_text(encoding="utf-8").strip()
     if result != expected:
@@ -147,6 +160,18 @@ def ios(sdk, work):
     derived_data = work / "build"
     build = ("xcodebuild", "-project", project / f"{IOS_SCHEME}.xcodeproj", "-scheme", IOS_SCHEME,
              "-configuration", "Debug", "-derivedDataPath", derived_data)
+    # v0.1.3 backfills have no AVPlayer music account. Decide from the
+    # selected checkout so a missing class in a new binary fails the build.
+    source = ROOT / os.environ.get("SDK_SOURCE", ".")
+    streaming = (source / "sdk/ios/Adapters/OpenSubsonicAccount.swift").is_file()
+    lifecycle = (source / "sdk/ios/Adapters/AVItemPreload.swift").is_file()
+    conditions = []
+    if streaming:
+        conditions.append("LISTENMESH_OPENSUBSONIC")
+    if lifecycle:
+        conditions.append("LISTENMESH_AV_LIFECYCLE")
+    if conditions:
+        build += ("SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) " + " ".join(conditions),)
     run(*build, "-destination", "generic/platform=iOS", "CODE_SIGNING_ALLOWED=NO", "build", timeout=360)
     sdk_version = run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version",
                       stdout=subprocess.PIPE, text=True, timeout=30).stdout.strip()
@@ -156,10 +181,10 @@ def ios(sdk, work):
     binary = (project / "ListenMesh/ListenMesh.xcframework").is_dir()
     for runtime, device_type in simulator_targets(runtimes, sdk_version, include_oldest=binary):
         simulator = create_simulator(work.name, runtime, device_type)
-        test_ios_app(build, derived_data, simulator, binary)
+        test_ios_app(build, derived_data, simulator, binary, streaming, lifecycle)
 
 
-def test_ios_app(build, derived_data, simulator, binary):
+def test_ios_app(build, derived_data, simulator, binary, streaming, lifecycle):
     try:
         run(*build, "-destination", f"platform=iOS Simulator,id={simulator}", "build", timeout=360)
         app = derived_data / "Build/Products/Debug-iphonesimulator" / f"{IOS_SCHEME}.app"
@@ -175,7 +200,22 @@ def test_ios_app(build, derived_data, simulator, binary):
         container = Path(result.stdout.strip())
         if not container.is_absolute():
             raise ValueError("Simulator did not report an absolute app data path")
-        wait_for_ios_report(container / "Documents" / IOS_REPORT)
+        try:
+            wait_for_ios_report(container / "Documents" / IOS_REPORT, streaming, lifecycle)
+        except TimeoutError:
+            reports = Path.home() / "Library/Logs/DiagnosticReports"
+            crash = max(reports.glob(f"{IOS_SCHEME}-*.ips"), default=None)
+            if crash is not None:
+                # Limit diagnostics to exception type and faulting symbols.
+                try:
+                    info = json.loads(crash.read_text(encoding="utf-8").split("\n", 1)[1])
+                    print("Simulator exception", info.get("exception", {}).get("type"), flush=True)
+                    for thread in info.get("threads", []):
+                        if thread.get("triggered"):
+                            print([frame.get("symbol") for frame in thread["frames"][:12]], flush=True)
+                except (ValueError, IndexError, OSError, KeyError):
+                    print("Unable to read simulator crash metadata", flush=True)
+            raise
     finally:
         try:
             simctl("shutdown", simulator, check=False, timeout=60)

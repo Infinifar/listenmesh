@@ -86,7 +86,7 @@ def add_sdk_sources(sdk, sources):
 
     shutil.copy2(bindings, sources / "kotlin")
     # Compile the shipped adapter sources, including any SDK packaging mistakes.
-    for name in ("RoomConnection", "Media3RoomPlayer", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
+    for name in ("RoomConnection", "Media3RoomPlayer", "OpenSubsonicMedia3", "RoomPlayer", "OpenSubsonicAccount", "StreamingSource"):
         shutil.copy2(kotlin / f"android/{name}.kt", sources / "kotlin")
     shutil.copytree(libraries, sources / "jniLibs")
 
@@ -238,7 +238,7 @@ def emulator_device(android_home, adb, api, output, env):
         yield target
 
 
-def smoke(sdk, android_home, output, work, room_server=None, aar=None):
+def android_environment(android_home, work):
     with socket.socket() as port_probe:
         port_probe.bind(("127.0.0.1", 0))
         port = port_probe.getsockname()[1]
@@ -249,6 +249,11 @@ def smoke(sdk, android_home, output, work, room_server=None, aar=None):
     env = {**os.environ, "ANDROID_HOME": str(android_home), "ANDROID_USER_HOME": str(user_home),
            "ANDROID_EMULATOR_HOME": str(user_home), "ANDROID_AVD_HOME": str(avd_home),
            "ANDROID_ADB_SERVER_PORT": str(port), "ADB_SERVER_SOCKET": f"tcp:localhost:{port}"}
+    return env, port
+
+
+def smoke(sdk, android_home, output, work, room_server=None, aar=None):
+    env, port = android_environment(android_home, work)
     if room_server:
         import room_pair
         room_pair.certificate(work)

@@ -32,8 +32,8 @@ for checking the downloads. To start or join a room, follow the
 
 ## Integrate ListenMesh
 
-The [RoomClient guide](sdk/room-client.md) covers the 0.1.3 SDK
-for Kotlin and Swift. Use [Media3 ExoPlayer](sdk/android/media3.md),
+The [RoomClient guide](sdk/room-client.md) covers Kotlin and Swift
+integration from v0.1.3 onward. Use [Media3 ExoPlayer](sdk/android/media3.md),
 [Android MediaPlayer](sdk/android/README.md) or [AVPlayer](sdk/ios/adapters.md)
 with a managed WebSocket connection. Other players implement `PlayerAdapter`.
 The SDK handles membership, clock sync, readiness, scheduling, drift correction
@@ -46,12 +46,34 @@ locally configured service and music library aliases.
 - **Music apps** — See the [OpenSubsonic adapter](web/opensubsonic.mjs),
   [Rust track mapping](docs/opensubsonic.md#rust-room-integration) and
   [two-user Navidrome walkthrough](docs/opensubsonic.md#try-it-with-navidrome).
+  See the [Android and iOS pairing guide](docs/opensubsonic.md#pair-an-android-player-and-an-iphone)
+  for the development SDK.
 - **Mobile** — [Download the precompiled SDKs and checksums](sdk/README.md#install-a-mobile-sdk).
   [Configure Gradle](sdk/README.md#android-aar) for Android API 23+ or
   [add the binary Swift package](sdk/README.md#ios-swift-package) in Xcode
   16.4 or later for iOS 14+.
 - **Desktop and custom builds** — [Generate Swift and Kotlin bindings](sdk/README.md#generate-bindings)
   with the pinned Rust toolchain.
+
+## In development for 0.1.4
+
+The [Media3](sdk/android/media3.md) and [AVPlayer](sdk/ios/adapters.md)
+adapters can stream from the same trusted OpenSubsonic library with
+separate accounts. They can prepare the next entry, cancel obsolete loads
+and resume after an interruption. These features require a development
+build. See the [two-account fixture](docs/navidrome-fixture.md) and
+[playback measurements](docs/playback-measurements.md).
+
+A room owner can serve several WSS listeners and restrict admission
+to [individual rooms](crates/lmp-cli/README.md#share-rooms-with-mobile-and-web-clients).
+[Browser discovery](docs/room-discovery.md) can select another trusted listener automatically.
+Mobile apps decide which [trusted endpoint to retry](sdk/room-client.md#recover-from-a-routing-error-014-preview).
+[Maven and SwiftPM previews](docs/mobile-distribution.md) let integrators
+rehearse upgrades before publishing packages.
+
+The [single-node report](docs/capacity-validation.md) covers 100,000
+simulated QUIC, WSS and mixed connections in separate runs, including
+latency by room and a smaller restart test.
 
 See the [protocol draft](docs/protocol.md) for the wire format and the
 [roadmap](docs/roadmap.md) for test results and outstanding acceptance work.

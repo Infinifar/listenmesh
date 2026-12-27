@@ -568,6 +568,12 @@ the node averaged 4.58 CPU cores and the four generators averaged 4.20
 combined. The sampled node's user-space hotspots included Quinn packet
 handling, memory copies and Tokio scheduling.
 
+The [30-minute capacity measurements](capacity-validation.md) cover
+500 rooms with 200 members each, including WSS-only rooms and rooms with
+both native and WebSocket clients. The report includes short runs that
+missed the latency target, per-room P99s at 100,000 connections and a
+separate planned restart with 12 members.
+
 A dry run planned the 5,000-room full-size load across 40 generators with
 25,000 connections each. The coordinator rejected a live launch of that
 plan with the 100,000-connection limit. The full-size run with 200 members

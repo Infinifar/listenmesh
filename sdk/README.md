@@ -16,6 +16,10 @@ the Rust library. Only your app needs to be built. Choose one SDK per app.
 Remove previously copied bindings, adapters and native libraries before
 installing a binary package.
 
+For version pins, see [Maven and remote SwiftPM](../docs/mobile-distribution.md).
+These distribution previews require a repository supplied by the publisher.
+Use the existing direct downloads below until that repository is available.
+
 | Download for v0.1.3 | Supported targets | Install |
 |---|---|---|
 | [Android AAR](https://github.com/Infinifar/listenmesh/releases/download/v0.1.3/listenmesh-sdk-android-0.1.3.aar) | API 23+, arm64-v8a and x86_64 | [Gradle settings](#android-aar) |
@@ -303,9 +307,10 @@ The `android-sdk` GitLab job packages the Kotlin consumer with both Android
 libraries and runs it on temporary KVM emulators. It tests x86_64 on Android
 API 23 and 35, and arm64-v8a through translation on API 35. The job uploads
 the Kotlin SDK, AAR, test APKs and logs. A separate R8-minified consumer
-uses only the AAR. It joins a WSS room, starts MediaPlayer playback before
-the OpenSubsonic fixture finishes the download, then seeks and pauses with
-an ExoPlayer peer.
+uses only the AAR. MediaPlayer and ExoPlayer join one WSS room and stream
+from a [shared test library](../docs/navidrome-fixture.md) with separate
+accounts. Both must play before the server sends the last 512 KiB. They
+seek, pause, play repeated entries and exchange roles for a late join.
 Before installation, the smoke test verifies 16 KB ELF and APK alignment for
 both the ListenMesh and JNA libraries. See `apk-alignment.log` in the job artifact.
 

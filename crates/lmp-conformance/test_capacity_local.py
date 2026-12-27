@@ -3,11 +3,16 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 from textwrap import dedent
 import unittest
+from unittest.mock import patch
+
+
+from capacity_local import check_socket_limit, wss_address
 
 
 RUNNER = Path(__file__).with_name("capacity_local.py")
@@ -43,7 +48,14 @@ class CapacityLocalTest(unittest.TestCase):
             signal.alarm(12)
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
             output = Path(sys.argv[3]).parent
-            print(f'listening={sys.argv[2]} udp_recv_sockets=1', flush=True)
+            wss = ""
+            if "--wss-bind" in sys.argv:
+                options = dict(zip(sys.argv[7::2], sys.argv[8::2], strict=True))
+                assert options["--wss-bind"] == "127.0.0.1:0"
+                assert options["--wss-origin"] == "https://player.example"
+                assert Path(options["--wss-cert"]).is_file() and Path(options["--wss-key"]).is_file()
+                wss = " wss=127.0.0.1:9443"
+            print(f'listening={sys.argv[2]} udp_recv_sockets=1{wss}', flush=True)
             """) + after_listening)
 
     def worker(self, after_start, before_ready=""):
@@ -62,8 +74,12 @@ class CapacityLocalTest(unittest.TestCase):
             run_id = options['--wait-for-start']
             """)
         ready = dedent("""\
+            web = ""
+            if mode := options.get("--transport"):
+                count = rooms * members // 2 if mode == "mixed" else rooms * members
+                web = f" transport={mode} wss_connected={count}"
             print(f'ready rooms={rooms} members_per_room={members} '
-                  f'connected={rooms * members} run_id={run_id}', flush=True)
+                  f'connected={rooms * members} run_id={run_id}{web}', flush=True)
             start = int(sys.stdin.readline()) * 1_000_000_000
             samples.with_suffix('.started').touch()
             """)
@@ -88,10 +104,111 @@ class CapacityLocalTest(unittest.TestCase):
         self.assertEqual(rooms, list(range(5000)))
         self.assertFalse(self.output.exists())
 
-    def test_dry_run_records_the_worker_receive_buffer(self):
-        run = self.run_capacity("--dry-run", "--rooms", "5", "--worker-udp-recv-buffer", "4194304")
+    @unittest.skipUnless(os.name == "posix", "POSIX descriptor limits")
+    def test_socket_limit_accounts_for_node_and_mixed_worker(self):
+        import resource
+        plan = dict(transport="mixed", workers=[dict(rooms=500, members=200)],
+                    wss_connections=50_000, sources_per_worker=64, udp_recv_sockets=8)
+        for limit in (1024, 50_009, 50_050, 50_064):
+            with self.subTest(limit=limit), patch("resource.getrlimit", return_value=(limit, 131072)):
+                with self.assertRaisesRegex(ValueError, "50009 node sockets.*50064 sockets per worker"):
+                    check_socket_limit(plan)
+        with patch("resource.getrlimit", return_value=(65536, 65536)):
+            check_socket_limit(plan)
+            plan.update(transport="wss", wss_connections=100_000)
+            with self.assertRaisesRegex(ValueError, "100009 node sockets"):
+                check_socket_limit(plan)
+        for high in (131072, resource.RLIM_INFINITY):
+            with patch("resource.getrlimit", return_value=(high, high)):
+                check_socket_limit(plan)
+        check_socket_limit({"wss_connections": 0})
+
+    @unittest.skipUnless(os.name == "posix", "POSIX descriptor limits")
+    def test_low_limit_fails_before_creating_any_files_but_allows_dry_run(self):
+        # Lower only the child coordinator's soft limit.
+        code = """
+import resource, runpy, sys
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (min(256, hard) if hard != resource.RLIM_INFINITY else 256, hard))
+sys.path.insert(0, sys.argv[1])
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        command = [sys.executable, "-B", "-c", code, RUNNER.parent, RUNNER,
+                   "--output", self.output, "--transport", "wss", "--rooms", "5",
+                   "--node", "/bin/false", "--worker", "/bin/false"]
+        for dry in (True, False):
+            run = subprocess.run([*command, *(["--dry-run"] if dry else [])],
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0 if dry else 2, run.stderr)
+            if not dry:
+                self.assertIn("RLIMIT_NOFILE", run.stderr)
+            self.assertFalse(self.output.exists())
+
+    def test_wss_listener_must_be_loopback_with_a_concrete_port(self):
+        self.assertEqual(wss_address("listening=127.0.0.1:7443 wss=127.0.0.1:9443,127.0.0.1:9444"),
+                         "127.0.0.1:9443")
+        for line in ("", "wss=127.0.0.1:0", "wss=127.0.0.1:9443,192.0.2.1:9444", "wss=127.0.0.1:65536"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                wss_address(line)
+
+    def test_transport_counts_and_live_cap_apply_to_the_whole_plan(self):
+        for mode, web in (("quic", 0), ("mixed", 50_000), ("wss", 100_000)):
+            with self.subTest(mode=mode):
+                groups = ("--room-group", "400:200:4", "--room-group", "200:100:3", "--transport", mode)
+                dry = self.run_capacity("--dry-run", *groups)
+                self.assertEqual(dry.returncode, 0, dry.stderr)
+                plan = json.loads(dry.stdout)
+                self.assertEqual((plan["wss_connections"], plan["quic_connections"]), (web, 100_000 - web))
+                live = self.run_capacity(*groups, "--room-group", "1:2:1", "--max-connections", "100002",
+                                         "--node", "/bin/false", "--worker", "/bin/false")
+                self.assertEqual(live.returncode, 2, live.stderr)
+                self.assertIn("limit of 100000", live.stderr)
+        odd = self.run_capacity("--dry-run", "--transport", "mixed", "--room-group", "2:3:1")
+        self.assertEqual(odd.returncode, 2)
+        self.assertIn("even number", odd.stderr)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL required to create a private test identity")
+    def test_mixed_run_correlates_mock_node_and_worker_with_private_test_identity(self):
+        self.check_web_run("mixed", 4)
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL required to create a private test identity")
+    def test_wss_run_has_no_quic_connections(self):
+        self.check_web_run("wss", 8)
+
+    def check_web_run(self, transport, expected):
+        worker = self.worker(dedent("""\
+            import hashlib
+            mode = options["--transport"]
+            web = members // 2 if mode == "mixed" else members
+            assert options["--wss-address"] == "127.0.0.1:9443"
+            assert sys.argv.count("--source-ip") == 4
+            pin = hashlib.sha256(Path(options["--wss-cert-der"]).read_bytes()).hexdigest()
+            with samples.open("w", encoding="utf-8", newline="") as output:
+                writer = csv.writer(output)
+                writer.writerow(("node", "certificate_sha256", "start_unix_ns", "round_ms", "members",
+                                 "room", "round", "latency_ns", "total_rooms", "scheduled_unix_ns", "run_id",
+                                 "transport", "wss_node", "wss_certificate_sha256", "wss_members"))
+                writer.writerow((sys.argv[2], "ab" * 32, start, options["--round-ms"], members, 0, 0,
+                                 1000, 1, start, run_id, mode, options["--wss-address"], pin, web))
+            """))
+        run = self.run_capacity("--node", self.node(), "--worker", worker, "--rooms", "1", "--members", "8",
+                                "--rounds", "1", "--sources", "4", "--transport", transport, "--timeout", "5")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(json.loads(run.stdout)["worker_udp_recv_buffer"], 4194304)
+        self.assertIn(f"transport={transport} wss_connected={expected} quic_connected={8 - expected}", run.stdout)
+        self.assertEqual((self.output / "wss-key.pem").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.output / "join.token").stat().st_size, 32)
+        self.assert_children_reaped(("node", "worker-1"))
+
+    def test_dry_run_records_udp_receive_settings(self):
+        run = self.run_capacity("--dry-run", "--rooms", "5", "--worker-udp-recv-buffer", "4194304",
+                                "--udp-recv-sockets", "8", "--udp-recv-buffer", "123456")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        plan = json.loads(run.stdout)
+        self.assertEqual(plan["worker_udp_recv_buffer"], 4194304)
+        self.assertEqual(plan["udp_recv_sockets"], 8)
+        self.assertEqual(plan["udp_recv_buffer"], 123456)
         self.assertFalse(self.output.exists())
 
     def test_dry_run_records_explicit_worker_cpu_counts(self):

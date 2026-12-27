@@ -9,12 +9,17 @@ import FoundationNetworking
 @MainActor
 public final class WebSocketRoom {
     public let client: RoomClient
+    /// Called once per blocked attempt on the main actor. Only the issue is exposed.
+    public var onRouteIssue: ((RoomRouteIssue) -> Void)?
+    private var routeReported = false
+    private let transport: RoomSocket
     private let onError: (Error) -> Void
     private var timer: DispatchSourceTimer?
 
     public init(server: String, origin: String, room: String, clientId: ClientId,
                 joinToken: Data? = nil, player: PlayerAdapter, onError: @escaping (Error) -> Void) throws {
         let transport = try RoomSocket(server: server, origin: origin)
+        self.transport = transport
         client = try RoomClient(room: room, clientId: clientId, joinToken: joinToken,
                                 transport: transport, player: player)
         self.onError = onError
@@ -32,6 +37,14 @@ public final class WebSocketRoom {
         source.resume()
     }
 
+    /// Resume with an app-trusted WSS authority, including the same one after recovery.
+    public func retryRoute(server: String) throws {
+        let next = try RoomSocket.authority(server, scheme: "wss")
+        try client.retryRoute()
+        transport.server = next
+        routeReported = false
+    }
+
     public func leave() throws {
         try client.leave()
         timer?.cancel()
@@ -40,9 +53,16 @@ public final class WebSocketRoom {
 
     fileprivate func drive(_ action: (RoomClient) throws -> Void) {
         do { try action(client) } catch { onError(error) }
-        if (try? client.status()) == .closed {
+        guard let status = try? client.status() else { return }
+        if status == .closed {
             timer?.cancel()
             timer = nil
+        }
+        if status != .reconnecting {
+            routeReported = false
+        } else if !routeReported, let notify = onRouteIssue, let issue = try? client.routeIssue() {
+            routeReported = true
+            notify(issue)
         }
     }
 
@@ -59,7 +79,7 @@ public final class WebSocketRoom {
 @available(iOS 14, macOS 11, *)
 private final class RoomSocket: NSObject, RoomTransport, URLSessionWebSocketDelegate, @unchecked Sendable {
     weak var owner: WebSocketRoom?
-    private let server: URL
+    var server: URL
     private let origin: String
     private var connection: UInt64 = 0
     private var session: URLSession?
@@ -72,7 +92,10 @@ private final class RoomSocket: NSObject, RoomTransport, URLSessionWebSocketDele
         self.origin = origin
     }
 
-    private static func authority(_ raw: String, scheme: String) throws -> URL {
+    static func authority(_ input: String, scheme: String) throws -> URL {
+        // Accept one trailing slash on a WSS authority, as the Android connector does.
+        // Origin is an exact HTTP header and is never normalized.
+        let raw = scheme == "wss" && input.hasSuffix("/") ? String(input.dropLast()) : input
         guard raw.utf8.allSatisfy({ (33...126).contains($0) }), !raw.contains("%"),
               !raw.contains("\\"), !raw.hasSuffix(":"),
               let parts = URLComponents(string: raw), parts.scheme == scheme,
@@ -144,7 +167,8 @@ private final class RoomSocket: NSObject, RoomTransport, URLSessionWebSocketDele
     private func disconnected(_ socket: URLSessionWebSocketTask, code: UInt16? = nil) {
         guard task === socket else { return }
         let peer = UInt16(exactly: socket.closeCode.rawValue) ?? 0
-        let reason = code ?? (peer > 0 ? peer : 1006)
+        // A send/receive failure can race the delegate's explicit close callback.
+        let reason = (peer == 4014 || peer == 4015) ? peer : (code ?? (peer > 0 ? peer : 1006))
         close(connection: connection, leave: false)
         owner?.drive { try $0.disconnected(connection: connection, code: reason) }
     }
@@ -155,17 +179,20 @@ private final class RoomSocket: NSObject, RoomTransport, URLSessionWebSocketDele
         let status = (socket.response as? HTTPURLResponse)?.statusCode
         let rejected = status.map { (300..<500).contains($0) && $0 != 408 && $0 != 429 } ?? false
         let retryable = status.map { $0 == 408 || $0 == 429 || (500...599).contains($0) } ?? false
+        let fallback: UInt16?
         switch (error as? URLError)?.code {
         case .badServerResponse where retryable:
-            disconnected(socket, code: 1006)
+            fallback = 1006
         case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
              .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
              .clientCertificateRequired, .appTransportSecurityRequiresSecureConnection,
              .dataLengthExceedsMaximum, .badServerResponse, .httpTooManyRedirects:
-            disconnected(socket, code: 1002)
+            fallback = 1002
         default:
-            disconnected(socket, code: rejected ? 1002 : nil)
+            fallback = rejected ? 1002 : nil
         }
+        // Give an already queued didClose priority, then recheck the task identity.
+        DispatchQueue.main.async { [weak self] in self?.disconnected(socket, code: fallback) }
     }
 
     private func readNext(_ socket: URLSessionWebSocketTask) {
