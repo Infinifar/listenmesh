@@ -3,6 +3,7 @@ package io.github.infinifar.listenmesh.example
 import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.ParserException
 import androidx.media3.common.PlaybackException
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
@@ -140,8 +141,10 @@ private fun readableBytes(reply: Response, start: Long, count: Long): Long {
         if (contentRange == "bytes */$start") return 0L
         beyondEnd()
     }
+    fun invalid(): Nothing = throw ParserException.createForMalformedDataOfUnknownType(
+        "Incorrect music byte range", null
+    )
     if (reply.code == 206) {
-        fun invalid(): Nothing = throw IOException("Incorrect music byte range")
         val fields = partialRange.matchEntire(contentRange.orEmpty())?.groupValues ?: invalid()
         val first = fields[1].toLongOrNull() ?: invalid()
         val last = fields[2].toLongOrNull() ?: invalid()
@@ -154,7 +157,7 @@ private fun readableBytes(reply: Response, start: Long, count: Long): Long {
 
     // Some servers ignore Range on form POST. Consume the same authenticated
     // response from zero, without forwarding credentials to a second URL.
-    if (contentRange != null) throw IOException("Unexpected partial music stream")
+    if (contentRange != null) invalid()
     if (length >= 0 && start > length) beyondEnd()
     if (length == start) return 0L
     if (start != 0L) skipPrefix(body.byteStream(), start)

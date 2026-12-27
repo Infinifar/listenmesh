@@ -1,6 +1,7 @@
 package io.github.infinifar.listenmesh.example
 
 import io.github.infinifar.listenmesh.Content
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.net.URI
@@ -60,7 +61,7 @@ class OpenSubsonicAccount(server: String, library: String, private val apiKey: S
         private fun authorize() {
             if (!accepts(content)) throw IOException("Unsupported music reference")
             val allowed = request("getSong").use { response ->
-                if (response.code != 200) return@use false
+                if (response.code != 200) throw unavailable(response.code)
                 val input = response.body!!.byteStream()
                 val metadata = ByteArray(512 * 1024)
                 var used = 0
@@ -79,7 +80,14 @@ class OpenSubsonicAccount(server: String, library: String, private val apiKey: S
                     false
                 }
             }
-            if (!allowed) throw IOException("Track unavailable")
+            if (!allowed) throw FileNotFoundException("Track unavailable")
+        }
+
+        // Media3's default loader treats a missing or inaccessible track as
+        // terminal. Leave server overloads and transport failures retryable.
+        private fun unavailable(code: Int): IOException = when (code) {
+            200, 206, 401, 403, 404, 410 -> FileNotFoundException("Track unavailable")
+            else -> IOException("Music server rejected request")
         }
 
         fun open(range: String? = null): Response {
@@ -93,7 +101,7 @@ class OpenSubsonicAccount(server: String, library: String, private val apiKey: S
                 return response
             }
             response.close()
-            throw IOException("Music server rejected stream")
+            throw unavailable(response.code)
         }
 
         fun stream(consume: (InputStream, Long) -> Unit) {

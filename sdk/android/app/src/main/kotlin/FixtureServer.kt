@@ -47,12 +47,16 @@ internal class FixtureServer : Closeable {
         check(length in 1..512)
         val body = CharArray(length) { input.read().toChar() }.concatToString().split('&').toSet()
         val id = body.single { it.startsWith("id=") }.substringAfter('=')
-        check(id in setOf("one", "two", "three", "blocked", "promotion", "short", "eof", "wrong", "denied", "redirect"))
+        check(id in setOf("one", "two", "three", "blocked", "promotion", "short", "eof", "wrong", "denied", "forbidden", "redirect"))
         val stream = line == "POST /music/rest/stream.view HTTP/1.1"
         check(stream || line == "POST /music/rest/getSong.view HTTP/1.1")
         val fields = setOf("apiKey=test-key", "c=ListenMesh", "v=1.16.1", "f=json", "id=$id")
         check(body == if (stream) fields + "format=raw" else fields)
         val out = peer.getOutputStream()
+        if (id == "forbidden") {
+            out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+            return
+        }
         if (id == "redirect") {
             out.write(("HTTP/1.1 307 Redirect\r\nLocation: $url/rest/other.view\r\n" +
                 "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())

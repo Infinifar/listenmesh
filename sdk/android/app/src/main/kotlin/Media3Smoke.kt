@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.SystemClock
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.ParserException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
@@ -71,7 +72,11 @@ private fun checkMedia3Streams() {
             check(server.requests.get() == 0)
             rejects(spec("redirect"))
             check(server.requests.get() == 1)
-            rejects(spec("wrong"))
+            try {
+                check(runCatching { source.open(spec("wrong")) }.exceptionOrNull() is ParserException)
+            } finally {
+                source.close()
+            }
             rejects(spec("denied"))
             try {
                 // This server ignores Range and sends no length. Do not expose the prefix or tail.
@@ -122,6 +127,49 @@ private fun checkMedia3Streams() {
                 rejects(stale)
             } finally {
                 worker.shutdownNow()
+            }
+        }
+    }
+}
+
+// Exercise the default Media3 retry policy, including its loader thread.
+private fun checkDefaultRetryPolicy(app: Instrumentation) {
+    // "three" returns a single 503 on getSong, then serves the track.
+    for (id in listOf("forbidden", "denied", "wrong", "three")) FixtureServer().use { server ->
+        val music = OpenSubsonicAccount(server.url, "test", "test-key")
+        OpenSubsonicMedia3(music).use { streams ->
+            lateinit var engine: ExoPlayer
+            lateinit var adapter: Media3RoomPlayer
+            val head = QueueEntry(1uL, music.reference(id), null)
+            val failed = CountDownLatch(1)
+            app.runOnMainSync {
+                engine = ExoPlayer.Builder(app.targetContext)
+                    .setMediaSourceFactory(DefaultMediaSourceFactory(streams)).build()
+                adapter = Media3RoomPlayer(engine, streams) { failed.countDown() }
+                adapter.apply(PlaybackTarget(1uL, head, null, PlaybackState.PAUSED, 0uL, 0u, 0u, true))
+            }
+            try {
+                val deadline = SystemClock.elapsedRealtime() + 6_000
+                var ready = false
+                while (!ready && failed.count > 0 && SystemClock.elapsedRealtime() < deadline) {
+                    app.runOnMainSync { ready = adapter.sample()?.ready == true }
+                    failed.await(25, TimeUnit.MILLISECONDS)
+                }
+                if (id == "three") {
+                    check(ready && failed.count == 1L && server.requests.get() >= 3) {
+                        "Temporary getSong failure did not recover"
+                    }
+                } else {
+                    val expected = if (id == "forbidden") 1 else 2
+                    check(failed.count == 0L && server.requests.get() == expected) {
+                        "Expected one failed $id load ($expected requests), got ${server.requests.get()} requests"
+                    }
+                }
+            } finally {
+                app.runOnMainSync {
+                    adapter.close()
+                    engine.release()
+                }
             }
         }
     }
@@ -381,6 +429,7 @@ private fun checkPreloading(app: Instrumentation) {
 }
 
 internal fun runMedia3Smoke(app: Instrumentation) {
+    checkDefaultRetryPolicy(app)
     checkSingleEngineCancellation(app)
     checkPreloading(app)
     checkMedia3Streams()

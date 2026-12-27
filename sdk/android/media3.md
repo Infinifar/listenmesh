@@ -62,6 +62,11 @@ and rejects non-audio error responses. A seek can request a byte range.
 If the server returns the complete track instead, the loader reads and
 discards the prefix, which can delay distant seeks.
 
+With Media3's default retry policy, denied access, missing tracks and
+invalid byte ranges end the current load. After restoring access, call
+`adapter.retry()` to request the track again. Temporary HTTP failures
+such as 503 remain eligible for automatic retry.
+
 Pass the same factory to the player and the adapter. The single-engine
 constructor above cancels pending metadata and stream requests when the
 room replaces or clears the current entry, including requests waiting for
