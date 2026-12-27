@@ -57,6 +57,13 @@ def swift(sdk, work):
     search = os.pathsep.join((str(work), str(native)))
     run(client, VECTORS, env={**os.environ, key: search})
 
+    # Exercise the shipped range validator without relying on AVPlayer's probe order.
+    intervals = work / "song-response"
+    adapters = package / "Sources/ListenMesh" if package.exists() else ROOT / "sdk/ios/Adapters"
+    validator = adapters / "SongResponse.swift"
+    run("swiftc", "-parse-as-library", validator, CONSUMERS / "SongResponseTests.swift", "-o", intervals)
+    run(intervals)
+
 
 def prepare_ios(sdk, output):
     package = (sdk / "swift/ios").resolve()

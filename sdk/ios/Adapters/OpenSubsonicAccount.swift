@@ -142,32 +142,6 @@ private final class SongRead {
         }
     }
 
-    // Validate the returned interval before exposing bytes to the decoder. A
-    // server ignoring Range may send the full file, so discard its prefix.
-    func accept(_ http: HTTPURLResponse) -> Int64? {
-        guard (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity"
-        else { return nil }
-        let size: Int64
-        switch http.statusCode {
-        case 200:
-            guard http.value(forHTTPHeaderField: "Content-Range") == nil else { return nil }
-            size = http.expectedContentLength
-        case 206:
-            guard let range = http.value(forHTTPHeaderField: "Content-Range"),
-                  let total = Int64(range.split(separator: "/").last ?? ""), total > start else { return nil }
-            size = total
-            let limit = min(end, size)
-            guard range == "bytes \(start)-\(limit - 1)/\(size)",
-                  http.expectedContentLength < 0 || http.expectedContentLength == limit - start else { return nil }
-            cursor = start
-        default:
-            return nil
-        }
-        guard size > start else { return nil }
-        end = min(end, size)
-        return size
-    }
-
     func receive(_ data: Data) -> Bool {
         let count = min(Int64(data.count), end - cursor)
         let skip = max(0, start - cursor)
@@ -277,26 +251,36 @@ private final class SongLoader: NSObject, AVAssetResourceLoaderDelegate, URLSess
         if task === lookup {
             return completionHandler(http.statusCode == 200 && http.expectedContentLength <= 524_288 ? .allow : .cancel)
         }
-        guard let read = reads[task], let length = read.accept(http), size == nil || size == length,
-              let mime = http.mimeType?.lowercased(),
-              mime.hasPrefix("audio/") || mime == "application/octet-stream" || mime == "application/ogg"
+        guard let read = reads[task],
+              let interval = SongResponse(start: read.start, end: read.end, status: http.statusCode,
+                                          range: http.value(forHTTPHeaderField: "Content-Range"),
+                                          length: http.expectedContentLength, knownSize: size)
         else { return completionHandler(.cancel) }
-        size = length
-        if let info = read.request.contentInformationRequest {
-            let type = UTType(mimeType: mime, conformingTo: .audio)
-            let fallback = suffix.flatMap { UTType(filenameExtension: $0, conformingTo: .audio) }
-            guard let audio = type?.isDeclared == true ? type : fallback else { return completionHandler(.cancel) }
-            info.contentType = audio.identifier
-            info.contentLength = length
-            info.isByteRangeAccessSupported = true
-            // A combined metadata and range probe is still a data request.
-            // Finishing it with no bytes can leave AVPlayer waiting at zero.
-            if read.request.dataRequest == nil {
-                completionHandler(.cancel)
-                finish(task)
-                return
-            }
+        // A 416 body is an error document. Never pass its type or bytes to AVPlayer.
+        let mime = http.statusCode == 416 ? nil : http.mimeType?.lowercased()
+        if http.statusCode != 416 {
+            guard (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity",
+                  let mime, mime.hasPrefix("audio/") || mime == "application/octet-stream" || mime == "application/ogg"
+            else { return completionHandler(.cancel) }
         }
+        size = interval.size
+        if let info = read.request.contentInformationRequest {
+            let type = mime.flatMap { UTType(mimeType: $0, conformingTo: .audio) }
+            let fallback = suffix.flatMap { UTType(filenameExtension: $0, conformingTo: .audio) }
+            let audio = type?.isDeclared == true ? type : fallback
+            guard audio != nil || interval.atEOF else { return completionHandler(.cancel) }
+            info.contentType = audio?.identifier
+            info.contentLength = interval.size
+            info.isByteRangeAccessSupported = true
+        }
+        // Combined metadata and data probes still need bytes unless at EOF.
+        if read.request.dataRequest == nil || interval.atEOF {
+            completionHandler(.cancel)
+            finish(task)
+            return
+        }
+        read.cursor = interval.cursor
+        read.end = interval.end
         completionHandler(.allow)
     }
 

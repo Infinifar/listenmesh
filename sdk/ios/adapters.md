@@ -94,7 +94,10 @@ Use a codec AVPlayer can decode. A partial response needs a matching
 `Content-Range` with the full size. A server returning the entire file must
 send HTTP 200 with a known Content-Length. An unknown-length response
 is unsupported. The server may have to send the prefix again
-on a seek. An HTTP error, a denied lookup or a malformed audio response
+on a seek. A read starting at or beyond a nonempty track's end finishes
+without data when HTTP 416 reports `Content-Range: bytes */N` or HTTP 200
+confirms the full length. A 416 for an in-bounds read, an inconsistent
+size, a denied lookup or a malformed audio response
 leaves the item unready. To refresh credentials before retrying, have
 the resolver read the current account from the app each time it is called.
 On sign-out or account changes, close the room and release the current
