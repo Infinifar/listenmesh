@@ -36,8 +36,8 @@ for the original APK, the preview APK and the original APK again. The app
 keeps its preferences through both replacements. The first install suggests
 `song-42`. Later installs use new memberships and must recover the same
 track and paused position from the server. Each install plays through
-ExoPlayer, injects EOF on the TCP read side and checks that the original
-socket closes. A fresh socket must restore the same membership and
+ExoPlayer, drops incoming bytes on the active socket and waits for the SDK
+to detect the silent connection and close it. A fresh socket must restore the same membership and
 playback must progress before pausing. The runner writes
 per-install results in `target/listenmesh-maven-smoke/` and cleans up the
 port forwarding and app on exit.

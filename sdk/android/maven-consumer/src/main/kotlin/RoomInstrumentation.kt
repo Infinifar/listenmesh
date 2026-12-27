@@ -10,7 +10,10 @@ import androidx.media3.exoplayer.ExoPlayer
 import io.github.infinifar.listenmesh.*
 import io.github.infinifar.listenmesh.example.Media3RoomPlayer
 import io.github.infinifar.listenmesh.example.RoomConnection
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
@@ -21,17 +24,49 @@ import javax.net.ssl.X509TrustManager
 import kotlin.math.abs
 import okhttp3.OkHttpClient
 
-// Only the test WSS connection uses this factory. Injecting TCP EOF
-// exercises the SDK's normal failure callback and membership recovery.
+// Only the test WSS connection uses these sockets. Simulate a silent network
+// outage while keeping writes possible until the SDK closes the stale socket.
+private class RoomSocket : Socket() {
+    @Volatile var silenceIncoming = false
+
+    override fun getInputStream(): InputStream = object : FilterInputStream(super.getInputStream()) {
+        override fun read(): Int = receive { super.read() }
+
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+            if (length == 0) return 0
+            return receive { super.read(bytes, offset, length) }
+        }
+
+        private fun receive(read: () -> Int): Int {
+            while (true) {
+                val result = read()
+                if (result < 0 || !silenceIncoming) return result
+            }
+        }
+    }
+}
+
 private class RoomSockets : SocketFactory() {
-    @Volatile var latest: Socket? = null
-    override fun createSocket() = Socket().also { latest = it }
-    override fun createSocket(host: String, port: Int) = Socket(host, port).also { latest = it }
-    override fun createSocket(host: InetAddress, port: Int) = Socket(host, port).also { latest = it }
+    @Volatile var latest: RoomSocket? = null
+    override fun createSocket() = RoomSocket().also { latest = it }
+    override fun createSocket(host: String, port: Int) = open(InetSocketAddress(host, port))
+    override fun createSocket(host: InetAddress, port: Int) = open(InetSocketAddress(host, port))
     override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int) =
-        Socket(host, port, local, localPort).also { latest = it }
+        open(InetSocketAddress(host, port), InetSocketAddress(local, localPort))
     override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int) =
-        Socket(host, port, local, localPort).also { latest = it }
+        open(InetSocketAddress(host, port), InetSocketAddress(local, localPort))
+
+    private fun open(remote: InetSocketAddress, local: InetSocketAddress? = null): Socket {
+        val socket = createSocket()
+        try {
+            if (local != null) socket.bind(local)
+            socket.connect(remote)
+            return socket
+        } catch (error: Exception) {
+            socket.close()
+            throw error
+        }
+    }
 }
 
 class RoomInstrumentation : Instrumentation() {
@@ -105,9 +140,8 @@ class RoomInstrumentation : Instrumentation() {
             var cutAt = 0L
             var resumedAt = 0L
             var pausedAt = 0L
-            var cut: Socket? = null
+            var cut: RoomSocket? = null
             while (SystemClock.elapsedRealtime() < deadline) {
-                var interrupt: Socket? = null
                 onMain {
                     val client = room.client
                     check(failure == null) { "Failure during $stage (${client.status()}, $statuses): $failure" }
@@ -134,8 +168,7 @@ class RoomInstrumentation : Instrumentation() {
                         }
                         "play" -> if (ready && engine.isPlaying && ms >= previous + 800) {
                             cutAt = ms
-                            cut = checkNotNull(sockets.latest)
-                            interrupt = cut
+                            cut = checkNotNull(sockets.latest).also { it.silenceIncoming = true }
                             stage = "reconnect"
                         }
                         "reconnect" -> if (RoomStatus.RECONNECTING in statuses &&
@@ -153,11 +186,6 @@ class RoomInstrumentation : Instrumentation() {
                         }
                     }
                 }
-                // Inject EOF on the read side. Closing both directions here
-                // can also reject a concurrent clock probe before the SDK's
-                // disconnect callback, especially in the original 0.1.3 AAR.
-                // OkHttp must tear down the old socket and open a new one.
-                interrupt?.shutdownInput()
                 if (pausedAt > 0) {
                     check(saved.edit().putInt("step", step + 1).putLong("paused", pausedAt).commit())
                     return "$version $step $previous $cutAt $resumedAt $pausedAt"
