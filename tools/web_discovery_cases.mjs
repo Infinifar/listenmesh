@@ -165,11 +165,11 @@ test("replacing the local manual origin removes the old listener even if adverti
     assert.deepEqual(sockets.map(socket => socket.origin), [primary, backup]);
 });
 
-async function reconnect(room, socket, code) {
+async function reconnect(room, socket, code, timeoutMs = 2_000) {
     let disconnected = false;
     room.addEventListener("disconnect", () => { disconnected = true; }, { once: true });
     socket.close(code);
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < timeoutMs; i += 20) {
         if (disconnected && room.activeOrigin) return;
         await sleep(20);
     }
@@ -222,6 +222,37 @@ test("an established connection switches trusted listeners on 4014 and 4015 with
     }
 });
 
+test("control limits back off at the active listener without rotating or losing membership", async t => {
+    const { client, sockets } = fixture(t, origin => ({ delay: origin === primary ? 0 : 10 }));
+    const room = client(policy());
+    await room.join();
+    const start = sockets.length;
+    const before = performance.now();
+    await reconnect(room, sockets[0], 4013);
+    assert.ok(performance.now() - before >= 450);
+    assert.deepEqual(sockets.slice(start).map(socket => socket.origin), [primary]);
+    assert.deepEqual(sockets[start].sent[1], membershipFrame(1n, 1n, secret, joinToken));
+});
+
+test("admission limits during reconnect retry the selected listener after backoff", async t => {
+    const attempts = [];
+    const { client, sockets } = fixture(t, (origin, all) => {
+        if (origin === primary) return {};
+        if (!all.some(socket => socket.sent.length)) return { delay: 10 };
+        attempts.push(performance.now());
+        return attempts.length === 1 ? { reject: 4012 } : {};
+    });
+    const room = client(policy());
+    await room.join();
+    const start = sockets.length;
+    await reconnect(room, sockets[0], 1006, 4_000);
+    assert.deepEqual(sockets.slice(start).map(socket => socket.origin), [backup, backup]);
+    assert.ok(attempts[1] - attempts[0] >= 950);
+    for (const socket of sockets.slice(start)) {
+        assert.deepEqual(socket.sent[1], membershipFrame(1n, 1n, secret, joinToken));
+    }
+});
+
 test("an upgraded but silent listener cannot hold the join open", async t => {
     const { sockets, client } = fixture(t, origin => origin === primary ? { silent: true } : { delay: 10 });
     const room = client(policy({ timeoutMs: 100 }));
@@ -244,6 +275,41 @@ test("resume expiry makes one fresh attempt on the same selected listener", asyn
     assert.deepEqual(attempts.map(item => item.origin), [primary, backup, backup]);
     assert.deepEqual(attempts[1].sent[1], membershipFrame(1n, 1n, secret, joinToken));
     assert.deepEqual(attempts[2].sent[1], membershipFrame(1n, 1n, null, joinToken));
+});
+
+test("expiry on the live connection retries it once before discovering a fallback", async t => {
+    const { client, sockets } = fixture(t, (origin, all) => {
+        if (origin === backup) return { delay: 10 };
+        return { offline: all.some(socket => socket.sent.length) };
+    });
+    const room = client(policy());
+    await room.join();
+    const start = sockets.length;
+    await reconnect(room, sockets[0], 4011, 4_000);
+    const attempts = sockets.slice(start);
+    assert.deepEqual(attempts.map(socket => socket.origin), [primary, backup]);
+    assert.equal(attempts[0].sent.length, 0);
+    assert.deepEqual(attempts[1].sent[0].slice(4, 20), sockets[0].sent[0].slice(4, 20));
+    assert.deepEqual(attempts[1].sent[1], membershipFrame(1n, 1n, null, joinToken));
+});
+
+test("an offline fresh retry after 4011 falls back without the expired proof", async t => {
+    const { client, sockets } = fixture(t, (origin, all) => {
+        if (origin === primary) return {};
+        const failedResume = all.some(item => item.origin === backup && item.sent.length);
+        return failedResume ? { offline: true } : { delay: 10, reject: 4011 };
+    });
+    const room = client(policy());
+    await room.join();
+    const start = sockets.length;
+    await reconnect(room, sockets[0], 1006);
+    const attempts = sockets.slice(start);
+    assert.deepEqual(attempts.map(item => item.origin), [backup, backup, primary]);
+    assert.deepEqual(attempts[0].sent[1], membershipFrame(1n, 1n, secret, joinToken));
+    assert.equal(attempts[1].sent.length, 0);
+    assert.deepEqual(attempts[2].sent[0].slice(4, 20), sockets[0].sent[0].slice(4, 20));
+    assert.deepEqual(attempts[2].sent[1], membershipFrame(1n, 1n, null, joinToken));
+    assert.equal(room.activeOrigin, primary);
 });
 
 test("disconnect resumes the same identity elsewhere without replaying an intent", async t => {

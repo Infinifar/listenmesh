@@ -8,6 +8,7 @@ const PROBE_LIFETIME = 2_000_000_000n;
 const SILENCE_TIMEOUT_MS = 5_000;
 
 const superseded = code => code === 10 || code === 4010;
+const rateLimited = code => code === 4012 || code === 4013;
 const resumeExpired = code => code === 11 || code === 4011;
 
 function delay(ms, signal) {
@@ -141,11 +142,12 @@ export class RoomClient extends EventTarget {
 
     async #joinOnce(origin, transport) {
         const signal = this.#stop.signal;
-        transport ??= this.#discovery
-            ? await this.#discovery.open(origin, this.room, signal)
-            : await connectTransport(origin, this.room, { signal, serverCertificateHashes: this.serverCertificateHashes });
-        const handshake = AbortSignal.any([signal, AbortSignal.timeout(this.#discovery?.timeoutMs ?? 4_000)]);
+        let handshake;
         try {
+            transport ??= this.#discovery
+                ? await this.#discovery.open(origin, this.room, signal)
+                : await connectTransport(origin, this.room, { signal, serverCertificateHashes: this.serverCertificateHashes });
+            handshake = AbortSignal.any([signal, AbortSignal.timeout(this.#discovery?.timeoutMs ?? 4_000)]);
             signal.throwIfAborted();
             const { epoch, rev } = this.version;
             const hello = clientFrame(1, epoch, rev, { id: this.#identity, probe: transport.probe });
@@ -174,11 +176,13 @@ export class RoomClient extends EventTarget {
             this.#retry = 0;
             this.#update();
         } catch (error) {
-            if (error.code === undefined && !handshake.aborted) {
+            if (transport && error.code === undefined && !handshake?.aborted) {
                 const info = await closeInfo(transport);
                 if (info.code !== null) error = closedTransport(info);
             }
-            transport.close();
+            transport?.close();
+            // Use only the locally selected listener, never a peer-supplied address.
+            if (rateLimited(error.code)) error.retryOrigin = origin;
             throw error;
         }
     }
@@ -200,24 +204,28 @@ export class RoomClient extends EventTarget {
             this.dispatchEvent(new CustomEvent("disconnect", { detail: info }));
             if (superseded(info.code)) throw closedTransport(info);
             const previous = this.#activeOrigin;
-            let fresh = false;
+            let retryOrigin;
             if (this.#discovery) {
-                if (resumeExpired(info.code)) {
-                    this.#resume = null;
-                    fresh = true;
-                } else if (!maySwitch(info)) throw closedTransport(info);
+                if (resumeExpired(info.code)) this.#resume = null;
+                if (resumeExpired(info.code) || rateLimited(info.code)) retryOrigin = previous;
+                else if (!maySwitch(info)) throw closedTransport(info);
             }
             let backoff = info.code === RESTART ? (this.#retry || 1_000) : Math.max(this.#retry, 500);
             for (;;) {
                 await delay(backoff + Math.floor(Math.random() * 250), signal);
                 try {
-                    if (fresh) {
-                        fresh = false;
-                        await this.#admit(previous);
+                    if (retryOrigin) {
+                        const origin = retryOrigin;
+                        retryOrigin = null;
+                        await this.#admit(origin);
                     } else await this.#open(previous);
                     break;
                 } catch (error) {
-                    if (superseded(error.code) || signal.aborted || (this.#discovery && !maySwitch(error))) throw error;
+                    if (superseded(error.code) || signal.aborted) throw error;
+                    if (this.#discovery) {
+                        if (rateLimited(error.code)) retryOrigin = error.retryOrigin;
+                        else if (!maySwitch(error)) throw error;
+                    }
                 }
                 backoff = Math.min(backoff * 2, 4_000);
             }

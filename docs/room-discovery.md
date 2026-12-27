@@ -87,8 +87,13 @@ of the directory and all URLs.
   select another approved listener. Close reasons cannot add addresses.
 - Reconnection retains the client ID, resume secret and version floor.
   After resume expiry (4011), the client retries once on the same listener
-  without the expired proof. Admission rejection, supersession (4010) and
-  rate limits (4012/4013) stop the discovery attempt. A reconnect does
+  without the expired proof. If that listener goes offline before the
+  upgrade, discovery can continue on trusted alternatives using the same
+  client ID and admission token. Admission rejection and supersession (4010)
+  stop recovery. Rate limits (4012/4013) stop the current discovery attempt
+  without rotating listeners. Initial joins report the error to the caller.
+  Previously connected clients back off and retry the limited listener,
+  retaining any valid resume proof. A reconnect does
   not replay intents or queued suggestions. Keep the admission token available
   for guests. The current server can remove a disconnected guest immediately
   while retaining the host during its silence interval. Read the new snapshot
