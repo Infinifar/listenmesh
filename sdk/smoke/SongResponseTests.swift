@@ -9,7 +9,8 @@ struct SongResponseTests {
 
         for offset: Int64 in [10, 11] {
             // Even a nonempty 416 error document must not reach the decoder.
-            for response in [read(offset, 416, "bytes */10", 37), read(offset, 200, nil, 10)] {
+            for response in [read(offset, 416, "bytes */10", 37),
+                             read(offset, 416, "Bytes */010", 37), read(offset, 200, nil, 10)] {
                 precondition(response?.atEOF == true && response?.size == 10 && response?.end == 10)
             }
         }
@@ -23,8 +24,14 @@ struct SongResponseTests {
         precondition(read(8, 200, "bytes 8-9/10", 10) == nil)
         let full = read(8, 200, nil, 10)
         precondition(full?.cursor == 0 && full?.end == 10 && full?.atEOF == false)
-        let partial = read(8, 206, "bytes 8-9/10", 2, knownSize: 10)
-        precondition(partial?.cursor == 8 && partial?.end == 10 && partial?.atEOF == false)
+        for range in ["bytes 8-9/10", "Bytes 008-009/010"] {
+            let partial = read(8, 206, range, 2, knownSize: 10)
+            precondition(partial?.cursor == 8 && partial?.end == 10 && partial?.atEOF == false)
+        }
+        for range in ["items 8-9/10", "bytes +8-9/10", "bytes 8-9/*",
+                      "bytes 8-9/9223372036854775808", "bytes 8-9/10, bytes 8-9/10"] {
+            precondition(read(8, 206, range, 2) == nil)
+        }
         precondition(read(8, 206, "bytes 8-11/16", -1)?.end == 12)
         precondition(read(8, 206, "bytes 8-9/10", 1) == nil)
         precondition(read(8, 206, "bytes 9-9/10", 1) == nil)

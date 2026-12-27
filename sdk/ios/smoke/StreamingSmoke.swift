@@ -97,7 +97,7 @@ private final class LibraryFixture: URLProtocol, @unchecked Sendable {
         guard last >= start else { return reject("Inverted byte range") }
         var headers = [
             "Content-Type": "audio/x-wav", "Content-Length": String(last - start + 1),
-            "Content-Range": "bytes \(start)-\(last)/\(total)", "Accept-Ranges": "bytes",
+            "Content-Range": "Bytes 0\(start)-0\(last)/0\(total)", "Accept-Ranges": "bytes",
         ]
         Self.observations.served.insert(mode)
         switch mode {

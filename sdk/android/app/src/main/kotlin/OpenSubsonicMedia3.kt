@@ -131,6 +131,7 @@ class OpenSubsonicMedia3(private val account: OpenSubsonicAccount) : DataSource.
 }
 
 private val partialRange = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)", RegexOption.IGNORE_CASE)
+private val unsatisfiedRange = Regex("bytes \\*/([0-9]+)", RegexOption.IGNORE_CASE)
 
 private fun readableBytes(reply: Response, start: Long, count: Long): Long {
     val body = reply.body!!
@@ -138,7 +139,8 @@ private fun readableBytes(reply: Response, start: Long, count: Long): Long {
     val contentRange = reply.header("Content-Range")
     fun beyondEnd(): Nothing = throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
     if (reply.code == 416) {
-        if (contentRange == "bytes */$start") return 0L
+        val total = unsatisfiedRange.matchEntire(contentRange.orEmpty())?.groupValues?.get(1)?.toLongOrNull()
+        if (total == start) return 0L
         beyondEnd()
     }
     fun invalid(): Nothing = throw ParserException.createForMalformedDataOfUnknownType(
