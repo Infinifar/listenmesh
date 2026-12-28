@@ -215,6 +215,7 @@ android-sdk:
       - target/listenmesh-android/
       - target/listenmesh-android-dist/
       - target/listenmesh-aar-smoke/
+      - target/listenmesh-maven-smoke/**/*.log
     expire_in: 14 days
 
 release-candidate:

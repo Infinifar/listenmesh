@@ -134,8 +134,8 @@ originals on GitLab SDK runners under `$HOME/.cache/listenmesh/` as
 `listenmesh-sdk-android-0.1.3.aar` and `listenmesh-sdk-ios-0.1.3.zip`,
 or set `LISTENMESH_BASELINE_AAR` and `LISTENMESH_BASELINE_IOS` to the
 absolute paths of the two downloads. Both jobs pin the originals' SHA-256.
-The Linux SDK job also runs the HTTPS check below. The Android job runs
-the Maven upgrade test for branch builds.
+The Linux SDK job runs the baseline HTTPS check below. The Android job
+runs the Maven upgrade test for branch builds and preserves its logs.
 
 For iOS, start with the [direct v0.1.3 SDK](../sdk/README.md#install-a-mobile-sdk).
 On an Apple Silicon Mac with Xcode 16.4 and a simulator runtime, run the
@@ -162,9 +162,12 @@ OpenSSL 3 and unprivileged bubblewrap. The test serves the generated ZIP
 on loopback, substitutes that origin in the preview manifest and limits
 the test CA to the resolver's namespace. It checks the Git tag, the actual
 download and checksum, and rejection of a wrong checksum or untrusted TLS
-certificate. The disposable Git tags and local HTTP server do not publish
-the package or establish that a public repository hosts it.
+certificate. Before publishing, run the same check against the exact ZIP
+from the successful candidate iOS job. Use the version recorded in that
+job's `provenance.json`. The disposable Git tags and loopback HTTP server
+exercise the package before any public hosting is needed.
 
 ```sh
 python3 -B tools/test_swiftpm_https.py listenmesh-sdk-ios-0.1.3.zip 0.1.3
+python3 -B tools/test_swiftpm_https.py target/listenmesh-ios-dist/listenmesh-ios.zip 0.1.4
 ```

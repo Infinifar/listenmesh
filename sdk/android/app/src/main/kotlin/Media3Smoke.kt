@@ -95,7 +95,7 @@ private fun checkMedia3Streams() {
             }
             // A bounded DataSpec advertises the requested count, including
             // when the available suffix is shorter or starts exactly at EOF.
-            for ((song, available) in listOf("short" to 2, "eof" to 0)) {
+            for ((song, available) in listOf("short" to 2, "short-padded" to 2, "eof" to 0, "eof-padded" to 0)) {
                 try {
                     check(source.open(spec(song)) == 4L)
                     val data = ByteArray(4)

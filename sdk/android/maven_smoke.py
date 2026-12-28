@@ -17,20 +17,33 @@ from zipfile import BadZipFile, ZipFile
 import room_pair
 import smoke
 
+sys.path.insert(0, str(smoke.ROOT / "tools"))
+try:
+    import prepare_mobile_distribution as distribution
+finally:
+    sys.path.pop(0)
 
 APP = Path(__file__).with_name("maven-consumer")
 PACKAGE = "org.example.roomconsumer"
 BASELINE = "0.1.3"
 BASELINE_SHA256 = "82a954aca1f7ab348436db449eb5b7306353c757a87c8d8b5f1b69d472de4541"
+# The original AAR had no POM. These are the dependencies from its
+# packaging commit 36d1766, with the library's API and runtime scopes.
+BASELINE_DEPENDENCIES = {
+    ("androidx.media3", "media3-exoplayer"): ("1.11.2", "compile", False),
+    ("com.squareup.okhttp3", "okhttp"): ("4.12.0", "compile", False),
+    ("net.java.dev.jna", "jna"): ("5.18.1", "runtime", True),
+}
 API = 35
 
 
-def add_version(work, version, aar):
+def add_version(work, version, aar, *, expected=None, dependencies=None):
     # Consume the portable repository exactly as a downstream app would.
     dest = work / f"preview-{version}"
-    subprocess.run([sys.executable, "-B", smoke.ROOT / "tools/prepare_mobile_distribution.py",
-                    "--preview", "android", aar, dest, version], check=True, timeout=60)
-    stem = f"io/github/infinifar/listenmesh-android/{version}/listenmesh-android-{version}"
+    distribution.write_maven(aar, dest, version, expected=expected, dependencies=dependencies)
+    group = distribution.GROUP.replace(".", "/")
+    artifact = distribution.ARTIFACT
+    stem = f"{group}/{artifact}/{version}/{artifact}-{version}"
     with ZipFile(dest / "release" / f"listenmesh-sdk-android-{version}-maven.zip") as bundle:
         for suffix in (".pom", ".aar"):
             name = stem + suffix
@@ -68,7 +81,7 @@ def packages(args, work, output, env):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version) or (
             tuple(map(int, args.version.split("."))) <= tuple(map(int, BASELINE.split(".")))):
         raise ValueError(f"Expected a preview version newer than {BASELINE}")
-    add_version(work, BASELINE, args.baseline)
+    add_version(work, BASELINE, args.baseline, expected=BASELINE_SHA256, dependencies=BASELINE_DEPENDENCIES)
     add_version(work, args.version, args.candidate)
     room_pair.certificate(work)
     project = work / "app"
@@ -126,9 +139,17 @@ def run(args, work, home, output):
     adb = home / "platform-tools/adb"
     with smoke.background([adb, "nodaemon", "server"], output / "adb.log", env) as server:
         smoke.wait_for_adb(port, server)
-        with smoke.emulator_device(home, adb, API, output, env) as target, room_pair.room_service(
-                args.room_server, work, output, env, smoke.background, room="demo", state="room-state") as remote:
-            replace(target, apks, args.version, remote, output, env)
+        with smoke.emulator_device(home, adb, API, output, env) as target:
+            servers = [(args.room_server, output, "room-state")]
+            if args.baseline_room_server is not None:
+                baseline_logs = output / "baseline-room-server"
+                baseline_logs.mkdir(exist_ok=True)
+                servers.append((args.baseline_room_server, baseline_logs, "baseline-room-state"))
+            for binary, logs, state in servers:
+                print(f"Testing Maven replacement against {binary}", flush=True)
+                with room_pair.room_service(binary, work, logs, env, smoke.background,
+                                            room="demo", state=state) as remote:
+                    replace(target, apks, args.version, remote, logs, env)
 
 
 def main():
@@ -140,8 +161,12 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--room-server", type=Path, help="Path to lmp for a full emulator check")
     mode.add_argument("--build-only", action="store_true", help="Verify APK contents without starting ADB")
+    parser.add_argument("--baseline-room-server", type=Path,
+                        help="Repeat the same upgrade and rollback against a released lmp in a separate room")
     parser.add_argument("--output", type=Path, default=smoke.ROOT / "target/listenmesh-maven-smoke")
     args = parser.parse_args()
+    if args.baseline_room_server and args.build_only:
+        parser.error("--baseline-room-server requires --room-server")
     if not os.environ.get("ANDROID_HOME"):
         parser.error("Set ANDROID_HOME to the Android SDK")
 

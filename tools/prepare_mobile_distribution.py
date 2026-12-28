@@ -56,7 +56,7 @@ def _android_dependencies():
     return dependencies
 
 
-def _pom(version):
+def _pom(version, dependencies):
     project = ET.Element("project", xmlns="http://maven.apache.org/POM/4.0.0")
     for field, value in (("modelVersion", "4.0.0"), ("groupId", GROUP), ("artifactId", ARTIFACT),
                          ("version", version), ("packaging", "aar"), ("name", "ListenMesh Android"),
@@ -68,7 +68,7 @@ def _pom(version):
         ET.SubElement(license_node, "name").text = "MIT" if identifier == "LICENSE-MIT" else "Apache-2.0"
         ET.SubElement(license_node, "url").text = f"{PROJECT}/blob/v{version}/{identifier}"
     deps = ET.SubElement(project, "dependencies")
-    for (group, artifact), (number, scope, aar) in _android_dependencies().items():
+    for (group, artifact), (number, scope, aar) in dependencies.items():
         dep = ET.SubElement(deps, "dependency")
         ET.SubElement(dep, "groupId").text = group
         ET.SubElement(dep, "artifactId").text = artifact
@@ -112,11 +112,13 @@ def _load(archive, platform, version, expected):
     return payload
 
 
-def write_maven(archive, output, version, *, expected=None):
+def write_maven(archive, output, version, *, expected=None, dependencies=None):
     """Build a pinned-version repository subtree and a portable copy of that subtree."""
     payload = _load(archive, "android", version, expected)
+    if dependencies is None:
+        dependencies = _android_dependencies()
     stem = f"{GROUP.replace('.', '/')}/{ARTIFACT}/{version}/{ARTIFACT}-{version}"
-    files = {stem + ".aar": payload, stem + ".pom": _pom(version)}
+    files = {stem + ".aar": payload, stem + ".pom": _pom(version, dependencies)}
     for name, contents in list(files.items()):
         files[name + ".sha256"] = (sha256(contents).hexdigest() + "\n").encode("ascii")
     _write_tree(output / "maven", files)

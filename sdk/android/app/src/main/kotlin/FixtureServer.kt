@@ -47,7 +47,8 @@ internal class FixtureServer : Closeable {
         check(length in 1..512)
         val body = CharArray(length) { input.read().toChar() }.concatToString().split('&').toSet()
         val id = body.single { it.startsWith("id=") }.substringAfter('=')
-        check(id in setOf("one", "two", "three", "blocked", "promotion", "short", "eof", "wrong", "denied", "forbidden", "redirect"))
+        check(id in setOf("one", "two", "three", "blocked", "promotion", "short", "short-padded",
+            "eof", "eof-padded", "wrong", "denied", "forbidden", "redirect"))
         val stream = line == "POST /music/rest/stream.view HTTP/1.1"
         check(stream || line == "POST /music/rest/getSong.view HTTP/1.1")
         val fields = setOf("apiKey=test-key", "c=ListenMesh", "v=1.16.1", "f=json", "id=$id")
@@ -80,13 +81,15 @@ internal class FixtureServer : Closeable {
             out.write("HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
             return
         }
-        if (stream && id == "short") {
+        if (stream && (id == "short" || id == "short-padded")) {
+            val range = if (id == "short") "bytes 8-9/10" else "Bytes 008-009/010"
             out.write(("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\n" +
-                "Content-Range: bytes 8-9/10\r\nContent-Length: 2\r\nConnection: close\r\n\r\nWA").toByteArray())
+                "Content-Range: $range\r\nContent-Length: 2\r\nConnection: close\r\n\r\nWA").toByteArray())
             return
         }
-        if (stream && id == "eof") {
-            out.write(("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */8\r\n" +
+        if (stream && (id == "eof" || id == "eof-padded")) {
+            val range = if (id == "eof") "bytes */8" else "Bytes */008"
+            out.write(("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: $range\r\n" +
                 "Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
             return
         }
