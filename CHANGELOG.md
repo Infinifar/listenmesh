@@ -32,6 +32,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Changed
 
+- Local and CI runs now share [offline wire and capacity checks and Linux
+  workspace checks](CONTRIBUTING.md#build-and-test).
 - Mobile release checks record both the source and packaging commits,
   validate the archives and test streaming playback in a minified Android app.
   The Android library has its own Kotlin module name.

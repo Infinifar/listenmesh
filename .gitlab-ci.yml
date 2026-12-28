@@ -22,15 +22,7 @@ linux-tests:
   variables:
     GIT_DEPTH: "0"
   script:
-    - cargo fmt --all --check
-    - cargo build --workspace --all-targets --locked
-    - cargo test --workspace --locked
-    - cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-    - RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
-    - python3.11 -B crates/lmp-conformance/validate.py
-    - python3.11 -B crates/lmp-conformance/test_capacity_report.py
-    - python3.11 -B crates/lmp-conformance/test_capacity_local.py
-    - python3.11 -B crates/lmp-conformance/test_capacity_metrics.py
+    - scripts/check.sh python3.11
     - python3.11 -B tools/test_package_cli.py
     - python3.11 -B tools/test_prepare_release.py
     - python3.11 -B tools/test_stage_mobile_sdk.py

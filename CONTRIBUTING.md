@@ -18,16 +18,19 @@ Requirements: a Rust toolchain. The pinned development toolchain is declared in
 automatically); the minimum supported Rust version (MSRV) is
 `workspace.package.rust-version` in [`Cargo.toml`](Cargo.toml).
 
-```sh
-cargo build --workspace
-cargo test --workspace
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-```
+Run `scripts/check-fast.sh` for an offline check of the wire vectors and
+capacity report fixtures. It needs only Bash, Python 3.11+ and temporary
+storage. The source checkout can be read-only.
 
-CI runs the workspace checks and includes an MSRV job, a wire conformance job
-and Linux interoperability scenarios.
+Run `scripts/check.sh` for the Linux workspace checks used in GitLab.
+It includes the fast checks, formatting, all-target builds, workspace tests,
+all-feature Clippy, rustdoc and local capacity tests. The scripts accept a
+Python executable as their first argument. For example, use
+`scripts/check.sh python3.11` to match the Linux runner.
+
+CI separately checks the MSRV, live interoperability and platform packages.
+Confirm playback on physical devices before reporting cross-device timing
+or audio quality.
 
 GitLab's `lmp-core-package` job uses `cargo package --locked` to build an archive
 that records the source commit. It tests the crate outside the workspace on the
