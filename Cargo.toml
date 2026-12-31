@@ -26,10 +26,8 @@ lmp-core = { path = "crates/lmp-core", version = "0.1.4" }
 lmp-quic = { path = "crates/lmp-quic", version = "0.0.0" }
 lmp-server = { path = "crates/lmp-server", version = "0.0.0" }
 lmp-client = { path = "crates/lmp-client", version = "0.0.0", default-features = false }
-lmp-conformance = { path = "crates/lmp-conformance", version = "0.0.0" }
 
-# Allowed external dependencies for M0 (see docs/stack.md). Do not add more
-# without updating docs/stack.md and opening an ADR if it is architectural.
+# Record external dependencies in docs/stack.md and architectural choices in an ADR.
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 thiserror = { version = "2.0", default-features = false }

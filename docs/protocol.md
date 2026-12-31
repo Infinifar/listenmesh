@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Status | **Draft**, wire version `0` (pre-1.0; MAY change incompatibly) |
-| Milestone | M0 — Scaffolding and spec |
+| Acceptance tests | [Roadmap](roadmap.md) |
 | Reference implementation | [`crates/lmp-core`](../crates/lmp-core) |
 | Companion documents | [`clock-sync.md`](clock-sync.md), [`media-clock.md`](media-clock.md), [`threat-model.md`](threat-model.md), [ADRs](adr/) |
 
@@ -786,8 +786,9 @@ band MUST be applied by asynchronous resampling (no dropped or duplicated frames
 clicks). See [`media-clock.md`](media-clock.md). Implementation:
 [#10](https://github.com/Infinifar/listenmesh/issues/10).
 
-The [M1 demo](roadmap.md#m1--two-clients-one-room) uses a basic callback-based
-estimate before M2 adds device latency compensation and checks the §8 target.
+The reference demo uses callback timing and output latency compensation.
+See the [M1](roadmap.md#m1--two-clients-one-room) and
+[M2](roadmap.md#m2--media-clock) measurements required for acceptance.
 
 ### 7.3 Desync canary
 
@@ -883,7 +884,7 @@ Implementation: [#16](https://github.com/Infinifar/listenmesh/issues/16).
 
 ## 11. Pitfalls (informative)
 
-Hard-won lessons from prior implementations (see [`prior-art.md`](prior-art.md)):
+The [original design study](archive/prior-art.md) informed these recommendations.
 
 - Never trust client-reported duration; treat it as a hint and never clamp.
 - Never require a specific track-id format; ids are opaque bytes.

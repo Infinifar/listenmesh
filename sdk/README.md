@@ -263,7 +263,7 @@ The example runs in the Android instrumentation test.
 
 ## Build mobile packages as a maintainer
 
-Use the [release handoff](../CONTRIBUTING.md#publish-mobile-sdks) for
+Use the [release handoff](../docs/releases.md#publish-mobile-sdks) for
 distribution. The following commands reproduce the individual packaging
 steps from a checkout with the appropriate platform tools.
 

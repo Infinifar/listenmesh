@@ -13,7 +13,7 @@ transport, storage) require an ADR ([CONTRIBUTING](../CONTRIBUTING.md#adr-proces
 | MSRV | 1.88 (`workspace.package.rust-version`; driven by `quanta` 0.13 ≥ 1.87 and `proptest` 1.12 ≥ 1.88), checked in CI |
 | Safety | `#![forbid(unsafe_code)]` in every crate; `unwrap`/`expect` denied in library code |
 
-## Dependencies allowed in M0
+## Protocol core and tests
 
 | Crate | Version | Used by | Why |
 |---|---|---|---|
@@ -24,9 +24,9 @@ transport, storage) require an ADR ([CONTRIBUTING](../CONTRIBUTING.md#adr-proces
 | [proptest](https://crates.io/crates/proptest) *(dev)* | 1.12 | lmp-core | Property-based codec round-trips and estimator totality. |
 | [approx](https://crates.io/crates/approx) *(dev)* | 0.5 | lmp-core | Float assertions in estimator tests. |
 
-No async runtime is used in M0.
+The protocol core has no async runtime dependency.
 
-## Native QUIC binding (M1)
+## Native QUIC binding
 
 | Crate | Version | Role |
 |---|---|---|
@@ -43,7 +43,7 @@ Runtime and transport choices are recorded in
 Native servers use a single datagram per Quinn transmit. This bounds the
 per-connection packet assembly buffer while carrying control frames and probes.
 
-QUIC membership authentication (M3) uses [subtle](https://docs.rs/subtle/2.6.1/subtle/)
+QUIC membership authentication uses [subtle](https://docs.rs/subtle/2.6.1/subtle/)
 2.6's constant-time equality API for admission and resume credentials.
 
 Planned restart uses postcard for local state, `fs4` 1.1 for a portable
@@ -59,7 +59,7 @@ Native sharding uses the existing `ring` SHA-256 implementation for stable
 placement and `fs4` for shared node leases and exclusive catalog updates.
 [ADR-0012](adr/0012-native-room-shards.md)
 
-## Browser transports (M4)
+## Browser transports
 
 | Crate | Version | Role |
 |---|---|---|
@@ -73,7 +73,7 @@ decoder, Fetch and a service worker for [remote tracks](opensubsonic.md).
 The Android sample uses platform MediaPlayer and MediaDataSource.
 The transport decision is recorded in [ADR-0013](adr/0013-browser-transport.md).
 
-## Conformance tooling (M4)
+## Conformance tooling
 
 The test-only dependencies `serde_json` 1 and `syn` 2 generate the vector
 descriptions and ordered layout from the Rust wire types. `quote` 1 and the
@@ -81,7 +81,7 @@ existing `ring` SHA-256 implementation fingerprint canonical validation code.
 A standard-library Python codec uses the generated fixtures independently.
 The interoperability runner uses the workspace's existing Tokio and QUIC stack.
 
-## Swift and Kotlin SDK (M4)
+## Swift and Kotlin SDK
 
 `lmp-ffi` uses [UniFFI 0.32.2](https://mozilla.github.io/uniffi-rs/0.32/) for
 the typed native boundary and binding generation. Kotlin loads its native
@@ -95,7 +95,7 @@ The optional ExoPlayer adapter uses [AndroidX Media3 1.11.2](https://developer.a
 The iOS package uses Foundation URLSession and AVFoundation.
 [ADR-0014](adr/0014-uniffi-sdk.md) and [ADR-0015](adr/0015-room-adapters.md)
 
-## Local WAV playback (M1)
+## Local WAV playback
 
 | Crate | Version | Role |
 |---|---|---|
@@ -108,22 +108,14 @@ The iOS package uses Foundation URLSession and AVFoundation.
 
 The media path is recorded in [ADR-0008](adr/0008-local-wav-playback.md).
 
-## Local decoding and media-clock diagnostics (M2)
+## Local decoding and media-clock diagnostics
 
 | Crate | Version | Role |
 |---|---|---|
 | [metrics](https://docs.rs/metrics/0.24.6/metrics/) | 0.24 | Room-level signed and absolute drift histograms. |
 | [metrics-exporter-prometheus](https://docs.rs/metrics-exporter-prometheus/0.18.3/metrics_exporter_prometheus/) | 0.18 | Optional HTTP scrape endpoint for the demo server. |
+| [metrics-util](https://docs.rs/metrics-util/) | 0.20 | Selects gauges and histograms for idle metric expiry. |
 | [symphonia](https://docs.rs/symphonia/0.6.1/symphonia/) | 0.6 | Local FLAC and MP3 decoding into interleaved PCM. |
-
-## Planned (later milestones; not yet dependencies)
-
-| Crate | Version at study | Milestone | Role |
-|---|---|---|---|
-| [iroh](https://crates.io/crates/iroh) | 1.4.1 (2026-10) | M1+ | QUIC with hole punching, relays and content addressing — the foundation for P2P rooms without building a STUN/TURN ecosystem. |
-| [rkyv](https://crates.io/crates/rkyv) | — | later | Zero-copy decoding on hot paths (relay profile) if profiling justifies it; postcard stays the canonical encoding. |
-| [opus](https://crates.io/crates/opus) | — | M2+ | Encoded chunks for the `control+relay` profile. |
-| [tracing](https://crates.io/crates/tracing) | — | M3+ | Structured logs for operations such as reconnect and authority changes. |
 
 ## Reference only (read, do not depend)
 

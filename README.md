@@ -75,8 +75,11 @@ The [single-node report](docs/capacity-validation.md) covers 100,000
 simulated QUIC, WSS and mixed connections in separate runs, including
 latency by room and a smaller restart test.
 
-See the [protocol draft](docs/protocol.md) for the wire format and the
-[roadmap](docs/roadmap.md) for test results and outstanding acceptance work.
+## Development
+
+Start with the [build and test guide](CONTRIBUTING.md#build-and-test).
+The [protocol draft](docs/protocol.md) defines the wire format. The
+[roadmap](docs/roadmap.md) links measurements and outstanding acceptance work.
 
 Licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the
 [MIT license](LICENSE-MIT) at your option.

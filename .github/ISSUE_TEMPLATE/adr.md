@@ -13,7 +13,7 @@ Accepted ADRs are only changed by a new ADR that supersedes them.
 
 ## Context
 
-<!-- What forces are at play? Which priority from the README does this touch
+<!-- What forces are at play? Which priority from protocol §1.4 does this touch
 (time alignment, media-source agnosticism, resilience, performance, evolvability)? -->
 
 ## Decision

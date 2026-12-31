@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! For **security issues**, do not open a public issue;
-        follow [SECURITY.md](../blob/main/SECURITY.md) instead.
+        Please report **security issues** privately using [SECURITY.md](https://github.com/Infinifar/listenmesh/blob/main/SECURITY.md).
+        Redact credentials, tokens and private URLs from examples and logs.
   - type: dropdown
     id: where
     attributes:
@@ -14,10 +14,15 @@ body:
       options:
         - Specification (docs/protocol.md, clock-sync.md, media-clock.md)
         - lmp-core
+        - lmp-quic
         - lmp-server
         - lmp-client
         - lmp-conformance
         - lmp-cli
+        - Browser demo
+        - lmp-ffi / Swift or Kotlin bindings
+        - Android SDK
+        - iOS SDK
         - CI / tooling
     validations:
       required: true

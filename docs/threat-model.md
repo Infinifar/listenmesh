@@ -1,7 +1,7 @@
 # Threat model
 
-Scope: the LMP protocol and the reference server/client. Status: **draft (M0)**;
-mitigations are tracked in [#16](https://github.com/Infinifar/listenmesh/issues/16).
+This draft covers the LMP protocol and the reference server and client.
+[Issue #16](https://github.com/Infinifar/listenmesh/issues/16) records the original mitigations.
 Normative requirements are in [`protocol.md` §10](protocol.md#10-security-considerations).
 
 ## Assets

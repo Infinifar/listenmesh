@@ -42,6 +42,11 @@ body:
       label: Compatibility
       description: Is this wire-compatible? Can old peers ignore it? Does it need a version bump?
   - type: textarea
+    id: acceptance
+    attributes:
+      label: How can we verify the change?
+      description: Describe an observable result, a failure case and any devices or transports needed to test it.
+  - type: textarea
     id: alternatives
     attributes:
       label: Alternatives considered

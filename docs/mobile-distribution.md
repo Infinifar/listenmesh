@@ -1,6 +1,6 @@
 # Versioned Android and iOS dependencies
 
-Use the verified [mobile release staging directory](../CONTRIBUTING.md#publish-mobile-sdks)
+Use the verified [mobile release staging directory](releases.md#publish-mobile-sdks)
 to prepare a Maven repository and a standalone Swift package. This adds two
 installation options alongside the [local SDK downloads](../sdk/README.md#install-a-mobile-sdk).
 The preparation command works offline and never uploads an asset, creates a

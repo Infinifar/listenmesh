@@ -32,8 +32,8 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 ### Changed
 
-- Local and CI runs now share [offline wire and capacity checks and Linux
-  workspace checks](CONTRIBUTING.md#build-and-test).
+- Local and CI runs share [offline documentation and wire checks, Linux
+  tooling fixtures and workspace checks](CONTRIBUTING.md#build-and-test).
 - Mobile release checks record both the source and packaging commits,
   validate the archives and test streaming playback in a minified Android app.
   The Android library has its own Kotlin module name.
@@ -44,7 +44,7 @@ The **protocol** is versioned separately via the envelope `ver` field; see
 
 - The [Android AAR and iOS Swift package](sdk/README.md#install-a-mobile-sdk)
   were added to the release after tagging. Both include the native library,
-  bindings and player adapters. See the [build history](CONTRIBUTING.md#mobile-sdk-history-for-v013).
+  bindings and player adapters. See the [build history](docs/archive/mobile-sdk-v0.1.3.md).
 - The [Kotlin and Swift room SDK](sdk/room-client.md) joins WebSocket rooms,
   follows the shared queue, schedules host commands and resumes membership
   after a disconnect. Android and iOS connectors manage the socket and

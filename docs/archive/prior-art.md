@@ -1,3 +1,5 @@
+> **October 2026 design study.** See the [current stack](../stack.md) for adopted dependencies.
+
 # Prior art
 
 What already exists, and what LMP takes from it. Versions and dates are as of this
@@ -26,7 +28,7 @@ study (2026-10); star counts are approximate.
 
 ## Rust infrastructure
 
-See [`stack.md`](stack.md) for pinned choices and rationale: iroh, quinn, tokio,
+See [`stack.md`](../stack.md) for pinned choices and rationale: iroh, quinn, tokio,
 postcard, quanta, cpal, rubato, opus, symphonia, metrics, tracing, and
 [ntpd-rs](https://github.com/pendulum-project/ntpd-rs) (reference only).
 
@@ -39,3 +41,12 @@ postcard, quanta, cpal, rubato, opus, symphonia, metrics, tracing, and
 4. **Epoch/revision** semantics that make failover, reconnect and restart
    self-healing.
 5. **Conformance vectors**.
+
+## Dependency candidates from the original stack notes
+
+| Crate | Version at study | Milestone | Role |
+|---|---|---|---|
+| [iroh](https://crates.io/crates/iroh) | 1.4.1 (2026-10) | M1+ | QUIC with hole punching, relays and content addressing — the foundation for P2P rooms without building a STUN/TURN ecosystem. |
+| [rkyv](https://crates.io/crates/rkyv) | — | later | Zero-copy decoding on hot paths (relay profile) if profiling justifies it; postcard stays the canonical encoding. |
+| [opus](https://crates.io/crates/opus) | — | M2+ | Encoded chunks for the `control+relay` profile. |
+| [tracing](https://crates.io/crates/tracing) | — | M3+ | Structured logs for operations such as reconnect and authority changes. |

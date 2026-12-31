@@ -88,19 +88,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: scripts/check-fast.sh
-      - run: python3 -B crates/lmp-conformance/test_capacity_local.py
-      - run: python3 -B crates/lmp-conformance/test_capacity_metrics.py
-      - run: python3 -B tools/test_m3_chaos.py
-      - run: python3 -B tools/test_m2_check.py
-      - run: python3 -B tools/test_stage_mobile_sdk.py
-      - run: python3 -B tools/test_prepare_mobile_distribution.py
-      - run: python3 -B sdk/android/test_maven_smoke.py
+      - name: Check wire vectors and Linux tooling
+        run: scripts/check-tools.sh
       - name: Verify permissions and range reads with Navidrome
         run: bash tools/ci_navidrome.sh
-      - run: python3 -B tools/test_verify_mobile_sdk.py
-      - run: python3 -B sdk/ios/test_package.py
-      - run: python3 -B sdk/android/test_room_music.py
       - run: node --test tools/test_web_protocol.mjs tools/test_web_audio.mjs
       - name: Check wire changes against the protocol specification
         if: github.event_name != 'workflow_dispatch'

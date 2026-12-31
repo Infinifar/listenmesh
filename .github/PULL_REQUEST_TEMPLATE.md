@@ -1,20 +1,21 @@
-<!-- Title must follow Conventional Commits, e.g. `feat(core): add Probe message`. -->
+<!-- Use a Conventional Commit title and keep one concern per PR. -->
 
-## What
+## Change and reason
 
-<!-- One concern per PR. Summarize the change. -->
+<!-- Link the issue, relevant protocol sections and ADRs. Describe the failure or user-visible need. -->
 
-## Why
+## Verification
 
-<!-- Link the issue: "Closes #N" or "Refs #N". Link spec sections / ADRs. -->
+<!-- See CONTRIBUTING.md for scripts/check-fast.sh, scripts/check.sh and focused checks.
+     List the commands and observed results, including a failure case where relevant.
+     Identify any changes to tests, fixtures or acceptance criteria. Redact tokens and private URLs. -->
 
-## Checklist
+## Risks and gaps
 
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
-- [ ] No `unwrap()` / `expect()` in library code; no `unsafe`
-- [ ] Wire changes: golden vectors updated **and** `docs/protocol.md` updated
-- [ ] Architectural changes: ADR added or referenced
-- [ ] `CHANGELOG.md` updated under `Unreleased`
-- [ ] No wall-clock (`SystemTime`) on the timeline path (ADR-0005)
+<!-- What remains untested? Describe compatibility, recovery and rollback where relevant.
+     For timing claims identify the devices, transport and measurement clock. -->
+
+- [ ] Updated CHANGELOG.md under Unreleased.
+- [ ] Reviewed timing changes for monotonic clock use (ADR-0005).
+- [ ] Updated the protocol and golden vectors together for wire changes.
+- [ ] Recorded new dependencies and architectural decisions where applicable.
