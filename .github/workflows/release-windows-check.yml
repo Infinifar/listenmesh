@@ -1,0 +1,56 @@
+name: Windows release verification
+
+on:
+  push:
+    branches: [release-build/v0.1.4-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Package and verify v0.1.4 on Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      SOURCE_REVISION: e0b3988fe94b1e0e067ff241db924facd42f2e7f
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e0b3988fe94b1e0e067ff241db924facd42f2e7f
+          persist-credentials: false
+      - name: Verify source revision
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -cne $env:SOURCE_REVISION) { throw 'Wrong release source' }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          targets: x86_64-pc-windows-msvc
+      - name: Package native workspace tests
+        shell: pwsh
+        run: |
+          cargo build --workspace --all-targets --locked --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics > cargo-artifacts.jsonl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/windows/package_tests.py cargo-artifacts.jsonl target/listenmesh-windows/windows-tests.zip $env:SOURCE_REVISION
+      - name: Build and package release CLI
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p lmp-cli --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/package_cli.py target/x86_64-pc-windows-msvc/release target/listenmesh-cli-windows x86_64-pc-windows-msvc $env:SOURCE_REVISION
+      - name: Test the packaged release CLI
+        shell: pwsh
+        run: |
+          Expand-Archive -LiteralPath target/listenmesh-windows/windows-tests.zip -DestinationPath target/listenmesh-windows/unpacked
+          pwsh -NoProfile -NonInteractive -File target/listenmesh-windows/unpacked/run-tests.ps1 -ExpectedRevision $env:SOURCE_REVISION -OutputDirectory target/listenmesh-windows-results -ReleaseDirectory target/listenmesh-cli-windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: listenmesh-v014-windows-verified
+          path: |
+            target/listenmesh-cli-windows/
+            target/listenmesh-windows-results/
+          if-no-files-found: error
